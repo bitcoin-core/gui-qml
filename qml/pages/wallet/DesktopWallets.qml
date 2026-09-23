@@ -35,6 +35,7 @@ Page {
     signal addWallet()
     signal paymentRequestOutcome(string outcome)
     signal paymentRequestAcceptable()
+    signal walletSelectionClosed()
 
     function viewForWallet(wallet) {
         if (!wallet) return null
@@ -157,6 +158,13 @@ Page {
 
     function openActivity() {
         if (root.activeView) root.showWalletTab(WalletView.Activity)
+    }
+
+    function walletSelectionOpen() {
+        return walletSelect.visible
+            || migrationRequiredPopup.visible
+            || migrationPassphrasePopup.visible
+            || walletController.walletMigrationInProgress
     }
 
     function canAcceptPaymentUri(waitForSend) {
@@ -301,6 +309,7 @@ Page {
                 x: 0
                 y: parent.height + 2 + verticalOffset
 
+                onClosed: root.walletSelectionClosed()
                 onAddWallet: {
                     root.addWallet()
                 }
@@ -561,6 +570,7 @@ Page {
         confirmButtonObjectName: "walletMigrationConfirmButton"
         descriptionText: qsTr("This wallet uses a legacy format and needs to be updated before it can be opened.")
         busy: walletController.walletMigrationInProgress
+        onClosed: root.walletSelectionClosed()
         onConfirmed: {
             migrationRequiredPopup.errorText = ""
             migrationRequiredPopup.close()
@@ -580,6 +590,7 @@ Page {
         descriptionText: qsTr("Enter the wallet password to complete the legacy wallet update.")
         confirmText: qsTr("Unlock and update")
         busyConfirmText: qsTr("Updating…")
+        onClosed: root.walletSelectionClosed()
         onSubmitted: (passphrase) => {
             migrationPassphrasePopup.busy = true
             walletController.migrateWallet(root.pendingMigrationPath, passphrase)
