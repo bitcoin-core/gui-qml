@@ -8,6 +8,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QTemporaryDir>
@@ -177,6 +179,8 @@ private Q_SLOTS:
     void revertingToConfigValueDeletesRwOverride();
     void revertingToDefaultValueDeletesRwOverride();
     void languageCommandLineOverrideDoesNotPersist();
+    void availableLanguagesHaveAppTranslations();
+    void savedLanguageWithoutAppTranslationStaysListed();
     void legacyQtSettingsMigrateToCoreSettings();
     void legacyQtSettingsPreviewDoesNotRemoveQSettings();
     void legacyQtSettingsCommandLineOverrideStillMigratesPersistentValue();
@@ -3407,6 +3411,84 @@ void OptionsModelTests::revertingToDefaultValueDeletesRwOverride()
     QVERIFY(QFile::exists(model_settings_dir.filePath(QStringLiteral("runtime-settings.json"))));
     const auto mempool_write = ReadRwSetting(args, "maxmempool");
     QVERIFY(mempool_write.isNull());
+}
+
+void OptionsModelTests::availableLanguagesHaveAppTranslations()
+{
+    ArgsManager args;
+    args.SelectConfigNetwork("main");
+    MockNode node;
+    InstallPersistentSettings(node, args);
+    OptionsQmlModel model(node, args);
+
+    const QStringList languages = model.availableLanguages();
+    QVERIFY(languages.size() > 1);
+    QCOMPARE(languages.first(), QString());
+    for (const QString& tag : languages.mid(1)) {
+        QVERIFY2(QFile::exists(QStringLiteral(":/translations/bitcoin_qml_%1.qm").arg(tag)), qPrintable(tag));
+    }
+    // Core ships German for the Widgets GUI only.
+    QVERIFY(QFile::exists(QStringLiteral(":/translations/bitcoin_de.qm")));
+    QVERIFY(!languages.contains(QStringLiteral("de")));
+
+    QFile coverage_file(QStringLiteral(":/translations/translation_coverage.json"));
+    QVERIFY(coverage_file.open(QIODevice::ReadOnly));
+    QJsonParseError parse_error;
+    const QJsonDocument coverage = QJsonDocument::fromJson(coverage_file.readAll(), &parse_error);
+    QCOMPARE(parse_error.error, QJsonParseError::NoError);
+    QVERIFY(coverage.isObject());
+    QStringList covered = coverage.object().keys();
+    covered.sort(Qt::CaseInsensitive);
+    QCOMPARE(covered, languages.mid(1));
+    for (const QString& tag : covered) {
+        const QJsonValue value = coverage.object().value(tag);
+        QVERIFY2(value.isDouble(), qPrintable(tag));
+        const int percent = value.toInt(-1);
+        QVERIFY2(percent > 0 && percent <= 100, qPrintable(tag));
+        const QString note = model.languageCoverageNote(tag);
+        if (percent >= 90) {
+            QVERIFY2(note.isEmpty(), qPrintable(tag));
+        } else {
+            QCOMPARE(note, QStringLiteral("Partially translated (%1%)").arg(percent));
+        }
+    }
+    QVERIFY(model.languageCoverageNote(QString()).isEmpty());
+    QCOMPARE(model.languageCoverageNote(QStringLiteral("de")), QStringLiteral("Partially translated (0%)"));
+}
+
+void OptionsModelTests::savedLanguageWithoutAppTranslationStaysListed()
+{
+    QSettings settings;
+    const bool had_language_setting = settings.contains(SettingsKeys::LANGUAGE);
+    const QVariant previous_language_setting = settings.value(SettingsKeys::LANGUAGE);
+    const auto restore = qScopeGuard([&] {
+        if (had_language_setting) {
+            settings.setValue(SettingsKeys::LANGUAGE, previous_language_setting);
+        } else {
+            settings.remove(SettingsKeys::LANGUAGE);
+        }
+    });
+    settings.setValue(SettingsKeys::LANGUAGE, QStringLiteral("de"));
+
+    ArgsManager args;
+    args.SelectConfigNetwork("main");
+    MockNode node;
+    InstallPersistentSettings(node, args);
+    QTemporaryDir model_settings_dir;
+    QVERIFY(model_settings_dir.isValid());
+    PrepareRuntimePersistence(node, args, model_settings_dir);
+    OptionsQmlModel model(node, args);
+    QSignalSpy languages_spy(&model, &OptionsQmlModel::availableLanguagesChanged);
+    QTRY_VERIFY(model.settingsReady());
+    QTRY_VERIFY(!model.settingsPending());
+    QCOMPARE(model.language(), QString("de"));
+    QVERIFY(model.availableLanguages().contains(QStringLiteral("de")));
+    QCOMPARE(languages_spy.count(), 1);
+
+    model.setLanguage(QString());
+    QTRY_VERIFY(!model.settingsPending());
+    QCOMPARE(model.language(), QString());
+    QVERIFY(model.availableLanguages().contains(QStringLiteral("de")));
 }
 
 void OptionsModelTests::languageCommandLineOverrideDoesNotPersist()
