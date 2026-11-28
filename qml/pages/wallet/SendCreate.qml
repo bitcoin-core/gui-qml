@@ -612,8 +612,9 @@ PageStack {
                 && root.recipient.address.address !== result.address
             const amountConflict = sourceField !== "amount"
                 && result.hasAmount
-                && root.recipient.amount.satoshi !== 0
-                && root.recipient.amount.satoshi !== result.amountSats
+                && (root.wallet.maximumRecipient === root.recipient
+                    || root.recipient.amount.satoshi !== 0
+                    && root.recipient.amount.satoshi !== result.amountSats)
             const note = paymentRequestNote(result)
             const noteConflict = sourceField !== "label"
                 && note.length > 0
@@ -753,6 +754,7 @@ PageStack {
             // not cleared when the URI omits 'amount=', and the review of an
             // incoming request shows the amount that stays.
             if (result.hasAmount) {
+                if (root.wallet.maximumRecipient === root.recipient) root.wallet.clearMaximum()
                 root.recipient.amount.satoshi = result.amountSats
             }
             const note = paymentRequestNote(result)

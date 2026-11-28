@@ -846,7 +846,7 @@ public:
         Q_EMIT totalAmountChanged();
     }
 
-    void setCurrent(QObject* recipient)
+    Q_INVOKABLE void setCurrent(QObject* recipient)
     {
         m_current = recipient;
         Q_EMIT currentChanged();
