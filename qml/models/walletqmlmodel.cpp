@@ -4,24 +4,11 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/walletqmlmodel.h>
-#include <qml/backendexecutor.h>
 
-#include <common/messages.h>
-#include <qml/bitcoinamount.h>
-#include <qml/models/addresslistmodel.h>
-#include <qml/models/paymentrequest.h>
-#include <qml/models/psbtqmlmodel.h>
-#include <qml/models/receiverequestentry.h>
-#include <qml/models/receiverequesthistorymodel.h>
-#include <qml/models/sendrecipient.h>
-#include <qml/models/sendrecipientslistmodel.h>
-#include <qml/models/signverifymessagemodel.h>
-#include <qml/models/walletunlock.h>
-#include <qml/models/walletqmlmodeltransaction.h>
-#include <qml/models/transactionflow.h>
-#include <qml/util.h>
-
+#include <addresstype.h>
 #include <chainparams.h>
+#include <common/messages.h>
+#include <common/paymentdestination.h>
 #include <common/types.h>
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
@@ -31,19 +18,32 @@
 #include <node/psbt.h>
 #include <node/transaction.h>
 #include <node/types.h>
-#include <addresstype.h>
 #include <outputtype.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <policy/truc_policy.h>
 #include <primitives/transaction.h>
 #include <psbt.h>
+#include <qml/backendexecutor.h>
+#include <qml/bitcoinamount.h>
 #include <qml/bitcoinunits.h>
+#include <qml/models/addresslistmodel.h>
+#include <qml/models/paymentrequest.h>
+#include <qml/models/psbtqmlmodel.h>
+#include <qml/models/receiverequestentry.h>
+#include <qml/models/receiverequesthistorymodel.h>
+#include <qml/models/sendrecipient.h>
+#include <qml/models/sendrecipientslistmodel.h>
+#include <qml/models/signverifymessagemodel.h>
+#include <qml/models/transactionflow.h>
+#include <qml/models/walletqmlmodeltransaction.h>
+#include <qml/models/walletunlock.h>
+#include <qml/util.h>
 #include <script/solver.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
-#include <util/result.h>
 #include <util/rbf.h>
+#include <util/result.h>
 #include <util/threadnames.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
@@ -68,8 +68,8 @@
 #include <limits>
 #include <optional>
 #include <string>
-#include <utility>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -230,7 +230,7 @@ std::optional<CTxDestination> PreviewChangeDestination(const OutputType change_t
 void ApplyPreviewChangeDestination(wallet::CCoinControl& coin_control, const OutputType change_type)
 {
     if (const auto destination = PreviewChangeDestination(change_type)) {
-        coin_control.destChange = *destination;
+        coin_control.destChange = PaymentDestination{*destination};
     }
 }
 
@@ -324,12 +324,12 @@ util::Result<wallet::CreatedTransactionResult> CreateSendAllTransaction(
     std::set<CTxDestination> destinations;
     for (size_t i = 0; i < recipients.size(); ++i) {
         const auto& recipient = recipients[i];
-        if (!destinations.insert(recipient.dest).second) {
+        if (!destinations.insert(recipient.dest.GetTxDestination()).second) {
             return util::Error{Untranslated("Each recipient must have a different address when using maximum.")};
         }
         const CAmount amount = static_cast<int>(i) == remainder_index ? 0 : recipient.nAmount;
         fixed_amount += amount;
-        tx.vout.emplace_back(amount, GetScriptForDestination(recipient.dest));
+        tx.vout.emplace_back(amount, GetScriptForDestination(recipient.dest.GetTxDestination()));
     }
     const auto size = wallet::CalculateMaximumSignedTxSize(CTransaction(tx), wallet);
     if (size.vsize < 0) return util::Error{Untranslated("Unable to determine the transaction size.")};
@@ -389,7 +389,7 @@ std::optional<SendFeePreview> EstimateInsufficientSelectedInputsFee(
     CAmount send_amount{0};
     for (const auto& recipient : recipients) {
         send_amount += recipient.nAmount;
-        tx.vout.emplace_back(recipient.nAmount, GetScriptForDestination(recipient.dest));
+        tx.vout.emplace_back(recipient.nAmount, GetScriptForDestination(recipient.dest.GetTxDestination()));
     }
     const auto size = wallet::CalculateMaximumSignedTxSize(CTransaction(tx), wallet, &control);
     if (size.vsize < 0) return std::nullopt;
@@ -497,7 +497,7 @@ std::optional<std::vector<wallet::CRecipient>> BuildRecipients(const SendRecipie
             return std::nullopt;
         }
 
-        vec_send.push_back({destination, recipient->cAmount(), false});
+        vec_send.push_back({PaymentDestination{destination}, recipient->cAmount(), false});
     }
 
     if (vec_send.empty()) {

@@ -54,9 +54,15 @@ public:
     bool transactionCanBeBroadcast(const Txid&) override { return false; }
     util::Expected<void, wallet::WalletError> rebroadcastTransaction(const Txid&) override { return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}}; }
     bool transactionCanBeBumped(const Txid&) override { return false; }
-    bool createBumpTransaction(const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&, CAmount&, CAmount&, CMutableTransaction&) override { return false; }
+    util::Expected<wallet::BumpTransactionResult, wallet::WalletError> createBumpTransaction(const Txid&, const wallet::CCoinControl&) override
+    {
+        return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}};
+    }
     bool signBumpTransaction(CMutableTransaction&) override { return false; }
-    bool commitBumpTransaction(const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid&) override { return false; }
+    util::Expected<wallet::BumpCommitResult, wallet::WalletError> commitBumpTransaction(const Txid&, CTransactionRef, const std::vector<bip352::SilentPaymentsDestination>&) override
+    {
+        return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}};
+    }
     CTransactionRef getTx(const Txid&) override { return {}; }
     interfaces::WalletTx getWalletTx(const Txid&) override { return {}; }
     std::set<interfaces::WalletTx> getWalletTxs() override { return {}; }
@@ -163,9 +169,9 @@ public:
     std::function<OutputType()> get_default_address_type_fn;
     std::function<std::unique_ptr<interfaces::Handler>(TransactionChangedFn)> handle_transaction_changed_fn;
     std::function<bool(const Txid&)> transaction_can_be_bumped_fn;
-    std::function<bool(const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&, CAmount&, CAmount&, CMutableTransaction&)> create_bump_transaction_fn;
+    std::function<util::Expected<wallet::BumpTransactionResult, wallet::WalletError>(const Txid&, const wallet::CCoinControl&)> create_bump_transaction_fn;
     std::function<bool(CMutableTransaction&)> sign_bump_transaction_fn;
-    std::function<bool(const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid&)> commit_bump_transaction_fn;
+    std::function<util::Expected<wallet::BumpCommitResult, wallet::WalletError>(const Txid&, CTransactionRef, const std::vector<bip352::SilentPaymentsDestination>&)> commit_bump_transaction_fn;
 
     struct Calls {
         CallCounter getNewDestination{"getNewDestination"};
@@ -279,11 +285,11 @@ public:
         return transaction_can_be_bumped_fn ? transaction_can_be_bumped_fn(txid) : false;
     }
 
-    bool createBumpTransaction(const Txid& txid, const wallet::CCoinControl& coin_control, std::vector<bilingual_str>& errors,
-                               CAmount& old_fee, CAmount& new_fee, CMutableTransaction& mtx) override
+    util::Expected<wallet::BumpTransactionResult, wallet::WalletError> createBumpTransaction(const Txid& txid, const wallet::CCoinControl& coin_control) override
     {
         ++calls.createBumpTransaction;
-        return create_bump_transaction_fn ? create_bump_transaction_fn(txid, coin_control, errors, old_fee, new_fee, mtx) : false;
+        if (create_bump_transaction_fn) return create_bump_transaction_fn(txid, coin_control);
+        return StubWallet::createBumpTransaction(txid, coin_control);
     }
 
     bool signBumpTransaction(CMutableTransaction& mtx) override
@@ -292,10 +298,11 @@ public:
         return sign_bump_transaction_fn ? sign_bump_transaction_fn(mtx) : false;
     }
 
-    bool commitBumpTransaction(const Txid& txid, CMutableTransaction&& mtx, std::vector<bilingual_str>& errors, Txid& bumped_txid) override
+    util::Expected<wallet::BumpCommitResult, wallet::WalletError> commitBumpTransaction(const Txid& txid, CTransactionRef tx, const std::vector<bip352::SilentPaymentsDestination>& sp_recipients) override
     {
         ++calls.commitBumpTransaction;
-        return commit_bump_transaction_fn ? commit_bump_transaction_fn(txid, std::move(mtx), errors, bumped_txid) : false;
+        if (commit_bump_transaction_fn) return commit_bump_transaction_fn(txid, std::move(tx), sp_recipients);
+        return StubWallet::commitBumpTransaction(txid, std::move(tx), sp_recipients);
     }
 
 private:
