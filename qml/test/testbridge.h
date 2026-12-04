@@ -43,6 +43,7 @@
 ///   {"cmd": "list_objects"}
 ///   {"cmd": "close_window"}
 ///   {"cmd": "set_clipboard_text", "text": "<value>"}
+///   {"cmd": "text_locations", "text": "<value>"}
 class TestBridge : public QObject
 {
     Q_OBJECT
@@ -65,8 +66,11 @@ private:
         int depth;
     };
 
-    /// Find a QObject by objectName, searching the entire QML tree.
+    /// Find a QObject by objectName, searching the selected wallet view first.
+    /// Returns nullptr when the name is missing or ambiguous; see lookupErrorResponse().
     QObject* findObjectByName(const QString& name) const;
+    /// Explain the last failed findObjectByName() call.
+    QByteArray lookupErrorResponse(const QString& name) const;
     QObject* findNamedObjectInSubtree(QObject* root, const QString& name) const;
     QObject* findListItem(QObject* view_obj, int row) const;
     QObject* resolveCurrentLeafItem(QObject* item) const;
@@ -99,6 +103,7 @@ private:
     QByteArray cmdListObjects();
     QByteArray cmdCloseWindow();
     QByteArray cmdSetClipboardText(const QString& text);
+    QByteArray cmdTextLocations(const QString& text);
 
     /// Build a JSON error response.
     static QByteArray errorResponse(const QString& message);
@@ -108,6 +113,7 @@ private:
     std::vector<QLocalSocket*> m_clients;
     QHash<QLocalSocket*, QByteArray> m_read_buffers;
     bool m_processing_client_data{false};
+    mutable QString m_last_lookup_error;
     bool m_pending_client_data{false};
 };
 

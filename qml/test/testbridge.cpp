@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/test/testbridge.h>
+#include <qml/test/click_helpers.h>
+#include <qml/test/object_lookup.h>
 
 #include <QClipboard>
 #include <QCoreApplication>
@@ -23,6 +25,7 @@
 #include <QCloseEvent>
 #include <QQmlContext>
 #include <QScopedValueRollback>
+#include <QSet>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -37,116 +40,36 @@ QByteArray okResponse()
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
 }
 
+QByteArray clickError(const QString& message)
+{
+    QJsonObject resp;
+    resp[QStringLiteral("error")] = message;
+    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+}
+
 QByteArray clickObject(QObject* obj)
 {
     if (!obj) {
-        QJsonObject resp;
-        resp[QStringLiteral("error")] = QStringLiteral("Cannot click null object");
-        return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+        return clickError(QStringLiteral("Cannot click null object"));
     }
 
-    // Preferred path: AbstractButton::click() runs the full press/release/
-    // clicked pipeline synchronously and toggles `checked` when checkable.
-    // Available on QQuickAbstractButton from Qt 6.8+ (Q_REVISION(6, 8)).
+    if (auto* item = qobject_cast<QQuickItem*>(obj)) {
+        QString error;
+        if (!qmltest::ClickQuickItem(item, &error, 5'000, /*fail_fast_if_disabled=*/true)) {
+            return clickError(error);
+        }
+        return okResponse();
+    }
+
     const QMetaObject* meta = obj->metaObject();
-    if (int idx = meta->indexOfMethod("click()"); idx >= 0) {
-        if (meta->method(idx).invoke(obj, Qt::DirectConnection)) return okResponse();
+    if (meta->indexOfProperty("enabled") >= 0 && !obj->property("enabled").toBool()) {
+        return clickError(QStringLiteral("Cannot click disabled object"));
     }
     if (int idx = meta->indexOfMethod("trigger()"); idx >= 0) {
         if (meta->method(idx).invoke(obj, Qt::DirectConnection)) return okResponse();
     }
 
-    // Qt < 6.8 does not expose QQuickAbstractButton::click(). Prefer a real
-    // mouse press/release before falling back to raw signal emission so QML
-    // handlers run the same way they do for user clicks.
-    if (auto* item = qobject_cast<QQuickItem*>(obj)) {
-        QQuickWindow* window = item->window();
-        if (window && item->isVisible() && item->isEnabled() &&
-            item->width() > 0 && item->height() > 0) {
-            QTimer clicked_timer;
-            QMetaObject::Connection clicked_connection;
-            if (meta->indexOfSignal("clicked()") >= 0) {
-                clicked_timer.setSingleShot(true);
-                clicked_timer.setInterval(10000);
-                clicked_connection = QObject::connect(
-                    obj,
-                    SIGNAL(clicked()),
-                    &clicked_timer,
-                    SLOT(stop()),
-                    Qt::DirectConnection);
-                if (clicked_connection) clicked_timer.start();
-            }
-
-            const QPointF center = item->mapToScene(
-                QPointF(item->width() / 2.0, item->height() / 2.0));
-            const QPoint pos = center.toPoint();
-
-            QMouseEvent press(QEvent::MouseButtonPress, pos, window->mapToGlobal(pos),
-                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-            QMouseEvent release(QEvent::MouseButtonRelease, pos, window->mapToGlobal(pos),
-                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-
-            QCoreApplication::sendEvent(window, &press);
-            QCoreApplication::sendEvent(window, &release);
-            QCoreApplication::processEvents();
-
-            if (clicked_connection) {
-                const bool clicked_emitted{!clicked_timer.isActive()};
-                QObject::disconnect(clicked_connection);
-                clicked_timer.stop();
-                if (clicked_emitted) return okResponse();
-            } else {
-                return okResponse();
-            }
-        }
-    }
-
-    // Last resort: invoke the same user-action signals a checkable button
-    // would normally emit. Qt < 6.8 does not expose AbstractButton::click(),
-    // and the synthetic mouse path is not reliable for every control/backend.
-    // `toggle()` updates `checked`, while `toggled()` and `clicked()` run QML
-    // handlers such as onToggled/onClicked.
-    bool invoked_any{false};
-    if (obj->property("checkable").toBool()) {
-        QTimer toggled_timer;
-        QMetaObject::Connection toggled_connection;
-        if (meta->indexOfSignal("toggled()") >= 0) {
-            toggled_timer.setSingleShot(true);
-            toggled_timer.setInterval(10000);
-            toggled_connection = QObject::connect(
-                obj,
-                SIGNAL(toggled()),
-                &toggled_timer,
-                SLOT(stop()),
-                Qt::DirectConnection);
-            if (toggled_connection) toggled_timer.start();
-        }
-
-        bool toggled_checked{false};
-        if (int idx = meta->indexOfMethod("toggle()"); idx >= 0) {
-            toggled_checked = meta->method(idx).invoke(obj, Qt::DirectConnection);
-            invoked_any |= toggled_checked;
-        }
-
-        if (toggled_connection) {
-            const bool toggled_emitted{!toggled_timer.isActive()};
-            QObject::disconnect(toggled_connection);
-            toggled_timer.stop();
-            if (toggled_checked && !toggled_emitted) {
-                if (int idx = meta->indexOfSignal("toggled()"); idx >= 0) {
-                    invoked_any |= meta->method(idx).invoke(obj, Qt::DirectConnection);
-                }
-            }
-        }
-    }
-    if (int idx = meta->indexOfSignal("clicked()"); idx >= 0) {
-        invoked_any |= meta->method(idx).invoke(obj, Qt::DirectConnection);
-    }
-    if (invoked_any) return okResponse();
-
-    QJsonObject resp;
-    resp[QStringLiteral("error")] = QStringLiteral("Cannot click object");
-    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+    return clickError(QStringLiteral("Cannot click object"));
 }
 
 struct KeyStroke {
@@ -286,58 +209,17 @@ void TestBridge::handleClientDisconnected()
 
 QObject* TestBridge::findObjectByName(const QString& name) const
 {
-    // Traverse both QObject children and visual childItems so that items
-    // pushed into a StackView (which are visual children before QObject
-    // parenting is fully settled) are also reachable.
-    QList<QObject*> matches;
-    QSet<const QObject*> visited;
+    // Use the integration fixture's rules: search the selected wallet's view
+    // first, and report duplicate names instead of picking an arbitrary copy.
+    const auto found = qmltest::FindInApplication(m_engine->rootObjects(), name);
+    m_last_lookup_error = found.error;
+    return found.object;
+}
 
-    struct Visitor {
-        const QString& name;
-        QList<QObject*>& matches;
-        QSet<const QObject*>& visited;
-        void visit(QObject* root) {
-            if (!root || visited.contains(root)) return;
-            visited.insert(root);
-            if (root->objectName() == name) matches.append(root);
-            for (QObject* child : root->children()) visit(child);
-            if (auto* item = qobject_cast<QQuickItem*>(root)) {
-                for (QQuickItem* vchild : item->childItems()) visit(vchild);
-            }
-        }
-    } visitor{name, matches, visited};
-
-    for (QObject* root : m_engine->rootObjects()) {
-        visitor.visit(root);
-    }
-
-    if (matches.isEmpty()) return nullptr;
-
-    // Prefer a visible QQuickItem (important when StackView keeps
-    // hidden pages in the tree with duplicate objectNames).
-    for (QObject* obj : matches) {
-        auto* item = qobject_cast<QQuickItem*>(obj);
-        if (item && item->isVisible()) return obj;
-    }
-
-    // Popups are QObjects rather than QQuickItems. Multiple pages may own
-    // the same shared modal component; prefer the one that is currently open.
-    for (QObject* obj : matches) {
-        if (obj->property("visible").toBool()) return obj;
-    }
-    // Each open wallet has its own pages, so closed popups share names across
-    // wallets. Prefer one declared inside a visible item, which belongs to
-    // the wallet that is shown.
-    for (QObject* obj : matches) {
-        for (QObject* parent = obj->parent(); parent; parent = parent->parent()) {
-            if (auto* item = qobject_cast<QQuickItem*>(parent)) {
-                if (item->isVisible()) return obj;
-                break;
-            }
-        }
-    }
-    // Fall back to the first match.
-    return matches.first();
+QByteArray TestBridge::lookupErrorResponse(const QString& name) const
+{
+    if (m_last_lookup_error.isEmpty()) return errorResponse(QStringLiteral("Object not found: %1").arg(name));
+    return errorResponse(QStringLiteral("Object name %1 is ambiguous: %2").arg(name, m_last_lookup_error));
 }
 
 QObject* TestBridge::findNamedObjectInSubtree(QObject* root, const QString& name) const
@@ -540,6 +422,8 @@ QByteArray TestBridge::processCommand(const QByteArray& json_cmd)
         return okResponse();
     } else if (cmd == QLatin1String("set_clipboard_text")) {
         return cmdSetClipboardText(obj.value(QStringLiteral("text")).toString());
+    } else if (cmd == QLatin1String("text_locations")) {
+        return cmdTextLocations(obj.value(QStringLiteral("text")).toString());
     }
 
     return errorResponse(QStringLiteral("Unknown command: %1").arg(cmd));
@@ -619,7 +503,7 @@ QByteArray TestBridge::cmdGetProperty(const QString& object_name, const QString&
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     auto resolvePropertyPath = [](QObject* target, const QString& path) -> QVariant {
@@ -681,12 +565,14 @@ QByteArray TestBridge::cmdClick(const QString& object_name)
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QByteArray response = clickObject(obj);
-    if (QJsonDocument::fromJson(response).object().contains(QStringLiteral("error"))) {
-        return errorResponse(QStringLiteral("Cannot click object: %1").arg(object_name));
+    const QJsonObject parsed = QJsonDocument::fromJson(response).object();
+    if (parsed.contains(QStringLiteral("error"))) {
+        return errorResponse(QStringLiteral("Cannot click object %1: %2")
+                                 .arg(object_name, parsed.value(QStringLiteral("error")).toString()));
     }
     return response;
 }
@@ -699,7 +585,7 @@ QByteArray TestBridge::cmdSetProperty(const QString& object_name, const QString&
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
     if (!obj->property(prop.toUtf8().constData()).isValid()) {
         return errorResponse(QStringLiteral("Object %1 has no property %2").arg(object_name, prop));
@@ -729,7 +615,7 @@ QByteArray TestBridge::cmdInvoke(const QString& object_name, const QString& meth
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     const QMetaObject* meta = obj->metaObject();
@@ -774,7 +660,7 @@ QByteArray TestBridge::cmdInvokePropertyObject(const QString& object_name, const
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QObject* property_object = obj->property(prop.toUtf8().constData()).value<QObject*>();
@@ -826,7 +712,7 @@ QByteArray TestBridge::cmdSetText(const QString& object_name, const QString& tex
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     // Try "text" property first (covers TextField, TextInput, TextArea, etc.)
@@ -869,7 +755,7 @@ QByteArray TestBridge::cmdTypeText(const QString& object_name, const QString& te
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     auto* item = qobject_cast<QQuickItem*>(obj);
@@ -1046,6 +932,10 @@ QByteArray TestBridge::cmdWaitForProperty(const QString& object_name, const QStr
         return QJsonDocument(resp).toJson(QJsonDocument::Compact);
     }
 
+    if (!m_last_lookup_error.isEmpty()) {
+        return errorResponse(QStringLiteral("Timed out waiting for property: %1.%2; the name is ambiguous: %3")
+                                 .arg(object_name, prop, m_last_lookup_error));
+    }
     return errorResponse(QStringLiteral("Timed out waiting for property: %1.%2").arg(object_name, prop));
 }
 
@@ -1057,7 +947,7 @@ QByteArray TestBridge::cmdGetText(const QString& object_name)
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QVariant text_val = obj->property("text");
@@ -1078,7 +968,7 @@ QByteArray TestBridge::cmdClickListItem(const QString& view_object_name, int row
 
     QObject* view_obj = findObjectByName(view_object_name);
     if (!view_obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(view_object_name));
+        return lookupErrorResponse(view_object_name);
     }
 
     QObject* target_obj = findListItem(view_obj, row_index);
@@ -1111,7 +1001,7 @@ QByteArray TestBridge::cmdGetListItemProperty(const QString& view_object_name, i
 
     QObject* view_obj = findObjectByName(view_object_name);
     if (!view_obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(view_object_name));
+        return lookupErrorResponse(view_object_name);
     }
 
     QObject* item_obj = findListItem(view_obj, row_index);
@@ -1261,6 +1151,21 @@ QByteArray TestBridge::cmdSetClipboardText(const QString& text)
     QGuiApplication::clipboard()->setText(text);
     QJsonObject resp;
     resp[QStringLiteral("ok")] = true;
+    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+}
+
+QByteArray TestBridge::cmdTextLocations(const QString& text)
+{
+    if (text.isEmpty()) {
+        return errorResponse(QStringLiteral("text is required"));
+    }
+    QJsonArray locations;
+    for (QObject* root : m_engine->rootObjects()) {
+        for (const auto& location : qmltest::SecretTextLocations(root, text)) locations.append(location);
+    }
+    QJsonObject resp;
+    resp[QStringLiteral("ok")] = true;
+    resp[QStringLiteral("locations")] = locations;
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
 }
 

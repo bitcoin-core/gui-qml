@@ -27,14 +27,17 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/lib)
 # Include Find*.cmake files
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake/module)
 
+option(ENABLE_TEST_AUTOMATION "Enable test automation bridge for QML UI testing" OFF)
+
 # Qt dependencies QML
 set(qt_components Core Gui LinguistTools Widgets Network Qml Quick QuickControls2 Svg)
+if(ENABLE_TEST_AUTOMATION)
+  list(APPEND qt_components Test QuickTest)
+endif()
 find_package(Qt 6.2 MODULE REQUIRED
     COMPONENTS ${qt_components}
 )
 find_package(QRencode MODULE REQUIRED)
-
-option(ENABLE_TEST_AUTOMATION "Enable test automation bridge for QML UI testing" OFF)
 
 # Do not build any executable targets from bitcoin submodule
 set(BUILD_BENCH OFF)
@@ -114,6 +117,7 @@ target_compile_definitions(bitcoinqml
 )
 if(ENABLE_TEST_AUTOMATION)
   target_compile_definitions(bitcoinqml PUBLIC ENABLE_TEST_AUTOMATION)
+  target_link_libraries(bitcoinqml PRIVATE Qt6::Test Qt6::QuickTest)
 endif()
 target_include_directories(bitcoinqml
   PRIVATE

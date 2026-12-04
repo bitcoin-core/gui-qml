@@ -178,9 +178,8 @@ def update_settings_json(datadir, updates):
 class WalletFlowHarness:
     """Launches the QML GUI and optional source bitcoind with isolated datadirs."""
 
-    def __init__(self, name, port_offset):
+    def __init__(self, name):
         self.name = name
-        self.port_offset = port_offset
         self.gui_binary = find_gui_binary()
         self.bitcoind_binary = None
         self.tmpdir = tempfile.mkdtemp(prefix=f"{name}_")
