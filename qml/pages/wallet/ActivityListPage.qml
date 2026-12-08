@@ -95,6 +95,11 @@ Page {
         return value
     }
 
+    function defaultExportFileUrl() {
+        const stamp = Qt.formatDateTime(new Date(), "yyyy-MM-dd-HHmm")
+        return walletController.homeFileUrl("activity-" + stamp + ".csv")
+    }
+
     function exportActivity(path) {
         const ok = activityFilterProxy.exportCsv(normalizeLocalPath(path))
         exportSucceeded = ok
@@ -168,8 +173,13 @@ Page {
     AppFileDialog {
         id: exportDialog
         objectName: "activityExportDialog"
+        //: Title of the file save dialog opened by the Export CSV entry in the Activity page's overflow menu.
+        //: The dialog writes the list of transactions currently shown in Activity to a CSV file.
+        title: qsTr("Export activity to CSV")
         defaultSuffix: "csv"
         fileMode: AppFileDialog.SaveFile
+        currentFolder: walletController.homeFolderUrl()
+        currentFile: root.defaultExportFileUrl()
         nameFilters: [qsTr("Comma separated file (*.csv)")]
         onAccepted: root.exportActivity(exportDialog.selectedFile.toString())
     }
@@ -604,7 +614,10 @@ Page {
                     const path = automationExportPathField.text
                     automationExportPathField.text = ""
                     root.exportActivity(path)
-                } else exportDialog.open()
+                } else {
+                    exportDialog.currentFile = root.defaultExportFileUrl()
+                    exportDialog.open()
+                }
             }
         }
     }
