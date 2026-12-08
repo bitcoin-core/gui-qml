@@ -5,6 +5,22 @@
 #include <qml/localeformat.h>
 
 #include <QList>
+#include <QStringView>
+
+namespace {
+// QLocale ignores @modifiers, so sr@latin would get Cyrillic month names.
+QLocale LocaleForLanguage(const QString& language)
+{
+    const qsizetype at = language.indexOf(u'@');
+    const QLocale base(language.left(at));
+    if (at < 0) return base;
+    const QStringView modifier = QStringView{language}.mid(at + 1);
+    const QLocale::Script script = modifier.endsWith(u"latin") ? QLocale::LatinScript : QLocale::codeToScript(modifier);
+    if (script == QLocale::AnyScript) return base;
+    const QLocale scripted(base.language(), script, base.territory());
+    return scripted.language() == base.language() ? scripted : base;
+}
+} // namespace
 
 LocaleFormat& LocaleFormat::instance()
 {
@@ -23,7 +39,14 @@ void LocaleFormat::setLanguage(const QString& language)
 QLocale LocaleFormat::locale()
 {
     const QString& language = instance().m_language;
-    return language.isEmpty() ? QLocale() : QLocale(language);
+    return language.isEmpty() ? QLocale() : LocaleForLanguage(language);
+}
+
+QString LocaleFormat::name() const
+{
+    const QLocale current = locale();
+    // name() drops the script; keep it when QML rebuilds the locale.
+    return QLocale(current.name()).script() == current.script() ? current.name() : current.bcp47Name();
 }
 
 QString LocaleFormat::latinDigits(QString text, const QLocale& locale)

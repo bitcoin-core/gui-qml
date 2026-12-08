@@ -73,6 +73,7 @@ private Q_SLOTS:
     void updateStatus_setsCountsForBalance();
     void dateTimeString_localizesMonthNames();
     void dateTimeString_followsAppLanguageWithLatinDigits();
+    void dateTimeString_followsLanguageScriptModifier();
 };
 
 void TransactionTests::initTestCase()
@@ -213,6 +214,25 @@ void TransactionTests::dateTimeString_followsAppLanguageWithLatinDigits()
     QVERIFY(localized.contains(QLocale{QLocale::Arabic}.monthName(3)));
     QVERIFY(localized.contains(QStringLiteral("15")));
     QVERIFY(localized.contains(QStringLiteral("2000")));
+}
+
+void TransactionTests::dateTimeString_followsLanguageScriptModifier()
+{
+    const QDateTime past{QDate{2000, 3, 15}, QTime{12, 0}};
+    Transaction tx{uint256{1}, past.toSecsSinceEpoch()};
+    const auto restore = qScopeGuard([] { LocaleFormat::setLanguage(QString{}); });
+
+    for (const QString& tag : {QStringLiteral("sr@latin"), QStringLiteral("sr@ijekavianlatin")}) {
+        LocaleFormat::setLanguage(tag);
+        QVERIFY(tx.dateTimeString().contains(QLocale{QLocale::Serbian, QLocale::LatinScript, QLocale::Serbia}.monthName(3)));
+        QCOMPARE(QLocale{LocaleFormat::instance().name()}.script(), QLocale::LatinScript);
+    }
+
+    LocaleFormat::setLanguage(QStringLiteral("uz@Cyrl"));
+    QCOMPARE(LocaleFormat::locale().script(), QLocale::CyrillicScript);
+
+    LocaleFormat::setLanguage(QStringLiteral("kk@latin"));
+    QCOMPARE(LocaleFormat::locale().language(), QLocale::Kazakh);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

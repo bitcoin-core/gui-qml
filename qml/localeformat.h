@@ -29,7 +29,7 @@ public:
     static QString format(const QDateTime& date_time, const QString& pattern);
     static QString format(const QDate& date, const QString& pattern);
 
-    QString name() const { return locale().name(); }
+    QString name() const;
     QString shortDateTimePattern() const { return locale().dateTimeFormat(QLocale::ShortFormat); }
 
     Q_INVOKABLE QString formatDate(const QDateTime& date_time, const QString& pattern) const
