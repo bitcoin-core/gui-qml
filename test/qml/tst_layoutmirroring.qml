@@ -29,6 +29,11 @@ TestCase {
     }
 
     Component {
+        id: signalSpyComponent
+        SignalSpy {}
+    }
+
+    Component {
         id: iconComponent
         Icon { color: "white" }
     }
@@ -77,6 +82,15 @@ TestCase {
             minimumMenuWidth: 320
             model: [{ text: "One", value: 1 }]
             currentValue: 1
+        }
+    }
+
+    Component {
+        id: segmentedPickerComponent
+        SegmentedPicker {
+            width: 300
+            model: ["Automatic", "Manual"]
+            onSelected: function(index, option) { currentIndex = index }
         }
     }
 
@@ -287,6 +301,33 @@ TestCase {
         keyClick(Qt.Key_Right)
         keyClick(Qt.Key_Right)
         compare(calendar.calendarFocusDate.getDate(), 9)
+    }
+
+    function test_segmentedPickerArrowKeysFollowTheSegments() {
+        const picker = create(segmentedPickerComponent, rtlHost, { currentIndex: 1 })
+        const spy = createTemporaryObject(signalSpyComponent, picker, { target: picker, signalName: "selected" })
+        const automatic = picker.itemAt(0)
+        const manual = picker.itemAt(1)
+        verify(manual.mapToItem(picker, 0, 0).x < automatic.mapToItem(picker, 0, 0).x)
+        manual.forceActiveFocus()
+        keyClick(Qt.Key_Left)
+        compare(spy.count, 0)
+        compare(picker.currentIndex, 1)
+        keyClick(Qt.Key_Right)
+        compare(spy.count, 1)
+        compare(picker.currentIndex, 0)
+        verify(automatic.activeFocus)
+        keyClick(Qt.Key_Right)
+        compare(spy.count, 1)
+        keyClick(Qt.Key_Left)
+        compare(picker.currentIndex, 1)
+
+        const ltrPicker = create(segmentedPickerComponent, ltrHost, { currentIndex: 1 })
+        ltrPicker.itemAt(1).forceActiveFocus()
+        keyClick(Qt.Key_Right)
+        compare(ltrPicker.currentIndex, 1)
+        keyClick(Qt.Key_Left)
+        compare(ltrPicker.currentIndex, 0)
     }
 
     function test_splitViewPutsThePrimaryColumnOnTheRight() {
