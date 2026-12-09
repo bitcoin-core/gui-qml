@@ -92,16 +92,40 @@ bool ErrorContains(const QString& error, const QString& needle)
     return error.contains(needle, Qt::CaseInsensitive);
 }
 
-// The import rescans from the oldest timestamp, which a pruned node may no longer have.
-bool ScanBlocksPruned(interfaces::Chain& chain, std::optional<int64_t> oldest)
+// The lowest height from which the node has every block up to the tip, or
+// nullopt when it has them all. A pruned node dropped the older ones, and an
+// assumeutxo node may not have them yet.
+std::optional<int> FirstStoredHeight(interfaces::Chain& chain)
 {
-    if (!chain.havePruned()) return false;
+    // Like the wallet's check at load, only walk the blocks when some can be missing.
+    if (!chain.havePruned() && !chain.hasAssumedValidChain()) return std::nullopt;
+    const std::optional<int> tip{chain.getHeight()};
+    if (!tip) return std::nullopt;
+    int height{*tip};
+    while (height > 0 && chain.haveBlockOnDisk(height - 1)) --height;
+    if (height == 0) return std::nullopt;
+    return height;
+}
+
+// The import rescans from the oldest timestamp, so it needs the blocks from then.
+bool ScanBlocksMissing(interfaces::Chain& chain, std::optional<int> first_stored, std::optional<int64_t> oldest)
+{
     int height{0};
-    if (!oldest || !chain.findFirstBlockWithTimeAndHeight(*oldest - TIMESTAMP_WINDOW, 0, interfaces::FoundBlock().height(height))) {
+    if (!first_stored || !oldest ||
+        !chain.findFirstBlockWithTimeAndHeight(*oldest - TIMESTAMP_WINDOW, 0, interfaces::FoundBlock().height(height))) {
         return false;
     }
-    const std::optional<int> prune_height{chain.getPruneHeight()};
-    return prune_height && height <= *prune_height;
+    return height < *first_stored;
+}
+
+// The oldest birth time whose rescan starts at a stored block, or nullopt for any.
+std::optional<int64_t> EarliestScanTime(interfaces::Chain& chain)
+{
+    const std::optional<int> first{FirstStoredHeight(chain)};
+    int64_t max_time{0};
+    if (!first || !chain.findBlock(chain.getBlockHash(*first - 1), interfaces::FoundBlock().maxTime(max_time))) return std::nullopt;
+    // The rescan starts at the first block with a later maximum time than this, less the window.
+    return max_time + TIMESTAMP_WINDOW + 1;
 }
 
 // remove() only unloads the wallet. Its files are deleted too, so the name can
@@ -1009,14 +1033,28 @@ void WalletQmlController::createWatchOnlyWallet(const QString& name, const QStri
         // Checked before the wallet file exists, so another date can be tried with the same name.
         wallet::WalletContext* context{node->walletLoader().context()};
         if (!context || !context->chain) return QString{};
-        if (ScanBlocksPruned(*context->chain, oldest_dated)) {
-            return WalletQmlController::tr("This node no longer has the blocks from when these descriptors were created, so it can't find their older transactions. Import them on a node that keeps all blocks.");
+        const std::optional<int> first_stored{FirstStoredHeight(*context->chain)};
+        if (ScanBlocksMissing(*context->chain, first_stored, oldest_dated)) {
+            return WalletQmlController::tr("This node doesn't have the blocks from when these descriptors were created, so it can't find their older transactions. Import them on a node that has all blocks.");
         }
-        if (ScanBlocksPruned(*context->chain, chosen_date)) {
-            return WalletQmlController::tr("This node no longer has the blocks from when this wallet was created, so it can't find the older transactions. Choose a later date, or import it on a node that keeps all blocks.");
+        if (ScanBlocksMissing(*context->chain, first_stored, chosen_date)) {
+            return WalletQmlController::tr("This node doesn't have the blocks from when this wallet was created, so it can't find the older transactions. Choose a later date, or import it on a node that has all blocks.");
         }
         return QString{};
     }, control);
+}
+
+void WalletQmlController::refreshImportHistoryStart()
+{
+    m_wallet_command_executor->submit(this, [node = &m_node] {
+        wallet::WalletContext* context{node->walletLoader().context()};
+        if (!context || !context->chain) return qint64{-1};
+        return qint64{EarliestScanTime(*context->chain).value_or(-1)};
+    }, [this](qint64 start) {
+        if (m_import_history_start == start) return;
+        m_import_history_start = start;
+        Q_EMIT importHistoryStartChanged();
+    });
 }
 
 void WalletQmlController::importWallet(const QString& path)

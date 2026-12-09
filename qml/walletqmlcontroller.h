@@ -80,6 +80,8 @@ class WalletQmlController : public QObject
     Q_PROPERTY(QString walletLocationOpenError READ walletLocationOpenError NOTIFY walletLocationOpenErrorChanged)
     //! How much of its rescan a view-only import has done, in percent, or -1.
     Q_PROPERTY(int importProgress READ importProgress NOTIFY importProgressChanged)
+    //! The oldest birth time, in seconds, whose transactions this node can find, or -1 for any.
+    Q_PROPERTY(qint64 importHistoryStart READ importHistoryStart NOTIFY importHistoryStartChanged)
 
 public:
     using OpenLocalPathFn = std::function<bool(const QString&)>;
@@ -109,6 +111,8 @@ public:
     Q_INVOKABLE QVariantMap describeViewOnlyImport(const QString& import_text, const QString& address_type = {}) const;
     //! Stops a view-only import. Its wallet is deleted.
     Q_INVOKABLE void cancelViewOnlyImport();
+    //! Updates importHistoryStart, which changes as the node prunes or syncs.
+    Q_INVOKABLE void refreshImportHistoryStart();
     Q_INVOKABLE QString normalizeWalletPath(const QString& path) const;
     Q_INVOKABLE bool walletPathExists(const QString& path) const;
     Q_INVOKABLE QString homePath() const;
@@ -148,6 +152,7 @@ public:
     QString suggestedExternalSignerWalletName() const { return m_suggested_external_signer_wallet_name; }
     QString walletLocationOpenError() const { return m_wallet_location_open_error; }
     int importProgress() const { return m_import_progress; }
+    qint64 importHistoryStart() const { return m_import_history_start; }
     void setOpenLocalPathFnForTesting(OpenLocalPathFn fn);
     void setResumeImportFnForTesting(ResumeImportFn fn);
 
@@ -186,6 +191,7 @@ Q_SIGNALS:
     void closePaymentRequestDetailRequested(WalletQmlModel* wallet);
     void walletLocationOpenErrorChanged();
     void importProgressChanged();
+    void importHistoryStartChanged();
 
 public Q_SLOTS:
     void initialize();
@@ -285,6 +291,7 @@ private:
     std::unique_ptr<BackendExecutor> m_import_rescan_executor;
     std::shared_ptr<RescanControl> m_import_control;
     int m_import_progress{-1};
+    qint64 m_import_history_start{-1};
 
     // Suppress the global wallet-loaded notification while a multi-step create
     // flow (watch-only) finishes setup. The worker result publishes the wallet

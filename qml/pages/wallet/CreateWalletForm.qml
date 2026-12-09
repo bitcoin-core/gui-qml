@@ -28,9 +28,11 @@ OnboardingView {
     readonly property var importInfo: needsAddressType && loadedChildView.addressTypeChoice.length > 0
         ? walletController.describeViewOnlyImport(loadedChildView.importText, loadedChildView.addressTypeChoice) : keyInfo
     readonly property bool needsBirthDate: importInfo.status === "valid" && importInfo.needsBirthDate === true
+    // A pruned node, or one still syncing from a snapshot, can't search before this.
+    readonly property real historyStart: walletController.importHistoryStart
     readonly property bool importReady: importInfo.status === "valid"
         && (!needsAddressType || loadedChildView.addressTypeChoice.length > 0)
-        && (!needsBirthDate || loadedChildView.birthChoice.length > 0)
+        && (!needsBirthDate || birthChoiceAvailable(loadedChildView.birthChoice))
     readonly property bool passwordsMatch: loadedChildView
         && loadedChildView.passwordText.length > 0
         && loadedChildView.passwordText === loadedChildView.confirmText
@@ -44,15 +46,42 @@ OnboardingView {
     // birthTime is in seconds, or -1 when the input has its own dates.
     signal createRequested(string name, string importText, string passphrase, real birthTime, string addressType)
 
-    function birthTime() {
-        if (!needsBirthDate) return -1
+    function birthTimeFor(choice) {
         const now = Math.floor(Date.now() / 1000)
         const day = 24 * 60 * 60
-        switch (loadedChildView.birthChoice) {
+        switch (choice) {
         case "month": return now - 31 * day
         case "year": return now - 366 * day
+        case "kept": return historyStart
         default: return 0
         }
+    }
+
+    function birthChoiceAvailable(choice) {
+        return choice.length > 0 && (historyStart < 0 || birthTimeFor(choice) >= historyStart)
+    }
+
+    function birthTime() {
+        return needsBirthDate ? birthTimeFor(loadedChildView.birthChoice) : -1
+    }
+
+    function birthOptions() {
+        const options = [
+            { "choice": "month", "text": qsTr("In the last month"),
+              "description": qsTr("Fastest. Finds transactions from the last 31 days.") },
+            { "choice": "year", "text": qsTr("In the last year"),
+              "description": qsTr("Finds transactions from the last 12 months.") },
+            { "choice": "unknown", "text": qsTr("Earlier, or not sure"),
+              "description": qsTr("Searches the whole blockchain. This can take hours.") }
+        ]
+        if (historyStart >= 0) {
+            options.push({ "choice": "kept",
+                //: %1 is the date of the oldest block this node has.
+                "text": qsTr("Since %1").arg(new Date(historyStart * 1000).toLocaleDateString(Qt.locale(), "d MMM yyyy")),
+                "description": qsTr("Finds transactions since the oldest block this node has. Earlier ones won't show.") })
+        }
+        options.sort(function(a, b) { return birthTimeFor(b.choice) - birthTimeFor(a.choice) })
+        return options
     }
 
     function importSummary() {
@@ -118,6 +147,8 @@ OnboardingView {
         if (root.watchOnly || root.loadedChildView.encryptWallet) root.submit()
         else root.loadedChildView.openUnencryptedWarning()
     }
+
+    onNeedsBirthDateChanged: if (needsBirthDate) walletController.refreshImportHistoryStart()
 
     // Choices made for one key or set of descriptors do not carry over to another.
     onImportIdChanged: {
@@ -477,25 +508,26 @@ OnboardingView {
 
             ButtonGroup { id: birthGroup }
 
-            Repeater {
-                model: [
-                    { "choice": "month", "text": qsTr("In the last month"),
-                      "description": qsTr("Fastest. Finds transactions from the last 31 days.") },
-                    { "choice": "year", "text": qsTr("In the last year"),
-                      "description": qsTr("Finds transactions from the last 12 months.") },
-                    { "choice": "unknown", "text": qsTr("Earlier, or not sure"),
-                      "description": qsTr("Searches the whole blockchain. This can take hours.") }
-                ]
-                OptionButton {
-                    required property var modelData
-                    objectName: "watchOnlyBirth_" + modelData.choice
-                    Layout.fillWidth: true
-                    ButtonGroup.group: birthGroup
-                    surfaceSelectionStyle: true
-                    text: modelData.text
-                    description: modelData.description
-                    selected: fields.birthChoice === modelData.choice
-                    onClicked: fields.birthChoice = modelData.choice
+            // The options change with the node's oldest block, so they sit outside the layout.
+            Column {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Repeater {
+                    model: root.watchOnly && root.needsBirthDate ? root.birthOptions() : []
+                    OptionButton {
+                        required property var modelData
+                        objectName: "watchOnlyBirth_" + modelData.choice
+                        width: parent.width
+                        enabled: root.birthChoiceAvailable(modelData.choice)
+                        ButtonGroup.group: birthGroup
+                        surfaceSelectionStyle: true
+                        text: modelData.text
+                        description: enabled ? modelData.description
+                            : qsTr("This node doesn't have the blocks from then, so it can't find those transactions.")
+                        selected: enabled && fields.birthChoice === modelData.choice
+                        onClicked: fields.birthChoice = modelData.choice
+                    }
                 }
             }
         }
