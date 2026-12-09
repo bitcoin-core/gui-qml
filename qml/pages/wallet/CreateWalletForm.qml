@@ -286,7 +286,7 @@ OnboardingView {
                 ? root.importInfo.errorLine : -1
         }
 
-        ColumnLayout {
+        Column {
             id: importRows
             objectName: "watchOnlyImportRows"
             // Columns take the widest row's width, so they line up.
@@ -298,19 +298,33 @@ OnboardingView {
                 }
                 return width
             }
+            readonly property int columnSpacing: 12
             readonly property real typeWidth: columnWidth("typeWidth")
             readonly property real coverageWidth: columnWidth("coverageWidth")
             readonly property real createdWidth: columnWidth("createdWidth")
             readonly property real inactiveWidth: columnWidth("inactiveWidth")
+            readonly property real labelsWidth: typeWidth + coverageWidth
+                + (createdWidth > 0 ? createdWidth + columnSpacing : 0)
+                + (inactiveWidth > 0 ? inactiveWidth + columnSpacing : 0)
+            // Below this a key elides to little more than its ellipsis, so it gets its own line.
+            readonly property bool keysOnOwnLine: width - labelsWidth - 2 * columnSpacing < keyMetrics.width
             visible: root.watchOnly && root.importReady && root.importInfo.kind !== "extendedKey"
             Layout.fillWidth: true
             Layout.topMargin: -8
             spacing: 4
 
+            TextMetrics {
+                id: keyMetrics
+                font.family: Theme.text.monoCaption.family
+                font.pixelSize: Theme.text.monoCaption.pixelSize
+                text: "[d34db33f/84h/0h/0h]"
+            }
+
             Repeater {
                 id: rowRepeater
                 model: importRows.visible ? root.importInfo.rows : []
-                RowLayout {
+                ColumnLayout {
+                    id: importRow
                     required property var modelData
                     required property int index
                     readonly property bool inactive: modelData.ranged && !modelData.active
@@ -319,76 +333,98 @@ OnboardingView {
                     readonly property real createdWidth: createdText.text.length > 0 ? createdText.implicitWidth : 0
                     readonly property real inactiveWidth: inactive ? inactivePill.implicitWidth : 0
                     objectName: "watchOnlyImportRow_" + index
-                    Layout.fillWidth: true
-                    spacing: 12
+                    width: importRows.width
+                    spacing: 0
 
-                    CoreText {
-                        id: typeText
-                        Layout.preferredWidth: importRows.typeWidth
-                        text: modelData.addressType
-                        color: Theme.color.neutral8
-                        textStyle: Theme.text.caption
-                        wrap: false
-                        horizontalAlignment: Text.AlignLeft
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: importRows.columnSpacing
+
+                        CoreText {
+                            id: typeText
+                            Layout.preferredWidth: importRows.typeWidth
+                            text: importRow.modelData.addressType
+                            color: Theme.color.neutral8
+                            textStyle: Theme.text.caption
+                            wrap: false
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        CoreText {
+                            objectName: "watchOnlyImportRowKey"
+                            visible: !importRows.keysOnOwnLine
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            text: importRow.modelData.key
+                            color: Theme.color.neutral7
+                            textStyle: Theme.text.monoCaption
+                            wrap: false
+                            elide: Text.ElideMiddle
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        CoreText {
+                            id: coverageText
+                            objectName: "watchOnlyImportRowCoverage"
+                            Layout.preferredWidth: importRows.coverageWidth
+                            text: !importRow.modelData.ranged ? qsTr("single address")
+                                : importRow.modelData.receive && importRow.modelData.change ? qsTr("receive and change")
+                                : importRow.modelData.receive ? qsTr("receive") : qsTr("change")
+                            color: Theme.color.neutral7
+                            textStyle: Theme.text.caption
+                            wrap: false
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        CoreText {
+                            id: createdText
+                            objectName: "watchOnlyImportRowCreated"
+                            visible: importRows.createdWidth > 0
+                            Layout.preferredWidth: importRows.createdWidth
+                            text: {
+                                const format = "d MMM yyyy"
+                                const created = new Date(importRow.modelData.createdTime * 1000).toLocaleDateString(Qt.locale(), format)
+                                if (importRow.modelData.createdTime < 0 || root.importInfo.createdTime < 0
+                                        || created === new Date(root.importInfo.createdTime * 1000).toLocaleDateString(Qt.locale(), format)) {
+                                    return ""
+                                }
+                                //: %1 is the date a descriptor was created.
+                                return qsTr("created %1").arg(created)
+                            }
+                            color: Theme.color.neutral7
+                            textStyle: Theme.text.caption
+                            wrap: false
+                            horizontalAlignment: Text.AlignLeft
+                        }
+                        Item {
+                            visible: importRows.inactiveWidth > 0
+                            Layout.preferredWidth: importRows.inactiveWidth
+                            Layout.preferredHeight: inactivePill.implicitHeight
+                            StatusPill {
+                                id: inactivePill
+                                objectName: "watchOnlyImportRowInactive"
+                                visible: importRow.inactive
+                                text: qsTr("Not active")
+                                showDot: false
+                                leftPadding: 6
+                                rightPadding: 6
+                                topPadding: 1
+                                bottomPadding: 1
+                                implicitHeight: contentItem.implicitHeight + topPadding + bottomPadding
+                            }
+                        }
+                        Item {
+                            visible: importRows.keysOnOwnLine
+                            Layout.fillWidth: true
+                        }
                     }
                     CoreText {
+                        objectName: "watchOnlyImportRowKeyLine"
+                        visible: importRows.keysOnOwnLine
                         Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        text: modelData.key
+                        text: importRow.modelData.key
                         color: Theme.color.neutral7
                         textStyle: Theme.text.monoCaption
                         wrap: false
                         elide: Text.ElideMiddle
                         horizontalAlignment: Text.AlignLeft
-                    }
-                    CoreText {
-                        id: coverageText
-                        objectName: "watchOnlyImportRowCoverage"
-                        Layout.preferredWidth: importRows.coverageWidth
-                        text: !modelData.ranged ? qsTr("single address")
-                            : modelData.receive && modelData.change ? qsTr("receive and change")
-                            : modelData.receive ? qsTr("receive") : qsTr("change")
-                        color: Theme.color.neutral7
-                        textStyle: Theme.text.caption
-                        wrap: false
-                        horizontalAlignment: Text.AlignLeft
-                    }
-                    CoreText {
-                        id: createdText
-                        objectName: "watchOnlyImportRowCreated"
-                        visible: importRows.createdWidth > 0
-                        Layout.preferredWidth: importRows.createdWidth
-                        text: {
-                            const format = "d MMM yyyy"
-                            const created = new Date(modelData.createdTime * 1000).toLocaleDateString(Qt.locale(), format)
-                            if (modelData.createdTime < 0 || root.importInfo.createdTime < 0
-                                    || created === new Date(root.importInfo.createdTime * 1000).toLocaleDateString(Qt.locale(), format)) {
-                                return ""
-                            }
-                            //: %1 is the date a descriptor was created.
-                            return qsTr("created %1").arg(created)
-                        }
-                        color: Theme.color.neutral7
-                        textStyle: Theme.text.caption
-                        wrap: false
-                        horizontalAlignment: Text.AlignLeft
-                    }
-                    Item {
-                        visible: importRows.inactiveWidth > 0
-                        Layout.preferredWidth: importRows.inactiveWidth
-                        Layout.preferredHeight: inactivePill.implicitHeight
-                        StatusPill {
-                            id: inactivePill
-                            objectName: "watchOnlyImportRowInactive"
-                            visible: inactive
-                            text: qsTr("Not active")
-                            showDot: false
-                            leftPadding: 6
-                            rightPadding: 6
-                            topPadding: 1
-                            bottomPadding: 1
-                            implicitHeight: contentItem.implicitHeight + topPadding + bottomPadding
-                        }
                     }
                 }
             }
