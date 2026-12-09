@@ -721,24 +721,34 @@ void BlockClockDial::paintLayeredBlocks(QPainter* painter, qreal unit)
     const qreal current{m_current_time_fraction};
     const bool reveal{connected() && !paused() && m_animate_dial};
     const qreal visible_end{reveal ? current - 1.0 + qBound<qreal>(0.0, m_animating_max_angle / 360.0, 1.0) : current};
+    const qreal window_start{current - 1.0};
     // Leave a gap at both ends so neighbouring blocks stay distinct. Short
     // intervals get a smaller gap so they still show.
     constexpr qreal max_half_gap{0.6 / 360.0};
     const QRectF bounds{circleBounds(88 * unit)};
+    // Narrower intervals join the newer arc, so the newest block keeps its
+    // colour. The floor keeps the rounded drawArc span above zero.
+    const qreal min_interval{qMax(1.0 / (M_PI * bounds.width()), 2.0 / (360 * 16))};
 
     QPen pen;
     pen.setWidthF(6 * unit);
     pen.setCapStyle(Qt::FlatCap);
-    for (qsizetype i{1}; i < blocks.size(); ++i) {
-        if (blocks.at(i - 1) >= visible_end) break;
-        const qreal interval_start{qMax(blocks.at(i - 1), current - 1.0)};
-        const qreal interval_end{qMin(blocks.at(i), visible_end)};
+    // Walk from the newest block. The oldest block's predecessor is outside
+    // the window, so its arc starts at the window start.
+    for (qsizetype i{blocks.size() - 1}; i >= 0;) {
+        const qreal block_end{qMax(blocks.at(i), window_start)};
+        qsizetype previous{i - 1};
+        while (previous >= 0 && block_end - qMax(blocks.at(previous), window_start) < min_interval) --previous;
+        const qreal interval_start{previous >= 0 ? qMax(blocks.at(previous), window_start) : window_start};
+        const qsizetype age{blocks.size() - 1 - i};
+        i = previous;
+        if (block_end - interval_start < min_interval || interval_start >= visible_end) continue;
+        const qreal interval_end{qMin(block_end, visible_end)};
         const qreal half_gap{qMin(max_half_gap, (interval_end - interval_start) / 4)};
         const qreal start{interval_start + half_gap};
         const qreal end{interval_end - half_gap};
         if (end <= start) continue;
 
-        const qsizetype age{blocks.size() - 1 - i};
         if (m_dimmed) {
             pen.setColor(m_dimmed_color);
         } else if (age < m_confirmation_colors.size()) {

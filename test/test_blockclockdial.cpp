@@ -204,6 +204,9 @@ private Q_SLOTS:
     void layeredBlocksSpanLastTwelveHoursByRecency();
     void layeredBlocksBeyondPaletteUseProgressColor();
     void layeredShortIntervalsStayVisible();
+    void layeredOldestBlockStartsAtWindowStart();
+    void layeredNewestBlockKeepsColourAfterTinyInterval_data();
+    void layeredNewestBlockKeepsColourAfterTinyInterval();
     void layeredProgressShowsHeaderAndBlockRings();
     void layeredDimmedAndFaultedStates();
     void layeredSpinnerTurnsWhileConnecting();
@@ -594,6 +597,52 @@ void BlockClockDialTests::layeredShortIntervalsStayVisible()
     dial.paint(&painter);
     painter.end();
     QVERIFY(CountLayeredPixels(image, CONFIRMATION_COLORS[0]) > 0);
+}
+
+void BlockClockDialTests::layeredOldestBlockStartsAtWindowStart()
+{
+    BlockClockDial dial;
+    ConfigureLayeredDial(dial);
+    dial.setConnected(true);
+    dial.setSynced(true);
+    dial.setCurrentTimeFraction(0.75);
+    dial.setBlockTimeFractions({0.5});
+
+    const QImage image{RenderLayeredDial(dial)};
+    VerifyLayeredColor(image, 0.80, 88, CONFIRMATION_COLORS[0]);
+    VerifyLayeredColor(image, 0.10, 88, CONFIRMATION_COLORS[0]);
+    VerifyLayeredColor(image, 0.45, 88, CONFIRMATION_COLORS[0]);
+    VerifyLayeredColor(image, 0.60, 88, BACKGROUND_COLOR);
+
+    dial.setBlockTimeFractions({-0.2, 0.5});
+    const QImage older{RenderLayeredDial(dial)};
+    VerifyLayeredColor(older, 0.78, 88, CONFIRMATION_COLORS[1]);
+    VerifyLayeredColor(older, 0.10, 88, CONFIRMATION_COLORS[0]);
+}
+
+void BlockClockDialTests::layeredNewestBlockKeepsColourAfterTinyInterval_data()
+{
+    constexpr qreal second{1.0 / (12 * 60 * 60)};
+    QTest::addColumn<QList<qreal>>("fractions");
+    QTest::addRow("equal") << QList<qreal>{0.2, 0.4, 0.4};
+    QTest::addRow("five seconds") << QList<qreal>{0.2, 0.4, 0.4 + 5 * second};
+    QTest::addRow("two future blocks") << QList<qreal>{0.2, 0.4, 0.75, 0.75};
+}
+
+void BlockClockDialTests::layeredNewestBlockKeepsColourAfterTinyInterval()
+{
+    QFETCH(QList<qreal>, fractions);
+    BlockClockDial dial;
+    ConfigureLayeredDial(dial);
+    dial.setConnected(true);
+    dial.setSynced(true);
+    dial.setCurrentTimeFraction(0.75);
+    dial.setBlockTimeFractions(fractions);
+
+    const QImage image{RenderLayeredDial(dial)};
+    QVERIFY(CountLayeredPixels(image, CONFIRMATION_COLORS[0]) > 0);
+    // The folded block still counts towards older arcs' depth.
+    VerifyLayeredColor(image, 0.10, 88, CONFIRMATION_COLORS[fractions.size() - 1]);
 }
 
 void BlockClockDialTests::layeredProgressShowsHeaderAndBlockRings()
