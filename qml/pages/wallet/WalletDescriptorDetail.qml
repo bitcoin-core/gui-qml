@@ -90,7 +90,8 @@ SettingsPage {
         text: addressType === "legacy"
             //: "Bitcoin Core App" is this app's name.
             ? qsTr("This key doesn't record that it is for Legacy addresses. A wallet that imports it as another address type will give out addresses this wallet doesn't watch, and payments to them won't show here. Bitcoin Core App, like many wallets, imports a bare key as SegWit. Use the descriptor unless the other wallet asks for a Legacy key.")
-            : qsTr("This key doesn't record that it is for Taproot. A wallet that imports it as another address type will give out addresses this wallet doesn't watch, and payments to them won't show here. Use the descriptor unless the other wallet asks for a Taproot key.")
+            //: "Bitcoin Core App" is this app's name.
+            : qsTr("This key doesn't record that it is for Taproot. A wallet that imports it as another address type will give out addresses this wallet doesn't watch, and payments to them won't show here. Bitcoin Core App, like many wallets, imports a bare key as SegWit. Use the descriptor unless the other wallet asks for a Taproot key.")
     }
 
     Rectangle {
