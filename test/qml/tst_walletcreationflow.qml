@@ -196,6 +196,42 @@ TestCase {
         compare(findChild(form, "watchOnlyAddressType").visible, false)
     }
 
+    function openWatchOnlyForm(flow) {
+        if (!flow) flow = createFlow()
+        findChild(flow, "walletTypeViewOnly").clicked()
+        tryVerify(function() { return findChild(flow, "createWalletFormPage") !== null })
+        return findChild(flow, "createWalletFormPage")
+    }
+
+    function test_watch_only_rows_never_elide_keys_away() {
+        const scale = Theme.textScale
+        try {
+            const flow = createFlow()
+            const form = openWatchOnlyForm(flow)
+            findChild(form, "watchOnlyXpubInput").text = '{"descriptors": []}'
+            tryVerify(function() { return findChild(form, "watchOnlyImportRow_1") !== null })
+            const rows = findChild(form, "watchOnlyImportRows")
+            const row = findChild(form, "watchOnlyImportRow_0")
+            const inlineKey = findChild(row, "watchOnlyImportRowKey")
+            const keyLine = findChild(row, "watchOnlyImportRowKeyLine")
+            tryVerify(function() { return rows.width > 0 })
+            compare(inlineKey.visible, !rows.keysOnOwnLine)
+            compare(keyLine.visible, rows.keysOnOwnLine)
+            tryCompare(rows.keysOnOwnLine ? keyLine : inlineKey, "truncated", false)
+
+            Theme.textScale = Theme.textScales[Theme.textScales.length - 1]
+            flow.width = 480
+            tryCompare(rows, "keysOnOwnLine", true)
+            verify(keyLine.visible)
+            compare(inlineKey.visible, false)
+            compare(keyLine.text, "[d34db33f/84h/0h/0h]")
+            tryCompare(keyLine, "truncated", false)
+            verify(keyLine.mapToItem(row, 0, 0).y > findChild(row, "watchOnlyImportRowCoverage").mapToItem(row, 0, 0).y)
+        } finally {
+            Theme.textScale = scale
+        }
+    }
+
     function test_watch_only_import_shows_progress_and_can_be_cancelled() {
         walletController.holdWatchOnlyImport = true
         const flow = createFlow()
