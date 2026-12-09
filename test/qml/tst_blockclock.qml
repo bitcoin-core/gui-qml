@@ -118,11 +118,17 @@ TestCase {
 
     QtObject {
         id: trafficMock
-        property bool active: false
+        property int holders: 0
+        readonly property bool active: holders > 0
         property real totalBytesReceived: 1234567890
         property real totalBytesSent: 0
-        property var receivedRateList: [2345678, 1000]
-        property var sentRateList: [41000]
+        // The chart's lists use the chart's averaging window.
+        property var receivedRateList: [9000000]
+        property var sentRateList: [9000000]
+        property real recentReceivedRateBps: 2345678
+        property real recentSentRateBps: 41000
+        function acquireActivity() { holders++ }
+        function releaseActivity() { if (holders > 0) holders-- }
     }
 
     Component {
@@ -159,6 +165,7 @@ TestCase {
     }
 
     function resetMocks() {
+        trafficMock.holders = 0
         nodeModelMock.blockTipHeight = 0
         nodeModelMock.numPeers = 0
         nodeModelMock.numInboundPeers = 0
@@ -1111,17 +1118,27 @@ TestCase {
         compare(indicator.visible, false)
     }
 
-    function test_node_details_leaves_traffic_sampling_it_did_not_start() {
+    function test_node_details_keeps_traffic_sampling_for_other_holders() {
         resetMocks()
-        trafficMock.active = true
         const popup = createTemporaryObject(detailsComponent, this)
         popup.open()
         tryCompare(popup, "opened", true)
+        compare(trafficMock.holders, 1)
+        trafficMock.acquireActivity()
         popup.close()
         tryCompare(popup, "visible", false)
-        // The settings page started sampling, so it stays on.
         compare(trafficMock.active, true)
-        trafficMock.active = false
+        trafficMock.releaseActivity()
+        compare(trafficMock.active, false)
+
+        trafficMock.acquireActivity()
+        popup.open()
+        tryCompare(popup, "opened", true)
+        compare(trafficMock.holders, 2)
+        popup.close()
+        tryCompare(popup, "visible", false)
+        compare(trafficMock.holders, 1)
+        trafficMock.releaseActivity()
     }
 
     function test_node_details_rows_during_block_sync() {

@@ -3039,24 +3039,39 @@ class MockNetworkTrafficTower : public QObject
     Q_PROPERTY(double maxSentRateBps MEMBER m_max_sent_rate_bps NOTIFY maxSentRateBpsChanged)
     Q_PROPERTY(QVariantList receivedRateList MEMBER m_received_rate_list NOTIFY receivedRateListChanged)
     Q_PROPERTY(QVariantList sentRateList MEMBER m_sent_rate_list NOTIFY sentRateListChanged)
+    Q_PROPERTY(double recentReceivedRateBps MEMBER m_recent_received_rate_bps NOTIFY recentRatesChanged)
+    Q_PROPERTY(double recentSentRateBps MEMBER m_recent_sent_rate_bps NOTIFY recentRatesChanged)
     Q_PROPERTY(int lastFilterWindowSize MEMBER m_last_filter_window_size NOTIFY lastFilterWindowSizeChanged)
 
 public:
     bool active() const { return m_active; }
     void setActive(bool active)
     {
+        if (!active) m_activity_holders = 0;
         if (m_active == active) return;
         m_active = active;
         Q_EMIT activeChanged();
     }
+    Q_INVOKABLE void acquireActivity()
+    {
+        ++m_activity_holders;
+        setActive(true);
+    }
+    Q_INVOKABLE void releaseActivity()
+    {
+        if (m_activity_holders > 0 && --m_activity_holders == 0) setActive(false);
+    }
 
     bool m_active{false};
+    int m_activity_holders{0};
     quint64 m_total_bytes_received{1'000};
     quint64 m_total_bytes_sent{2'000};
     double m_max_received_rate_bps{100.0};
     double m_max_sent_rate_bps{200.0};
     QVariantList m_received_rate_list{10.0, 20.0, 30.0};
     QVariantList m_sent_rate_list{15.0, 25.0, 35.0};
+    double m_recent_received_rate_bps{10.0};
+    double m_recent_sent_rate_bps{15.0};
     int m_last_filter_window_size{30};
 
     Q_INVOKABLE void updateFilterWindowSize(const int window_size)
@@ -3073,6 +3088,7 @@ Q_SIGNALS:
     void maxSentRateBpsChanged();
     void receivedRateListChanged();
     void sentRateListChanged();
+    void recentRatesChanged();
     void lastFilterWindowSizeChanged();
 };
 

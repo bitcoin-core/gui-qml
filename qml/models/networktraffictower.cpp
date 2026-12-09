@@ -20,6 +20,7 @@
 namespace {
 constexpr int MAX_SAMPLES{86400};
 constexpr int DEFAULT_FILTER_WINDOW_SIZE{30};
+constexpr int RECENT_RATE_WINDOW_SIZE{30};
 
 struct TrafficSnapshot {
     quint64 generation{0};
@@ -27,6 +28,8 @@ struct TrafficSnapshot {
     quint64 total_bytes_sent{0};
     float max_received_rate_bps{0.0f};
     float max_sent_rate_bps{0.0f};
+    float recent_received_rate_bps{0.0f};
+    float recent_sent_rate_bps{0.0f};
     QQueue<float> received_rate_list;
     QQueue<float> sent_rate_list;
 };
@@ -99,9 +102,9 @@ public:
     }
 
 private:
-    float currentMovingAverage(const QQueue<float>& rates) const
+    static float MovingAverage(const QQueue<float>& rates, int window_size)
     {
-        const qsizetype count{std::min<qsizetype>(rates.size(), m_filter_window_size)};
+        const qsizetype count{std::min<qsizetype>(rates.size(), window_size)};
         if (count == 0) return 0.0f;
 
         double sum{0.0};
@@ -170,8 +173,8 @@ private:
 
     void appendSmoothedSample()
     {
-        m_smoothed_received_rate_list.push_front(currentMovingAverage(m_received_rate_list));
-        m_smoothed_sent_rate_list.push_front(currentMovingAverage(m_sent_rate_list));
+        m_smoothed_received_rate_list.push_front(MovingAverage(m_received_rate_list, m_filter_window_size));
+        m_smoothed_sent_rate_list.push_front(MovingAverage(m_sent_rate_list, m_filter_window_size));
         while (m_smoothed_received_rate_list.size() > m_received_rate_list.size()) {
             m_smoothed_received_rate_list.pop_back();
         }
@@ -234,6 +237,8 @@ private:
             m_total_bytes_sent,
             m_max_received_rate_bps,
             m_max_sent_rate_bps,
+            MovingAverage(m_received_rate_list, RECENT_RATE_WINDOW_SIZE),
+            MovingAverage(m_sent_rate_list, RECENT_RATE_WINDOW_SIZE),
             visibleHistory(m_smoothed_received_rate_list),
             visibleHistory(m_smoothed_sent_rate_list),
         });
@@ -282,6 +287,13 @@ NetworkTrafficTower::NetworkTrafficTower(interfaces::Node& node, int sample_inte
             if (m_max_sent_rate_bps != snapshot.max_sent_rate_bps) {
                 m_max_sent_rate_bps = snapshot.max_sent_rate_bps;
                 Q_EMIT maxSentRateBpsChanged();
+            }
+
+            if (m_recent_received_rate_bps != snapshot.recent_received_rate_bps ||
+                m_recent_sent_rate_bps != snapshot.recent_sent_rate_bps) {
+                m_recent_received_rate_bps = snapshot.recent_received_rate_bps;
+                m_recent_sent_rate_bps = snapshot.recent_sent_rate_bps;
+                Q_EMIT recentRatesChanged();
             }
 
             m_received_rate_list = std::move(snapshot.received_rate_list);
@@ -343,6 +355,18 @@ void NetworkTrafficTower::setActive(bool active)
     QMetaObject::invokeMethod(m_worker, [worker = m_worker, active, generation = m_activation_generation] {
         worker->setActive(active, generation);
     }, Qt::QueuedConnection);
+}
+
+void NetworkTrafficTower::acquireActivity()
+{
+    ++m_activity_holders;
+    setActive(true);
+}
+
+void NetworkTrafficTower::releaseActivity()
+{
+    if (m_activity_holders == 0) return;
+    if (--m_activity_holders == 0) setActive(false);
 }
 
 void NetworkTrafficTower::updateFilterWindowSize(int new_size)

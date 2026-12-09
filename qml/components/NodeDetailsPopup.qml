@@ -32,8 +32,7 @@ DialogPopup {
         const rate = (last.height - first.height) / minutes
         return qsTr("~%1 blocks/min").arg(rate >= 10 ? Math.round(rate) : rate.toFixed(1))
     }
-    // True when this popup turned traffic sampling on.
-    property bool ownsTrafficActivity: false
+    property bool holdsTrafficActivity: false
     property var aboutRows: []
     onMoreExpandedChanged: if (moreExpanded) root.loadAboutRows()
     signal actionTriggered(string action)
@@ -43,9 +42,9 @@ DialogPopup {
 
     onOpened: {
         if (root.status.nodeModelRef !== null && root.status.nodeModelRef.mempoolInfoPollingActive !== undefined) root.status.nodeModelRef.mempoolInfoPollingActive = true
-        if (root.trafficRef !== null && !root.trafficRef.active) {
-            root.trafficRef.active = true
-            root.ownsTrafficActivity = true
+        if (root.trafficRef !== null && !root.holdsTrafficActivity) {
+            root.trafficRef.acquireActivity()
+            root.holdsTrafficActivity = true
         }
     }
     onClosed: {
@@ -57,8 +56,8 @@ DialogPopup {
     Component.onDestruction: root.releaseTraffic()
 
     function releaseTraffic() {
-        if (root.ownsTrafficActivity && root.trafficRef !== null) root.trafficRef.active = false
-        root.ownsTrafficActivity = false
+        if (root.holdsTrafficActivity && root.trafficRef !== null) root.trafficRef.releaseActivity()
+        root.holdsTrafficActivity = false
     }
 
     // Decimal units as on the network traffic page, one decimal below 100.
@@ -72,12 +71,8 @@ DialogPopup {
         return (index > 0 && bytes < 100 ? bytes.toFixed(1) : bytes.toFixed(0)) + " " + suffixes[index]
     }
 
-    function latestRate(list) {
-        return list !== undefined && list.length > 0 ? list[0] : 0
-    }
-
-    function rateText(list) {
-        return qsTr("%1/s").arg(root.formatBytes(root.latestRate(list)))
+    function rateText(bytesPerSecond) {
+        return qsTr("%1/s").arg(root.formatBytes(bytesPerSecond))
     }
 
     function withSpeedRow(rows) {
@@ -85,7 +80,7 @@ DialogPopup {
         const progress = rows.findIndex(function(row) { return row.id === "progress" })
         if (progress < 0) return rows
         let speed = root.syncSpeedText
-        if (root.trafficRef !== null) speed += " · ↓ " + root.rateText(root.trafficRef.receivedRateList)
+        if (root.trafficRef !== null) speed += " · ↓ " + root.rateText(root.trafficRef.recentReceivedRateBps)
         return rows.slice(0, progress + 1).concat([{ key: qsTr("Speed"), value: speed }], rows.slice(progress + 1))
     }
 
@@ -94,10 +89,10 @@ DialogPopup {
         if (root.trafficRef === null) return []
         const rows = [{ key: qsTr("Downloaded"), value: root.formatBytes(root.trafficRef.totalBytesReceived) }]
         if (root.status.key === "blocks") {
-            rows.push({ key: qsTr("Upload speed"), value: "↑ " + root.rateText(root.trafficRef.sentRateList) })
+            rows.push({ key: qsTr("Upload speed"), value: "↑ " + root.rateText(root.trafficRef.recentSentRateBps) })
         } else {
-            rows.push({ key: qsTr("Network speed"), value: "↓ " + root.rateText(root.trafficRef.receivedRateList)
-                + " · ↑ " + root.rateText(root.trafficRef.sentRateList) })
+            rows.push({ key: qsTr("Network speed"), value: "↓ " + root.rateText(root.trafficRef.recentReceivedRateBps)
+                + " · ↑ " + root.rateText(root.trafficRef.recentSentRateBps) })
         }
         return rows
     }
