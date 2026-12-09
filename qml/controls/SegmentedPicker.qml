@@ -16,6 +16,9 @@ TabBar {
     property string rowDescription: ""
     readonly property string currentText: model.length > currentIndex ? optionText(model[currentIndex]) : ""
 
+    // Arrow keys follow the segments on screen, which mirror in RTL.
+    readonly property int visualStep: segmentView.effectiveLayoutDirection === Qt.RightToLeft ? -1 : 1
+
     signal selected(int index, var option)
 
     function moveSelection(index) {
@@ -53,6 +56,7 @@ TabBar {
 
     // A view keeps changing options out of the Qt 6.4 layout engine.
     contentItem: ListView {
+        id: segmentView
         model: root.contentModel
         currentIndex: root.currentIndex
         spacing: root.spacing
@@ -78,8 +82,8 @@ TabBar {
             checked: index === root.currentIndex
             text: root.optionText(modelData)
             Accessible.role: Accessible.PageTab
-            Keys.onLeftPressed: root.moveSelection(index - 1)
-            Keys.onRightPressed: root.moveSelection(index + 1)
+            Keys.onLeftPressed: root.moveSelection(index - root.visualStep)
+            Keys.onRightPressed: root.moveSelection(index + root.visualStep)
 
             onClicked: {
                 root.selected(index, modelData)
