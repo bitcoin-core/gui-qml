@@ -211,6 +211,29 @@ TestCase {
         testWalletModel.historyRecovery = ""
     }
 
+    function test_backup_of_an_import_that_cant_finish_warns_first() {
+        const page = createShell()
+        const first = page.viewForWallet(testWalletModel)
+        page.openSettingsRoute("wallet")
+        tryVerify(function() { return page.walletSettingsHost !== null })
+        tryCompare(first.settingsStack, "parent", page.walletSettingsHost)
+        const settings = first.settingsStack.currentItem
+        const warning = findChild(settings, "walletSettingsIncompleteBackupWarning")
+        const backup = findChild(first.settingsStack, "walletSettingsBackupDialog")
+        for (const state of ["failed", "incomplete"]) {
+            testWalletModel.historyRecovery = state
+            findChild(settings, "walletBackupRow").clicked()
+            tryCompare(warning, "visible", true)
+            compare(backup.visible, false)
+            compare(settings.errorText, "")
+            findChild(warning.contentItem, "walletSettingsIncompleteBackupConfirmButton").clicked()
+            tryCompare(warning, "visible", false)
+            tryCompare(backup, "visible", true)
+            backup.close()
+        }
+        testWalletModel.historyRecovery = ""
+    }
+
     function test_settings_stack_follows_active_wallet() {
         const page = createShell()
         const first = page.viewForWallet(testWalletModel)

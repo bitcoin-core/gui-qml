@@ -57,10 +57,19 @@ SettingsPage {
         root.errorText = ""
         root.wallet.clearSettingsError()
         // A backup restored elsewhere loses the state that finishes the import.
-        if (root.wallet.historyRecovery) {
+        if (root.wallet.historyRecovery === "running") {
             root.errorText = qsTr("This wallet's import hasn't finished, so a backup could be missing older transactions. Back it up once the import is done.")
             return
         }
+        if (root.wallet.historyRecovery) {
+            incompleteBackupWarning.open()
+            return
+        }
+        root.chooseBackupLocation()
+    }
+
+    function chooseBackupLocation() {
+        if (!root.wallet) return
         if (backupAutomationPath.text.length > 0) {
             const automatedPath = root.resolvedBackupPath(backupAutomationPath.text)
             backupAutomationPath.text = ""
@@ -89,6 +98,28 @@ SettingsPage {
             else root.errorText = ""
         }
         onRejected: targetWallet = null
+    }
+
+    AlertPopup {
+        id: incompleteBackupWarning
+        objectName: "walletSettingsIncompleteBackupWarning"
+        parent: Overlay.overlay
+        title: qsTr("Back up an incomplete wallet?")
+        message: qsTr("This wallet's import didn't finish, so some of its older transactions may be missing. The backup won't have them either, and restoring it won't look for them.")
+        messageObjectName: "walletSettingsIncompleteBackupMessage"
+
+        AlertAction {
+            text: qsTr("Cancel")
+            role: AlertAction.Cancel
+            buttonObjectName: "walletSettingsIncompleteBackupCancelButton"
+        }
+
+        AlertAction {
+            text: qsTr("Back up anyway…")
+            role: AlertAction.Normal
+            buttonObjectName: "walletSettingsIncompleteBackupConfirmButton"
+            onTriggered: root.chooseBackupLocation()
+        }
     }
 
     TextField {

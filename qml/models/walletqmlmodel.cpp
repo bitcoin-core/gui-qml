@@ -1086,7 +1086,8 @@ bool WalletQmlModel::backupWallet(const QString& path)
         return false;
     }
     // A backup restored elsewhere loses the state that finishes the import.
-    if (!m_history_recovery.isEmpty()) {
+    // An import that can't finish by itself may be backed up as it is.
+    if (m_history_recovery == QStringLiteral("running")) {
         setSettingsError(tr("This wallet's import hasn't finished, so a backup could be missing older transactions. Back it up once the import is done."));
         return false;
     }
