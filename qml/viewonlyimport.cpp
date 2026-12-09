@@ -6,6 +6,7 @@
 
 #include <base58.h>
 #include <chainparams.h>
+#include <common/args.h>
 #include <key_io.h>
 #include <pubkey.h>
 #include <qml/util.h>
@@ -13,6 +14,7 @@
 #include <script/signingprovider.h>
 #include <univalue.h>
 #include <util/string.h>
+#include <wallet/scriptpubkeyman.h>
 
 #include <QDateTime>
 #include <QObject>
@@ -125,7 +127,7 @@ DescriptorCheck CheckDescriptor(const std::string& descriptor)
     check.ranged = parsed.front()->IsRange();
     check.change_chain = parsed.size() == 1 &&
                          CHANGE_CHAIN.match(QString::fromStdString(parsed.front()->ToString())).hasMatch();
-    check.source = {check.types.front(), KeyLabel(descriptor), KeyId(descriptor), check.ranged, parsed.size() > 1};
+    check.source = {check.types.front(), KeyLabel(descriptor), KeyId(descriptor), check.ranged, parsed.size() > 1, check.change_chain};
     // The wallet's importer requires a checksum.
     check.descriptor = descriptor.find('#') == std::string::npos
         ? descriptor + "#" + GetDescriptorChecksum(descriptor)
@@ -160,6 +162,41 @@ std::optional<std::pair<int64_t, int64_t>> ReadRange(const UniValue& value)
     return std::nullopt;
 }
 
+// What a wallet with this keypool size sets up for a request: the first index
+// and one past the last, which tops up to next index plus the keypool.
+std::pair<int64_t, int64_t> SetUpRange(const ImportDescriptorRequest& request, int64_t keypool)
+{
+    const int64_t start{request.range ? request.range->first : 0};
+    const int64_t end{request.range ? request.range->second + 1 : keypool};
+    return {start, std::max(end, request.next_index.value_or(start) + keypool)};
+}
+
+int64_t KeypoolSize()
+{
+    return std::max(gArgs.GetIntArg("-keypool", wallet::DEFAULT_KEYPOOL_SIZE), int64_t{1});
+}
+
+// The wallet derives each range's keys while it blocks and can't be cancelled.
+bool TooManyKeys(const ViewOnlyImport& result, int64_t keypool)
+{
+    int64_t keys{0};
+    for (size_t i = 0; i < result.requests.size(); ++i) {
+        if (!result.sources[i].ranged) continue;
+        keys += SetUpRange(result.requests[i], keypool).second * (result.sources[i].multipath ? 2 : 1);
+        if (keys >= MAX_RANGE_END) return true;
+    }
+    return false;
+}
+
+bool GivesOutAddresses(const ViewOnlyImport& result)
+{
+    for (size_t i = 0; i < result.requests.size(); ++i) {
+        const ImportDescriptorRequest& request{result.requests[i]};
+        if (request.active && (result.sources[i].multipath || !request.internal.value_or(false))) return true;
+    }
+    return false;
+}
+
 ViewOnlyImport ParseJson(const std::string& text)
 {
     using Kind = ViewOnlyImport::Kind;
@@ -173,8 +210,14 @@ ViewOnlyImport ParseJson(const std::string& text)
 
     ViewOnlyImport result;
     result.kind = Kind::DescriptorJson;
-    //! Whether each path is active, and change.
-    std::map<std::string, std::pair<bool, bool>> path_settings;
+    const int64_t keypool{KeypoolSize()};
+    struct PathSettings {
+        bool active;
+        bool internal;
+        //! What the wallet set up for the path, which a repeat must cover.
+        std::pair<int64_t, int64_t> range;
+    };
+    std::map<std::string, PathSettings> path_settings;
     for (size_t i = 0; i < list.size(); ++i) {
         //: %1 is the position of a descriptor in a pasted list.
         const QString position{QObject::tr("Descriptor %1").arg(i + 1)};
@@ -239,12 +282,21 @@ ViewOnlyImport ParseJson(const std::string& text)
                 }
             }
             // The wallet applies a repeated descriptor again, so a later copy can turn off an earlier one.
+            const std::pair<int64_t, int64_t> range{SetUpRange(request, keypool)};
             for (size_t p = 0; p < check.paths.size(); ++p) {
-                const std::pair settings{request.active, multipath ? p == 1 : request.internal.value_or(false)};
+                const PathSettings settings{request.active, multipath ? p == 1 : request.internal.value_or(false), range};
                 const auto [it, added]{path_settings.try_emplace(check.paths[p], settings)};
-                if (!added && it->second != settings) {
+                if (added) continue;
+                if (it->second.active != settings.active || it->second.internal != settings.internal) {
                     return Failed(Kind::DescriptorJson, QObject::tr("%1 repeats an earlier descriptor with other settings.").arg(position));
                 }
+                // The wallet rejects a repeat that leaves out keys already set up, but only after its rescan.
+                const int64_t start{request.range ? request.range->first : 0};
+                const int64_t end{request.range ? request.range->second + 1 : keypool};
+                if (check.ranged && (start > it->second.range.first || end < it->second.range.second)) {
+                    return Failed(Kind::DescriptorJson, QObject::tr("%1 repeats an earlier descriptor, but its range leaves out keys the earlier one set up.").arg(position));
+                }
+                it->second = settings;
             }
 
             result.requests.push_back(std::move(request));
@@ -256,6 +308,13 @@ ViewOnlyImport ParseJson(const std::string& text)
     }
     if (std::ranges::none_of(result.requests, &ImportDescriptorRequest::active)) {
         return Failed(Kind::DescriptorJson, QObject::tr("None of these descriptors is active, so the wallet could not give out addresses."));
+    }
+    if (!GivesOutAddresses(result)) {
+        return Failed(Kind::DescriptorJson, QObject::tr("Only change descriptors are active, so the wallet could not give out addresses. Add the active receive descriptor too."));
+    }
+    if (TooManyKeys(result, keypool)) {
+        //: %1 is the most keys an import can set up.
+        return Failed(Kind::DescriptorJson, QObject::tr("These ranges add up to %1 keys or more, which would take too long to set up.").arg(MAX_RANGE_END));
     }
     return result;
 }
@@ -291,6 +350,13 @@ ViewOnlyImport ParseLines(const QStringList& lines)
     }
     if (std::ranges::none_of(result.requests, &ImportDescriptorRequest::active)) {
         return Failed(Kind::Descriptors, QObject::tr("Add a ranged descriptor, one ending in /*, so the wallet can give out addresses."));
+    }
+    if (!GivesOutAddresses(result)) {
+        return Failed(Kind::Descriptors, QObject::tr("These are all change descriptors, ending in /1/*. Add the receive one, ending in /0/*, so the wallet can give out addresses."));
+    }
+    if (TooManyKeys(result, KeypoolSize())) {
+        //: %1 is the most keys an import can set up.
+        return Failed(Kind::Descriptors, QObject::tr("These descriptors set up %1 keys or more, which would take too long.").arg(MAX_RANGE_END));
     }
     return result;
 }
@@ -493,6 +559,11 @@ QVariantMap DescribeViewOnlyImport(const QString& text, const QString& address_t
             active_slots[{type, request.internal.value_or(false)}] = i;
         }
     }
+    // listdescriptors leaves out "internal" for inactive descriptors, so their path tells.
+    const auto is_change = [&](size_t i) {
+        const ImportDescriptorRequest& request{parsed.requests[i]};
+        return request.internal.value_or(!request.active && parsed.sources[i].change_path);
+    };
     const auto branch_active = [&](size_t i, bool change) {
         const auto slot{active_slots.find({parsed.sources[i].type, change})};
         return slot != active_slots.end() && slot->second == i;
@@ -500,9 +571,7 @@ QVariantMap DescribeViewOnlyImport(const QString& text, const QString& address_t
     QString warning{parsed.warning};
     if (warning.isEmpty() && std::ranges::none_of(active_slots, [](const auto& slot) { return slot.first.second; })) {
         bool watches_change{false};
-        for (size_t i = 0; i < parsed.requests.size(); ++i) {
-            watches_change |= parsed.sources[i].multipath || parsed.requests[i].internal.value_or(false);
-        }
+        for (size_t i = 0; i < parsed.requests.size(); ++i) watches_change |= parsed.sources[i].multipath || is_change(i);
         warning = watches_change
             ? QObject::tr("No change descriptor is active, so this wallet can't prepare a transaction that needs change.")
             : QObject::tr("Nothing here is for change addresses. Payments to the other wallet's change won't show, and this wallet can't prepare a transaction that needs change.");
@@ -520,7 +589,7 @@ QVariantMap DescribeViewOnlyImport(const QString& text, const QString& address_t
         if (time) created = std::min(created.value_or(*time), *time);
 
         const QString type{QmlUtil::OutputTypeLabel(source.type)};
-        const std::vector<bool> branches{source.multipath ? std::vector<bool>{false, true} : std::vector<bool>{request.internal.value_or(false)}};
+        const std::vector<bool> branches{source.multipath ? std::vector<bool>{false, true} : std::vector<bool>{is_change(i)}};
         for (const bool change : branches) {
             const bool active{branch_active(i, change)};
             auto row_it{rows.begin()};

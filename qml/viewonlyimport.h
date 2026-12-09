@@ -28,6 +28,8 @@ struct ViewOnlyImport {
         bool ranged{false};
         //! A <0;1> descriptor covers receive and change.
         bool multipath{false};
+        //! A single path ending in /1/*, the change chain.
+        bool change_path{false};
     };
 
     Kind kind{Kind::Empty};
