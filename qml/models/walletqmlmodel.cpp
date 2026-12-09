@@ -15,6 +15,7 @@
 #include <qml/models/receiverequesthistorymodel.h>
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
+#include <qml/models/descriptoranalysismodel.h>
 #include <qml/models/signverifymessagemodel.h>
 #include <qml/models/walletunlock.h>
 #include <qml/models/walletqmlmodeltransaction.h>
@@ -600,6 +601,8 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
     m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet.get(), this);
     m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
+    m_descriptor_analysis_model = new DescriptorAnalysisModel(m_wallet.get(), this);
+    m_descriptor_analysis_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
@@ -625,6 +628,8 @@ WalletQmlModel::WalletQmlModel(interfaces::Node* node, QObject* parent)
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
     m_sign_verify_message_model = new SignVerifyMessageModel(nullptr, this);
     m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
+    m_descriptor_analysis_model = new DescriptorAnalysisModel(nullptr, this);
+    m_descriptor_analysis_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
@@ -650,6 +655,7 @@ WalletQmlModel::~WalletQmlModel()
     delete m_coins_list_model;
     delete m_send_recipients;
     delete m_sign_verify_message_model;
+    delete m_descriptor_analysis_model;
     delete m_current_payment_request;
     delete m_detail_payment_request;
     delete m_receive_requests;
@@ -701,6 +707,8 @@ void WalletQmlModel::beginShutdown(bool remove_wallet)
     auto wallet = std::move(m_wallet);
     m_sign_verify_message_model->setWallet(nullptr);
     m_sign_verify_message_model->setSecurityStateChangedFn({});
+    m_descriptor_analysis_model->setWallet(nullptr);
+    m_descriptor_analysis_model->setSecurityStateChangedFn({});
     m_backend_executor->submit(this, [wallet = std::move(wallet), handlers = std::move(handlers), remove_wallet]() mutable {
         std::apply([](auto&... handler) { ((handler ? handler->disconnect() : void()), ...); }, handlers);
         if (wallet && remove_wallet) wallet->remove();
