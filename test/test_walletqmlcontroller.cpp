@@ -27,11 +27,13 @@
 #include <QStandardPaths>
 #include <QFileInfo>
 #include <QByteArray>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <atomic>
+#include <unistd.h>
 #include <mutex>
 #include <stdexcept>
 
@@ -415,6 +417,10 @@ private Q_SLOTS:
     void createWatchOnlyKeepsWalletWhenShutdownInterruptsImport();
     void createWatchOnlyDeletesTheFilesOfAFailedImport();
     void createWatchOnlyStopsWhenItCantSaveTheMarker();
+    void createWatchOnlyCleansUpWhenImportThrows();
+    void createWatchOnlyReportsFilesItCouldntDelete();
+    void createdWalletDropsAStaleImportMarker();
+    void reopenedWalletRecoversWhileItsCancelledJobWaits();
     void interruptedImportResumesWhenTheWalletLoads();
     void cancelledImportDiscardsItsWallet();
     void cancelAfterTheLastCheckStillDiscards();
@@ -966,6 +972,172 @@ void WalletQmlControllerTests::createWatchOnlyStopsWhenItCantSaveTheMarker()
     QCOMPARE(wallet_state.remove_calls.load(), 1);
 }
 
+void WalletQmlControllerTests::createWatchOnlyCleansUpWhenImportThrows()
+{
+    FakeWallet::State wallet_state;
+    wallet_state.import_succeeds = true;
+    // Like a failed cache write while the descriptors are set up.
+    wallet_state.on_import = [] { throw std::runtime_error{"Could not top up scriptPubKeys"}; };
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    ConfigureExpectedControllerInitialization(node, loader);
+
+    DrainingWalletController controller(node);
+    controller.initialize();
+    loader.create_wallet_fn = [&](const std::string& name, const SecureString&, uint64_t, std::vector<bilingual_str>&) {
+        return util::Result<std::unique_ptr<interfaces::Wallet>>{std::make_unique<FakeWallet>(name, &wallet_state)};
+    };
+
+    QSignalSpy create_spy(&controller, &WalletQmlController::walletCreateSucceeded);
+    QSignalSpy error_spy(&controller, &WalletQmlController::walletLoadErrorChanged);
+    controller.createWatchOnlyWallet("watch_wallet", VALID_XPUB, 0, "bech32");
+    QTRY_COMPARE_WITH_TIMEOUT(error_spy.count(), 1, 5000);
+    QCOMPARE(controller.walletLoadError(), QStringLiteral("Wallet creation failed."));
+    QCOMPARE(wallet_state.remove_calls.load(), 1);
+    QCOMPARE(create_spy.count(), 0);
+    QVERIFY(!controller.walletLoadInProgress());
+    QVERIFY(!PendingImportTime("watch_wallet").isValid());
+}
+
+void WalletQmlControllerTests::createWatchOnlyReportsFilesItCouldntDelete()
+{
+    if (geteuid() == 0) QSKIP("Root can delete files from a read-only directory.");
+    QTemporaryDir wallet_dir;
+    QVERIFY(wallet_dir.isValid());
+    ArgsManager args;
+    wallet::WalletContext context;
+    context.args = &args;
+    FakeWallet::State wallet_state;
+    wallet_state.import_succeeds = true;
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    loader.wallet_context = &context;
+    ConfigureExpectedControllerInitialization(node, loader);
+
+    DrainingWalletController controller(node);
+    controller.initialize();
+
+    const QString path{wallet_dir.filePath("watch_wallet")};
+    const auto restore{qScopeGuard([&] {
+        QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QSettings{}.remove(PendingImportKey("watch_wallet"));
+    })};
+    loader.create_wallet_fn = [&](const std::string& name,
+                                  const SecureString&,
+                                  uint64_t flags,
+                                  std::vector<bilingual_str>& warnings) -> util::Result<std::unique_ptr<interfaces::Wallet>> {
+        wallet::DatabaseOptions options;
+        options.require_create = true;
+        wallet::DatabaseStatus status;
+        bilingual_str error;
+        auto database{wallet::MakeDatabase(fs::PathFromString(path.toStdString()), options, status, error)};
+        if (!database) return util::Error{error};
+        auto created{wallet::CWallet::CreateNew(context, name, std::move(database), flags, /*born_encrypted=*/false, error, warnings)};
+        if (!created) return util::Error{error};
+        wallet::AddWallet(context, created);
+        return std::unique_ptr<interfaces::Wallet>{std::make_unique<ContextWallet>(context, created, &wallet_state)};
+    };
+    wallet_state.on_import = [&] {
+        QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        throw std::runtime_error{"Could not top up scriptPubKeys"};
+    };
+
+    QSignalSpy error_spy(&controller, &WalletQmlController::walletLoadErrorChanged);
+    controller.createWatchOnlyWallet("watch_wallet", VALID_XPUB, 0, "bech32");
+    QTRY_COMPARE_WITH_TIMEOUT(error_spy.count(), 1, 5000);
+    QVERIFY2(controller.walletLoadError().contains("couldn't be deleted"), qPrintable(controller.walletLoadError()));
+    QVERIFY(controller.walletLoadError().contains(path));
+    QCOMPARE(wallet_state.remove_calls.load(), 1);
+    QVERIFY(QFileInfo::exists(path + "/wallet.dat"));
+    // It loads with a warning, rather than as a finished import.
+    QVERIFY(PendingImportTime("watch_wallet").isValid());
+    QVERIFY(!PendingImportInstalled("watch_wallet"));
+}
+
+void WalletQmlControllerTests::createdWalletDropsAStaleImportMarker()
+{
+    // Left by a wallet of the same name deleted outside the app.
+    const auto cleanup{SeedPendingImport("created_wallet", 1'600'000'000, /*installed=*/false)};
+    FakeWallet::State wallet_state;
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    ConfigureExpectedControllerInitialization(node, loader);
+
+    DrainingWalletController controller(node);
+    controller.initialize();
+    loader.create_wallet_fn = [&](const std::string& name, const SecureString&, uint64_t, std::vector<bilingual_str>&) {
+        return util::Result<std::unique_ptr<interfaces::Wallet>>{std::make_unique<FakeWallet>(name, &wallet_state)};
+    };
+
+    QSignalSpy create_spy(&controller, &WalletQmlController::walletCreateSucceeded);
+    controller.createSingleSigWallet("created_wallet", "");
+    QTRY_COMPARE_WITH_TIMEOUT(create_spy.count(), 1, 5000);
+    QCOMPARE(HistoryRecovery(controller), QString{});
+    QVERIFY(!PendingImportTime("created_wallet").isValid());
+}
+
+void WalletQmlControllerTests::reopenedWalletRecoversWhileItsCancelledJobWaits()
+{
+    const auto cleanup_first{SeedPendingImport("first_wallet", 1'600'000'000)};
+    const auto cleanup_second{SeedPendingImport("second_wallet", 1'600'000'000)};
+    FakeWallet::State first_state;
+    FakeWallet::State second_state;
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    loader.get_wallets_fn = [&] {
+        std::vector<std::unique_ptr<interfaces::Wallet>> wallets;
+        wallets.emplace_back(std::make_unique<FakeWallet>("first_wallet", &first_state));
+        wallets.emplace_back(std::make_unique<FakeWallet>("second_wallet", &second_state));
+        return wallets;
+    };
+    ConfigureExpectedControllerInitialization(node, loader);
+
+    DrainingWalletController controller(node);
+    QSemaphore first_started;
+    QSemaphore first_release;
+    std::atomic<int> second_scans{0};
+    controller.setResumeImportFnForTesting([&](const std::string& name, int64_t, RescanControl& control, const std::function<void(int)>&) {
+        if (name == "first_wallet") {
+            first_started.release();
+            first_release.tryAcquire(1, 10000);
+            return ImportRescanResult{ImportRescanResult::Status::Done};
+        }
+        if (!control.attach([] {})) return ImportRescanResult{};
+        control.detach();
+        ++second_scans;
+        return ImportRescanResult{ImportRescanResult::Status::Done};
+    });
+    const auto release_first{qScopeGuard([&] { first_release.release(); })};
+    controller.initialize();
+    QVERIFY(first_started.tryAcquire(1, 5000));
+
+    QPointer<QObject> closed;
+    for (QObject* wallet : controller.openWallets()) {
+        if (wallet->property("name").toString() == "second_wallet") closed = wallet;
+    }
+    QVERIFY(closed);
+    // The second job waits behind the first, so closing only cancels it.
+    controller.closeWallet("second_wallet");
+    QTRY_VERIFY_WITH_TIMEOUT(!closed, 5000);
+    loader.captured_load_wallet_fn(std::make_unique<FakeWallet>("second_wallet", &second_state));
+    QTRY_VERIFY_WITH_TIMEOUT(controller.isWalletOpen("second_wallet"), 5000);
+    const auto second_recovery = [&] {
+        for (QObject* wallet : controller.openWallets()) {
+            if (wallet->property("name").toString() == "second_wallet") return wallet->property("historyRecovery").toString();
+        }
+        return QStringLiteral("closed");
+    };
+    QCOMPARE(second_recovery(), QStringLiteral("running"));
+
+    first_release.release();
+    QTRY_COMPARE_WITH_TIMEOUT(second_scans.load(), 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(second_recovery(), QString{}, 5000);
+    QVERIFY(!PendingImportTime("second_wallet").isValid());
+}
 
 void WalletQmlControllerTests::cancelledImportDiscardsItsWallet()
 {
