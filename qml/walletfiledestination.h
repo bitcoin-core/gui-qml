@@ -14,6 +14,11 @@
 //! True for a wallet database of any network.
 bool IsWalletDatabaseFile(const QString& path);
 
+//! True for a wallet database that a wallet, in this or another process, has open.
+bool IsWalletDatabaseInUse(const QString& path);
+
+QString WalletDatabaseInUseError();
+
 //! File name for a backup or watch-only copy saved on date.
 QString DefaultWalletFileName(const QString& wallet_name, bool watch_only, const QDate& date);
 
@@ -24,7 +29,8 @@ QString KeepBothPath(const QString& path, bool watch_only, const QDateTime& now)
  * What saving a wallet file to path would do. The map holds status
  * ("available", "walletFile", "otherFile" or "blocked"), path, folder,
  * fileName, keepBothPath, keepBothFileName and error. A folder gets the
- * default file name, and paths inside protected_paths are blocked.
+ * default file name, and paths inside protected_paths or of an open wallet
+ * database are blocked.
  */
 QVariantMap DescribeWalletFileDestination(const QString& path,
                                           bool watch_only,

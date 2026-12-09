@@ -4,12 +4,18 @@
 
 #include <qml/walletfiledestination.h>
 
+#include <util/fs.h>
+#include <wallet/db.h>
+#include <wallet/sqlite.h>
+
 #include <QtTest/QtTest>
 
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QUrl>
+
+#include <memory>
 
 namespace {
 
@@ -46,6 +52,7 @@ private Q_SLOTS:
     void existingFilesOfferKeepBoth();
     void folderAndBareNameGetCompleted();
     void walletsFolderAndMissingFolderAreBlocked();
+    void openWalletDatabaseIsBlocked();
 };
 
 void WalletFileDestinationTests::defaultNamesCarryTypeAndDate()
@@ -177,6 +184,26 @@ void WalletFileDestinationTests::walletsFolderAndMissingFolderAreBlocked()
     QCOMPARE(missing.value("status").toString(), QStringLiteral("blocked"));
     QVERIFY(missing.value("error").toString().contains(QStringLiteral("does not exist")));
     QCOMPARE(DescribeWalletFileDestination(QStringLiteral("  "), false, {}, {}, NOW).value("status").toString(), QStringLiteral("blocked"));
+}
+
+void WalletFileDestinationTests::openWalletDatabaseIsBlocked()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path{dir.filePath(QStringLiteral("external/wallet.dat"))};
+    const fs::path file{fs::u8path(path.toStdString())};
+    auto open_wallet{std::make_unique<wallet::SQLiteDatabase>(file.parent_path(), file, wallet::DatabaseOptions{})};
+    QVERIFY(IsWalletDatabaseFile(path));
+
+    QVERIFY(IsWalletDatabaseInUse(path));
+    QVariantMap result{DescribeWalletFileDestination(path, true, {}, {}, NOW)};
+    QCOMPARE(result.value("status").toString(), QStringLiteral("blocked"));
+    QCOMPARE(result.value("error").toString(), WalletDatabaseInUseError());
+
+    open_wallet.reset();
+    QVERIFY(!IsWalletDatabaseInUse(path));
+    result = DescribeWalletFileDestination(path, true, {}, {}, NOW);
+    QCOMPARE(result.value("status").toString(), QStringLiteral("walletFile"));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN
