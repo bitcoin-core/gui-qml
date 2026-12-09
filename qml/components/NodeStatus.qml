@@ -82,8 +82,9 @@ QtObject {
         ? blockClockModelRef.lastBlockAge
         : -1
 
-    readonly property string primaryAction: key === "paused" ? "resume"
-        : key === "error" ? "shutdown"
+    // Offline outranks paused in key, but Resume stays primary while paused.
+    readonly property string primaryAction: key === "error" ? "shutdown"
+        : paused ? "resume"
         : key === "offline" ? "networkSettings"
         : "pause"
     readonly property string primaryActionText: {
@@ -97,8 +98,12 @@ QtObject {
     readonly property bool primaryActionAccent: primaryAction !== "pause"
     readonly property bool primaryActionIsNetwork: primaryAction === "pause" || primaryAction === "resume"
     readonly property bool primaryActionEnabled: !primaryActionIsNetwork || (networkActionReady && !networkActionPending)
-    readonly property string secondaryAction: key === "error" ? "debugLog" : ""
-    readonly property string secondaryActionText: secondaryAction === "debugLog" ? qsTr("View debug log") : ""
+    readonly property string secondaryAction: key === "error" ? "debugLog"
+        : key === "offline" && paused ? "networkSettings"
+        : ""
+    readonly property string secondaryActionText: secondaryAction === "debugLog" ? qsTr("View debug log")
+        : secondaryAction === "networkSettings" ? qsTr("Network settings")
+        : ""
     readonly property string pauseText: {
         const peers = peerCount > 1 ? qsTr("all %1 peers").arg(peerCount)
             : peerCount === 1 ? qsTr("its peer") : qsTr("the network")

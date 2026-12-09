@@ -979,6 +979,19 @@ TestCase {
         compare(routes, ["debugLog", "networkSettings"])
         compare(findChild(bar, "nodeStatusBarLabel").text, "Offline")
 
+        nodeModelMock.pause = true
+        compare(findChild(bar, "nodeStatusBarLabel").text, "Offline")
+        compare(primary.text, "Resume")
+        compare(primary.enabled, true)
+        compare(secondary.visible, true)
+        compare(secondary.text, "Network settings")
+        secondary.clicked()
+        compare(routes, ["debugLog", "networkSettings", "networkSettings"])
+        primary.clicked()
+        compare(nodeModelMock.pause, false)
+        compare(primary.text, "Network settings")
+        compare(bar.status.secondaryAction, "")
+
         let warningRequests = 0
         bar.warningsRequested.connect(function() { warningRequests += 1 })
         nodeModelMock.warningList = ["Clock skew"]
