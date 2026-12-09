@@ -235,7 +235,9 @@ def run_test(*, custom_fee_rate=None, save_screenshots=False, screenshot_root=No
         )
         checkpoints.checkpoint("receiver wallet prepared")
 
-        harness.start_gui()
+        # The review fallback below encrypts the open wallet over RPC, which is
+        # deprecated for existing wallets (bitcoin/bitcoin#36387).
+        harness.start_gui(extra_args=["-deprecatedrpc=encryptwallet"])
         gui = harness.driver
         gui.wait_for_property("walletBadge", "loading", False, timeout_ms=20000)
         gui.wait_for_property("walletBadge", "visible", True, timeout_ms=10000)

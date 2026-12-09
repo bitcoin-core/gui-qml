@@ -211,7 +211,7 @@ void TransactionActivityTests::flowIncludesSerializedTransactionMetadata()
     tx.version = 3;
     tx.nLockTime = 840'000;
     tx.vin[0].nSequence = 0xfffffffd;
-    tx.vin[0].scriptWitness.stack = {{0x01, 0x02, 0x03}};
+    tx.vin[0].scriptWitness = CScriptWitness{std::vector<std::vector<unsigned char>>{{0x01, 0x02, 0x03}}};
     tx.vout[0].scriptPubKey = CScript{} << OP_TRUE;
     wtx.tx = MakeTransactionRef(tx);
     // 61 stripped bytes + 2 marker/flag bytes + 5 witness bytes.

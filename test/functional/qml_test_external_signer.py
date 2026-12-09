@@ -406,7 +406,7 @@ def prepare_signed_mock_psbt(harness, external_wallet_name, destination_address)
     mock_psbt = rpc_call(
         harness.gui_rpc_port,
         "walletcreatefundedpsbt",
-        [[], {destination_address: 0.5}, 0, {"replaceable": True, "feeRate": 0.00001000}, True],
+        [[], {destination_address: 0.5}, 0, {"feeRate": 0.00001000}, True],
         wallet="mock",
     )["psbt"]
     processed = rpc_call(
