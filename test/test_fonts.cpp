@@ -40,6 +40,7 @@ class FontsTests : public QObject
 
 private Q_SLOTS:
     void initTestCase();
+    void init();
     void latinTextUsesBitcoinCoreSans();
     void arabicTextFallsBackToBundledNoto();
     void arabicTextSharesTheLatinBaseline();
@@ -49,6 +50,11 @@ void FontsTests::initTestCase()
 {
     Q_INIT_RESOURCE(bitcoin_qml);
     LoadBundledFonts();
+}
+
+// A skip in initTestCase() leaves later classes in the shared runner with 0 tests.
+void FontsTests::init()
+{
     if (!QFontDatabase::families().contains(QStringLiteral("BitcoinCoreSans"))) {
         QSKIP("Platform has no application font support; run with -platform offscreen");
     }
