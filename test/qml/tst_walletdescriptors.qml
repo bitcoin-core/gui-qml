@@ -305,7 +305,9 @@ TestCase {
         findChild(page, "descriptorsFormatPicker").selected(1, "Extended key")
         compare(page.payload, taproot.extendedKey)
         tryCompare(warning, "visible", true)
-        verify(findChild(page, "descriptorsScriptTypeWarningText").text.indexOf("Taproot") >= 0)
+        const text = findChild(page, "descriptorsScriptTypeWarningText").text
+        verify(text.indexOf("Taproot") >= 0)
+        verify(text.indexOf("as SegWit") >= 0)
         verify(findChild(page, "descriptorsCopyButton").enabled)
 
         findChild(page, "descriptorsFormatPicker").selected(0, "Descriptor")
