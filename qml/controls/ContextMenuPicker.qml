@@ -5,7 +5,6 @@
 
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
-import org.bitcoincore.qt 1.0
 
 Item {
     id: root
@@ -123,7 +122,8 @@ Item {
                     property url rowIconSource: root._rowIconSource(rowData)
                     property string subtitleObjectName: root._rowSubtitleObjectName(rowData)
                     objectName: root._rowObjectName(rowData)
-                    readonly property bool selected: root.multiSelect ? root.selectedValues.indexOf(rowValue) >= 0 : root.currentValue === rowValue
+                    highlightSelected: false
+                    selected: root.multiSelect ? root.selectedValues.indexOf(rowValue) >= 0 : root.currentValue === rowValue
                     readonly property int _effectiveHeight: root._rowHeight(rowData)
 
                     Accessible.name: rowText

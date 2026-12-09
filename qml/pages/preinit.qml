@@ -4,7 +4,6 @@
 
 import QtQuick 2.15
 import QtQuick.Controls 2.15
-import QtQuick.Layouts 1.15
 import org.bitcoincore.qt 1.0
 import "../controls"
 import "./onboarding"
@@ -15,6 +14,8 @@ ApplicationWindow {
     title: qsTr("Bitcoin Core App")
     minimumWidth: 800
     minimumHeight: 665
+    width: minimumWidth
+    height: minimumHeight
     color: Theme.color.background
     palette.highlight: Theme.color.selection
     palette.highlightedText: Theme.color.selectedText
@@ -35,11 +36,11 @@ ApplicationWindow {
     OnboardingWizard {
         anchors.fill: parent
         preInit: true
-        settingsModel: optionsModel
-        assumedBlockchainSize: optionsModel.assumedBlockchainSize
-        assumedChainstateSize: optionsModel.assumedChainstateSize
+        settingsModel: ApplicationModels.onboardingOptionsModel
+        assumedBlockchainSize: ApplicationModels.onboardingOptionsModel.assumedBlockchainSize
+        assumedChainstateSize: ApplicationModels.onboardingOptionsModel.assumedChainstateSize
         onFinished: {
-            if (!optionsModel.canFinish) return
+            if (!ApplicationModels.onboardingOptionsModel.canFinish) return
             appWindow.completed = true
             appWindow.starting = true
             appWindow.finished()
@@ -52,8 +53,8 @@ ApplicationWindow {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: 20
-        visible: !appWindow.starting && optionsModel.previewError.length > 0
-        text: optionsModel.previewError
+        visible: !appWindow.starting && ApplicationModels.onboardingOptionsModel.previewError.length > 0
+        text: ApplicationModels.onboardingOptionsModel.previewError
         color: Theme.color.dangerText
         horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap

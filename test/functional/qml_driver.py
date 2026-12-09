@@ -313,6 +313,14 @@ class QmlDriver:
         if "error" in resp:
             raise QmlDriverError(f"request_quit failed: {resp['error']}")
 
+    def text_locations(self, text):
+        """Return "objectName.property" for every text, errorText or message
+        property in the QML tree that contains text, without returning text."""
+        resp = self._send({"cmd": "text_locations", "text": text})
+        if "error" in resp:
+            raise QmlDriverError(f"text_locations failed: {resp['error']}")
+        return resp["locations"]
+
     def set_clipboard_text(self, text):
         """Set the system clipboard to the given text string."""
         resp = self._send({"cmd": "set_clipboard_text", "text": text})
