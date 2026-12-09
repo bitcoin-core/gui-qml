@@ -29,6 +29,8 @@ private Q_SLOTS:
     void activeControlsPublishingWithoutDiscardingBackgroundHistory();
     void filterWindowChangesPreserveTotalsAndHistory();
     void stopsSamplingWhenDestroyedWhileActive();
+    void activityStaysOnUntilEveryHolderReleases();
+    void recentRatesIgnoreTheChartFilterWindow();
 };
 
 void NetworkTrafficTowerTests::samplesOnlyAfterInitializationAndNeverAfterShutdown()
@@ -203,6 +205,55 @@ void NetworkTrafficTowerTests::stopsSamplingWhenDestroyedWhileActive()
     const int calls_after_destruction{received_calls.load()};
     QTest::qWait(TEST_SAMPLE_INTERVAL_MS * 3);
     QCOMPARE(received_calls.load(), calls_after_destruction);
+}
+
+void NetworkTrafficTowerTests::activityStaysOnUntilEveryHolderReleases()
+{
+    MockNode node;
+    NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+    QSignalSpy active_spy{&tower, &NetworkTrafficTower::activeChanged};
+
+    tower.acquireActivity();
+    tower.acquireActivity();
+    tower.releaseActivity();
+    QVERIFY(tower.active());
+    tower.releaseActivity();
+    QVERIFY(!tower.active());
+    QCOMPARE(active_spy.count(), 2);
+
+    tower.releaseActivity();
+    tower.acquireActivity();
+    QVERIFY(tower.active());
+    tower.releaseActivity();
+    QVERIFY(!tower.active());
+}
+
+void NetworkTrafficTowerTests::recentRatesIgnoreTheChartFilterWindow()
+{
+    constexpr int long_timeout_ms{10'000};
+    MockNode node;
+    std::atomic<int> received_calls{0};
+    std::atomic<bool> downloading{false};
+    std::atomic<int64_t> total_received{0};
+
+    node.get_total_bytes_recv_fn = [&] {
+        ++received_calls;
+        if (downloading) total_received += 1'000;
+        return total_received.load();
+    };
+    node.get_total_bytes_sent_fn = [] { return int64_t{0}; };
+
+    NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+    tower.updateFilterWindowSize(8'640);
+    tower.startSampling();
+    tower.acquireActivity();
+    QTRY_VERIFY_WITH_TIMEOUT(received_calls.load() >= 40, long_timeout_ms);
+
+    downloading = true;
+    QTRY_COMPARE_WITH_TIMEOUT(tower.recentReceivedRateBps(), 1'000.0f, long_timeout_ms);
+    QVERIFY(!tower.receivedRateList().isEmpty());
+    QVERIFY(tower.receivedRateList().constFirst() < 1'000.0f);
+    QCOMPARE(tower.recentSentRateBps(), 0.0f);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN
