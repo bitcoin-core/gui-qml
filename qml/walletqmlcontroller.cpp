@@ -104,22 +104,36 @@ bool ScanBlocksPruned(interfaces::Chain& chain, std::optional<int64_t> oldest)
     return prune_height && height <= *prune_height;
 }
 
-// remove() only unloads the wallet. Its files are deleted too, so the name can be used again.
-void DiscardCreatedWallet(interfaces::WalletLoader& loader, std::unique_ptr<interfaces::Wallet> wallet)
+// remove() only unloads the wallet. Its files are deleted too, so the name can
+// be used again. Returns the directory of database files that couldn't be.
+std::optional<fs::path> DiscardCreatedWallet(interfaces::WalletLoader& loader, std::unique_ptr<interfaces::Wallet> wallet)
 {
     const std::string name{wallet->getWalletName()};
     wallet::WalletContext* context{loader.context()};
     std::shared_ptr<wallet::CWallet> shared{context ? wallet::GetWallet(*context, name) : nullptr};
     wallet->remove();
     wallet.reset();
-    if (!shared) return;
-    std::vector<fs::path> paths{shared->GetDatabase().Files()};
-    if (!name.empty() && !paths.empty()) paths.push_back(paths.front().parent_path());
+    if (!shared) return std::nullopt;
+    const std::vector<fs::path> files{shared->GetDatabase().Files()};
     // The database closes once the last reference is gone.
     wallet::WaitForDeleteWallet(std::move(shared));
+    std::optional<fs::path> left;
+    for (const fs::path& file : files) {
+        std::error_code error;
+        // A file that isn't there, like an unused journal, gives no error.
+        if (!fs::remove(file, error) && error) left = file.parent_path();
+    }
     std::error_code error;
-    // A directory is only removed when empty.
-    for (const fs::path& path : paths) fs::remove(path, error);
+    // Removed only when empty. Files left in it that are not the database stay.
+    if (!name.empty() && !files.empty() && !left) fs::remove(files.front().parent_path(), error);
+    return left;
+}
+
+QString UndeletedWalletText(const fs::path& directory)
+{
+    //: %1 is a folder.
+    return WalletQmlController::tr("Its wallet files couldn't be deleted, so its name stays taken. Delete them from %1 to use it again.")
+        .arg(QString::fromStdString(fs::PathToString(directory)));
 }
 
 // A view-only import saves its descriptors before it rescans. The wallet's
@@ -571,7 +585,8 @@ void WalletQmlController::registerWalletModel(WalletQmlModel* wallet_model)
 void WalletQmlController::resumeInterruptedImport(WalletQmlModel* wallet_model)
 {
     const QString name{wallet_model->name()};
-    if (m_import_rescans.contains(name)) return;
+    // A cancelled job belonged to a model that closed. It still runs, and stops at once.
+    if (const auto it{m_import_rescans.find(name)}; it != m_import_rescans.end() && !it->second->cancelled()) return;
     const std::string path{WalletPath(m_node.walletLoader(), name.toStdString())};
     const std::optional<PendingImport> pending{ReadPendingImport(path)};
     if (!pending) return;
@@ -759,13 +774,29 @@ void WalletQmlController::createWalletAsync(const QString& name,
             const auto error = util::ErrorString(wallet);
             out.error = QString::fromStdString(error.translated.empty() ? error.original : error.translated);
             if (out.error.isEmpty()) out.error = tr("Wallet creation failed.");
-        } else if (bool keep_wallet{false}; setup_wallet && !(out.error = setup_wallet(**wallet, keep_wallet)).isEmpty()) {
-            if (!keep_wallet) {
-                DiscardCreatedWallet(node->walletLoader(), std::move(*wallet));
-                SetPendingImport(WalletPath(node->walletLoader(), wallet_name.toStdString()), std::nullopt);
+            return out;
+        }
+        const std::string path{WalletPath(node->walletLoader(), wallet_name.toStdString())};
+        // A marker left by a wallet deleted outside the app isn't this one's.
+        SetPendingImport(path, std::nullopt);
+        bool keep_wallet{false};
+        if (setup_wallet) {
+            try {
+                out.error = setup_wallet(**wallet, keep_wallet);
+            } catch (const std::exception&) {
+                keep_wallet = false;
+                out.error = tr("Wallet creation failed.");
             }
-        } else {
+        }
+        if (out.error.isEmpty()) {
             out.wallet = std::move(*wallet);
+        } else if (!keep_wallet) {
+            if (const auto left{DiscardCreatedWallet(node->walletLoader(), std::move(*wallet))}) {
+                // The marker stays, so the leftover wallet loads with a warning.
+                out.error += QLatin1Char(' ') + UndeletedWalletText(*left);
+            } else {
+                SetPendingImport(path, std::nullopt);
+            }
         }
         return out;
     }, [this, wallet_name, load_action, report_create_error, import_control](WalletCommandResult out) {
@@ -776,9 +807,12 @@ void WalletQmlController::createWalletAsync(const QString& name,
         if (out.wallet && import_control && import_control->cancelled()) {
             setWalletLoadError(tr("The import was cancelled, and its wallet was deleted."));
             m_wallet_command_executor->submit(this, [node = &m_node, wallet = std::move(out.wallet), wallet_name]() mutable {
-                DiscardCreatedWallet(node->walletLoader(), std::move(wallet));
-                SetPendingImport(WalletPath(node->walletLoader(), wallet_name.toStdString()), std::nullopt);
-            }, [] {});
+                const auto left{DiscardCreatedWallet(node->walletLoader(), std::move(wallet))};
+                if (!left) SetPendingImport(WalletPath(node->walletLoader(), wallet_name.toStdString()), std::nullopt);
+                return left ? UndeletedWalletText(*left) : QString{};
+            }, [this](const QString& undeleted) {
+                if (!undeleted.isEmpty()) setWalletLoadError(tr("The import was cancelled.") + QLatin1Char(' ') + undeleted);
+            });
             return;
         }
         if (!out.wallet) {
