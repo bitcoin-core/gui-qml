@@ -62,27 +62,29 @@ TabBar {
 
     Repeater {
         id: segments
-        model: root.model
+        // A count, so a retranslated model updates the segments in place. Rebuilding
+        // them would reset currentIndex and drop the caller's selection.
+        model: root.model.length
 
         Segment {
             required property int index
-            required property var modelData
+            readonly property var option: root.model[index]
 
-            objectName: typeof modelData === "object" && modelData !== null && modelData.objectName !== undefined
-                ? modelData.objectName
+            objectName: typeof option === "object" && option !== null && option.objectName !== undefined
+                ? option.objectName
                 : (root.objectName.length > 0 ? root.objectName + "Option_" + index : "")
             width: Math.max(0, (root.availableWidth - root.spacing * (root.model.length - 1)) / Math.max(1, root.model.length))
             height: root.availableHeight
             activeFocusOnTab: checked
             autoExclusive: true
             checked: index === root.currentIndex
-            text: root.optionText(modelData)
+            text: root.optionText(option)
             Accessible.role: Accessible.PageTab
             Keys.onLeftPressed: root.moveSelection(index - 1)
             Keys.onRightPressed: root.moveSelection(index + 1)
 
             onClicked: {
-                root.selected(index, modelData)
+                root.selected(index, option)
             }
         }
     }
