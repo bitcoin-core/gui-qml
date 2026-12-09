@@ -58,6 +58,10 @@ private Q_SLOTS:
     void linesNeedARangedDescriptor();
     void listDescriptorsOutputKeepsItsMetadata();
     void importDescriptorsArrayMarksUndatedEntries();
+    void inactiveDescriptorsTakeTheChainFromThePath();
+    void changeOnlyImportsAreRejected();
+    void repeatsMustCoverTheEarlierRange();
+    void rangesAreBoundedInTotal();
     void malformedJsonIsRejected();
     void rowsGroupReceiveAndChangeOfOneKey();
     void missingChangeIsExplained();
@@ -258,6 +262,78 @@ void ViewOnlyImportTests::importDescriptorsArrayMarksUndatedEntries()
     QCOMPARE(QString::fromStdString(result.requests[1].descriptor), WithChecksum(Desc("wpkh", "1/*")));
     QCOMPARE(result.undated, std::vector<size_t>{1});
     QVERIFY(DescribeViewOnlyImport(json).value("needsBirthDate").toBool());
+}
+
+void ViewOnlyImportTests::inactiveDescriptorsTakeTheChainFromThePath()
+{
+    // listdescriptors after encrypting: new active descriptors, the old ones without "internal".
+    const QString json{QStringLiteral(R"({"descriptors": [
+        {"desc": "%1", "timestamp": 1700000000, "active": true, "internal": false, "range": [0, 999], "next_index": 0},
+        {"desc": "%2", "timestamp": 1700000000, "active": true, "internal": true, "range": [0, 999], "next_index": 0},
+        {"desc": "%3", "timestamp": 1690000000, "active": false, "range": [0, 1001], "next_index": 2},
+        {"desc": "%4", "timestamp": 1690000000, "active": false, "range": [0, 1000], "next_index": 1}
+    ]})").arg(WithChecksum(QStringLiteral("wpkh(%1/0/*)").arg(XPUB2)), WithChecksum(QStringLiteral("wpkh(%1/1/*)").arg(XPUB2)),
+              WithChecksum(Desc("wpkh", "0/*")), WithChecksum(Desc("wpkh", "1/*")))};
+    const QVariantMap description{DescribeViewOnlyImport(json)};
+    QCOMPARE(description.value("status").toString(), QStringLiteral("valid"));
+    QVERIFY(description.value("warning").toString().isEmpty());
+    const QVariantList rows = description.value("rows").toList();
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows[1].toMap().value("key").toString(), XPUB);
+    QVERIFY(!rows[1].toMap().value("active").toBool());
+    QVERIFY(rows[1].toMap().value("receive").toBool() && rows[1].toMap().value("change").toBool());
+
+    // An explicit "internal" still wins.
+    const QString marked{QStringLiteral(R"([{"desc": "%1", "timestamp": 0, "active": true}, {"desc": "%2", "timestamp": 0, "internal": false}])")
+                             .arg(Desc("wpkh", "0/*"), QStringLiteral("wpkh(%1/1/*)").arg(XPUB2))};
+    const QVariantList marked_rows = DescribeViewOnlyImport(marked).value("rows").toList();
+    QCOMPARE(marked_rows.size(), 2);
+    QVERIFY(marked_rows[1].toMap().value("receive").toBool() && !marked_rows[1].toMap().value("change").toBool());
+}
+
+void ViewOnlyImportTests::changeOnlyImportsAreRejected()
+{
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "1/*")).error.contains("all change descriptors"));
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "1/*") + "\n" + Desc("tr", "1/*")).error.contains("all change descriptors"));
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "1/*") + "\n" + QStringLiteral("wpkh(%1/*)").arg(XPUB)).error.isEmpty());
+    const QString json{QStringLiteral(R"([{"desc": "%1", "timestamp": 0, "active": true, "internal": true},
+                                           {"desc": "%2", "timestamp": 0, "active": false, "internal": false}])")
+                           .arg(Desc("wpkh", "1/*"), Desc("wpkh", "0/*"))};
+    QVERIFY(ParseViewOnlyImport(json).error.contains("Only change descriptors are active"));
+}
+
+void ViewOnlyImportTests::repeatsMustCoverTheEarlierRange()
+{
+    const QString desc{Desc("wpkh", "0/*")};
+    const auto repeat = [&](const QString& first, const QString& second) {
+        return ParseViewOnlyImport(QStringLiteral(R"([{"desc": "%1", "timestamp": 0, "active": true%2}, {"desc": "%1", "timestamp": 0, "active": true%3}])")
+                                       .arg(desc, first, second)).error;
+    };
+    QVERIFY(repeat({}, {}).isEmpty());
+    QVERIFY(repeat(R"(, "range": [0, 9])", R"(, "range": [0, 999])").isEmpty());
+    // The first one set up keys to its next index plus the keypool.
+    QVERIFY(repeat(R"(, "range": [0, 9], "next_index": 5)", R"(, "range": [0, 999])").contains("leaves out keys"));
+    QVERIFY(repeat(R"(, "range": [0, 9], "next_index": 5)", R"(, "range": [0, 1004])").isEmpty());
+    QVERIFY(repeat(R"(, "range": [0, 999])", R"(, "range": [0, 9])").contains("Descriptor 2 repeats"));
+    QVERIFY(repeat(R"(, "range": [0, 999])", R"(, "range": [1, 999])").contains("leaves out keys"));
+    QVERIFY(repeat(R"(, "range": [0, 1999])", {}).contains("leaves out keys"));
+}
+
+void ViewOnlyImportTests::rangesAreBoundedInTotal()
+{
+    const QString json{QStringLiteral(R"([{"desc": "%1", "timestamp": 0, "active": true, "range": [0, 600000]},
+                                           {"desc": "%2", "timestamp": 0, "active": true, "range": [0, %3]}])")};
+    QVERIFY(ParseViewOnlyImport(json.arg(Desc("wpkh", "0/*"), Desc("wpkh", "1/*")).arg(300000)).error.isEmpty());
+    QVERIFY(ParseViewOnlyImport(json.arg(Desc("wpkh", "0/*"), Desc("wpkh", "1/*")).arg(400000)).error.contains("add up to 1000000"));
+    // Both paths of a multipath descriptor count.
+    QVERIFY(ParseViewOnlyImport(json.arg(Desc("wpkh", "<0;1>/*"), Desc("tr", "0/*")).arg(9)).error.contains("add up"));
+
+    // A line without a range sets up the keypool.
+    QStringList lines;
+    for (int i = 2; i < 1001; ++i) lines.append(Desc("wpkh", QStringLiteral("%1/*").arg(i)));
+    QVERIFY(ParseViewOnlyImport(lines.join('\n')).error.isEmpty());
+    lines.append(Desc("wpkh", "0/*"));
+    QVERIFY(ParseViewOnlyImport(lines.join('\n')).error.contains("1000000 keys or more"));
 }
 
 void ViewOnlyImportTests::malformedJsonIsRejected()
