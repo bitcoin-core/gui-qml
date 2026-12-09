@@ -1842,6 +1842,8 @@ class MockWalletController : public QObject
     Q_PROPERTY(int openWalletLocationCalls READ openWalletLocationCalls NOTIFY openWalletLocationCallsChanged)
     Q_PROPERTY(int retryHistoryRecoveryCalls MEMBER m_retry_history_recovery_calls)
     Q_PROPERTY(int importProgress MEMBER m_import_progress NOTIFY importProgressChanged)
+    Q_PROPERTY(qint64 importHistoryStart MEMBER m_import_history_start NOTIFY importHistoryStartChanged)
+    Q_PROPERTY(int refreshImportHistoryStartCalls MEMBER m_refresh_import_history_start_calls)
     Q_PROPERTY(bool holdWatchOnlyImport MEMBER m_hold_watch_only_import)
     Q_PROPERTY(int cancelImportCalls MEMBER m_cancel_import_calls)
 
@@ -1850,6 +1852,9 @@ public:
     Q_INVOKABLE void retryHistoryRecovery(QObject*) { ++m_retry_history_recovery_calls; }
     bool m_initialized{true};
     int m_import_progress{-1};
+    qint64 m_import_history_start{-1};
+    int m_refresh_import_history_start_calls{0};
+    Q_INVOKABLE void refreshImportHistoryStart() { ++m_refresh_import_history_start_calls; }
     bool m_hold_watch_only_import{false};
     int m_cancel_import_calls{0};
     bool m_is_wallet_loaded{true};
@@ -2051,6 +2056,9 @@ public:
         m_suggested_external_signer_wallet_name = QStringLiteral("external_signer");
         m_retry_history_recovery_calls = 0;
         m_import_progress = -1;
+        m_import_history_start = -1;
+        m_refresh_import_history_start_calls = 0;
+        Q_EMIT importHistoryStartChanged();
         m_hold_watch_only_import = false;
         m_cancel_import_calls = 0;
         Q_EMIT importProgressChanged();
@@ -2170,6 +2178,7 @@ Q_SIGNALS:
     void walletLocationOpenErrorChanged();
     void openWalletLocationCallsChanged();
     void importProgressChanged();
+    void importHistoryStartChanged();
 };
 
 class MockCoreSettingsModel;

@@ -203,6 +203,50 @@ TestCase {
         return findChild(flow, "createWalletFormPage")
     }
 
+    function test_watch_only_birth_dates_follow_the_oldest_block() {
+        const day = 24 * 60 * 60
+        const kept = Math.floor(Date.now() / 1000) - 7 * day
+        walletController.importHistoryStart = kept
+        const form = openWatchOnlyForm()
+        findChild(form, "createWalletNameInput").text = "Watch wallet"
+        findChild(form, "watchOnlyXpubInput").text = validXpub
+        verify(walletController.refreshImportHistoryStartCalls > 0)
+        findChild(form, "watchOnlyAddressType_bech32").clicked()
+        for (const choice of ["month", "year", "unknown"]) {
+            const option = findChild(form, "watchOnlyBirth_" + choice)
+            compare(option.enabled, false, choice)
+            verify(option.description.indexOf("doesn't have the blocks") >= 0, choice)
+        }
+        const since = findChild(form, "watchOnlyBirth_kept")
+        verify(since.enabled)
+        verify(since.text.indexOf("Since ") === 0)
+        tryVerify(function() { return since.y < findChild(form, "watchOnlyBirth_month").y })
+        findChild(form, "watchOnlyBirth_month").clicked()
+        compare(form.canCreate, false)
+        since.clicked()
+        compare(form.canCreate, true)
+        findChild(form, "createWalletFormCreateButton").clicked()
+        compare(walletController.lastWatchOnlyBirthTime(), kept)
+    }
+
+    function test_watch_only_birth_dates_keep_what_the_node_has() {
+        const day = 24 * 60 * 60
+        walletController.importHistoryStart = Math.floor(Date.now() / 1000) - 200 * day
+        const form = openWatchOnlyForm()
+        findChild(form, "watchOnlyXpubInput").text = validXpub
+        verify(findChild(form, "watchOnlyBirth_month").enabled)
+        verify(!findChild(form, "watchOnlyBirth_year").enabled)
+        verify(!findChild(form, "watchOnlyBirth_unknown").enabled)
+        const since = findChild(form, "watchOnlyBirth_kept")
+        tryVerify(function() {
+            return since.y > findChild(form, "watchOnlyBirth_month").y && since.y < findChild(form, "watchOnlyBirth_year").y
+        })
+
+        walletController.importHistoryStart = -1
+        tryCompare(findChild(form, "watchOnlyBirth_unknown"), "enabled", true)
+        compare(findChild(form, "watchOnlyBirth_kept"), null)
+    }
+
     function test_watch_only_rows_never_elide_keys_away() {
         const scale = Theme.textScale
         try {
