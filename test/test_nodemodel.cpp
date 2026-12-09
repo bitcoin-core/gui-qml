@@ -187,6 +187,7 @@ private Q_SLOTS:
     void nodeInformationRowsExposeDiagnostics();
     void shortenHomePathUsesTildeForPathsUnderHome();
     void dismissedWarningsStayHiddenUntilTheyChange();
+    void dismissedWarningsReturnAfterClearingAcrossRestart();
     void initEmitsRequestedInitialize();
     void initGuardBlocksSecondEmission();
     void shutdownPollingOnlyRequestsLifecycleControl();
@@ -2348,6 +2349,64 @@ void NodeModelTests::dismissedWarningsStayHiddenUntilTheyChange()
     QCOMPARE(model.activeWarningList().size(), 2);
     QVERIFY(model.dismissedWarningList().isEmpty());
     QVERIFY(!QSettings{}.contains(key));
+}
+
+void NodeModelTests::dismissedWarningsReturnAfterClearingAcrossRestart()
+{
+    const QString key{QString::fromLatin1(SettingsKeys::DISMISSED_WARNINGS)};
+    QSettings{}.remove(key);
+    const auto cleanup = qScopeGuard([&] { QSettings{}.remove(key); });
+
+    MockNode node;
+    MempoolState mempool;
+    std::mutex warnings_mutex;
+    bilingual_str warnings{"skew<hr />other", "Skew<hr />Other"};
+    const auto set_warnings = [&](bilingual_str value) {
+        std::lock_guard lock{warnings_mutex};
+        warnings = std::move(value);
+    };
+
+    ConfigureNodeModelDefaults(node);
+    ConfigureMempoolGetters(node, mempool);
+    node.get_warnings_fn = [&] { std::lock_guard lock{warnings_mutex}; return warnings; };
+
+    {
+        NodeModel model{node};
+        const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
+        WaitForInitialMempoolRefresh(mempool);
+        model.initializeResult(true, {});
+        QTRY_COMPARE_WITH_TIMEOUT(model.warningList().size(), qsizetype{2}, ASYNC_TIMEOUT_MS);
+        model.dismissWarnings({QStringLiteral("Skew"), QStringLiteral("Other")});
+    }
+    QCOMPARE(QSettings{}.value(key).toStringList(), QStringList({QStringLiteral("Skew"), QStringLiteral("Other")}));
+
+    set_warnings(bilingual_str{"other", "Other"});
+    {
+        NodeModel model{node};
+        const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
+        WaitForInitialMempoolRefresh(mempool);
+        model.initializeResult(true, {});
+        QTRY_COMPARE_WITH_TIMEOUT(model.warningList(), QStringList{QStringLiteral("Other")}, ASYNC_TIMEOUT_MS);
+        QVERIFY(model.activeWarningList().isEmpty());
+    }
+    QCOMPARE(QSettings{}.value(key).toStringList(), QStringList{QStringLiteral("Other")});
+
+    // Exiting before the first status read keeps saved dismissals.
+    set_warnings(bilingual_str{});
+    {
+        NodeModel model{node, /*backend_ready=*/false};
+        DrainNodeModel(model);
+    }
+    QCOMPARE(QSettings{}.value(key).toStringList(), QStringList{QStringLiteral("Other")});
+
+    set_warnings(bilingual_str{"skew<hr />other", "Skew<hr />Other"});
+    NodeModel model{node};
+    const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
+    WaitForInitialMempoolRefresh(mempool);
+    model.initializeResult(true, {});
+    QTRY_COMPARE_WITH_TIMEOUT(model.warningList().size(), qsizetype{2}, ASYNC_TIMEOUT_MS);
+    QCOMPARE(model.activeWarningList(), QStringList{QStringLiteral("Skew")});
+    QCOMPARE(model.dismissedWarningList(), QStringList{QStringLiteral("Other")});
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

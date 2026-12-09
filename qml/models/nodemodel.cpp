@@ -207,6 +207,11 @@ NodeModel::~NodeModel()
 void NodeModel::beginShutdown()
 {
     if (m_workers_stopping) return;
+    // Treat a dismissed warning that is not raised at exit as cleared, so it
+    // shows again if it recurs after a restart.
+    if (m_status_ready && m_dismissed_warnings.removeIf([this](const QString& warning) { return !m_warning_list.contains(warning); }) > 0) {
+        QSettings{}.setValue(QString::fromLatin1(SettingsKeys::DISMISSED_WARNINGS), m_dismissed_warnings);
+    }
     detachNotifications();
     setMempoolInfoPollingActive(false);
     m_workers_stopping = true;
