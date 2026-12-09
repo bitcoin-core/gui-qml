@@ -8,6 +8,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonValue>
+#include <QJsonObject>
 #include <QList>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -26,6 +27,8 @@
 ///   {"cmd": "get_current_page"}
 ///   {"cmd": "get_context_property", "name": "<contextPropertyName>"}
 ///   {"cmd": "get_property", "objectName": "<name>", "prop": "<property>"}
+///   {"cmd": "get_enum_property", "objectName": "<name>", "prop": "<enum-property-path>"}
+///   {"cmd": "get_model_row", "objectName": "<name>", "prop": "<model-path>", "row": <index-or-minus-one>, "role": "<role>", "modelId": "<optional-model-id>", "expectedRows": <optional-count>, "revisionProperty": "<optional-path>", "revision": "<uint64>"}
 ///   {"cmd": "set_property", "objectName": "<name>", "prop": "<property>", "value": <json-value>}
 ///   {"cmd": "invoke", "objectName": "<name>", "method": "<method-or-signal-name>", "args": ["<arg>"]}
 ///   {"cmd": "invoke_property_object", "objectName": "<name>", "prop": "<QObject-property>", "method": "<method>", "args": ["<arg>"]}
@@ -43,6 +46,7 @@
 ///   {"cmd": "list_objects"}
 ///   {"cmd": "close_window"}
 ///   {"cmd": "set_clipboard_text", "text": "<value>"}
+///   {"cmd": "text_locations", "text": "<value>"}
 class TestBridge : public QObject
 {
     Q_OBJECT
@@ -65,13 +69,16 @@ private:
         int depth;
     };
 
-    /// Find a QObject by objectName, searching the entire QML tree.
+    /// Find a QObject by objectName, searching the selected wallet view first.
+    /// Returns nullptr when the name is missing or ambiguous; see lookupErrorResponse().
     QObject* findObjectByName(const QString& name) const;
+    /// Explain the last failed findObjectByName() call.
+    QByteArray lookupErrorResponse(const QString& name) const;
     QObject* findNamedObjectInSubtree(QObject* root, const QString& name) const;
     QObject* findListItem(QObject* view_obj, int row) const;
     QObject* resolveCurrentLeafItem(QObject* item) const;
 
-    /// Recursively collect all named objects from the QML tree.
+    /// Collect all named objects from the QML tree.
     void collectNamedObjects(QObject* root, std::vector<NamedObjectEntry>& results, QSet<const QObject*>& visited, int depth) const;
 
     /// Process a single JSON command and return the JSON response.
@@ -82,6 +89,8 @@ private:
     QByteArray cmdGetCurrentPage();
     QByteArray cmdGetContextProperty(const QString& name);
     QByteArray cmdGetProperty(const QString& object_name, const QString& prop);
+    QByteArray cmdGetEnumProperty(const QString& object_name, const QString& prop);
+    QByteArray cmdGetModelRow(const QJsonObject& command);
     QByteArray cmdSetProperty(const QString& object_name, const QString& prop, const QJsonValue& value);
     QByteArray cmdInvoke(const QString& object_name, const QString& method, const QJsonArray& args);
     QByteArray cmdInvokePropertyObject(const QString& object_name, const QString& prop, const QString& method, const QJsonArray& args);
@@ -99,6 +108,7 @@ private:
     QByteArray cmdListObjects();
     QByteArray cmdCloseWindow();
     QByteArray cmdSetClipboardText(const QString& text);
+    QByteArray cmdTextLocations(const QString& text);
 
     /// Build a JSON error response.
     static QByteArray errorResponse(const QString& message);
@@ -107,7 +117,10 @@ private:
     QLocalServer* m_server;
     std::vector<QLocalSocket*> m_clients;
     QHash<QLocalSocket*, QByteArray> m_read_buffers;
+    QHash<QObject*, quint64> m_observed_models;
+    quint64 m_next_model_id{0};
     bool m_processing_client_data{false};
+    mutable QString m_last_lookup_error;
     bool m_pending_client_data{false};
 };
 

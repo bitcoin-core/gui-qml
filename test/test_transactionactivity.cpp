@@ -465,12 +465,12 @@ void TransactionActivityTests::mixedContributionDoesNotClaimForeignPayments()
     QCOMPARE(contribution.inputs.size(), size_t{2});
     QVERIFY(contribution.inputs[0] == wtx.tx->vin[0].prevout);
     QVERIFY(contribution.inputs[1] == wtx.tx->vin[2].prevout);
-    const auto& receipt = activity->actions[1];
-    QCOMPARE(receipt.source, Source::Output);
-    QCOMPARE(receipt.direction, Direction::Receive);
-    QCOMPARE(receipt.output_index, 1);
-    QCOMPARE(receipt.amount, CAmount{49'000});
-    QVERIFY(receipt.inputs.empty());
+    const auto& received_entry = activity->actions[1];
+    QCOMPARE(received_entry.source, Source::Output);
+    QCOMPARE(received_entry.direction, Direction::Receive);
+    QCOMPARE(received_entry.output_index, 1);
+    QCOMPARE(received_entry.amount, CAmount{49'000});
+    QVERIFY(received_entry.inputs.empty());
     QCOMPARE(activity->walletImpact(), CAmount{-51'000});
     QVERIFY(!activity->fee.has_value());
 }
@@ -594,4 +594,4 @@ BITCOINQML_REGISTER_QT_TEST(TransactionActivityTests)
 #else
 QTEST_MAIN(TransactionActivityTests)
 #endif
-#include "test_transactionactivity.moc"
+#include <test_transactionactivity.moc>

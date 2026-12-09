@@ -2,7 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <utility>
 #include <qml/test/testbridge.h>
+#include <qml/test/click_helpers.h>
+#include <qml/test/object_lookup.h>
 
 #include <QClipboard>
 #include <QCoreApplication>
@@ -11,6 +14,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaMethod>
+#include <QMetaEnum>
+#include <QAbstractItemModel>
 #include <QMetaObject>
 #include <QMetaProperty>
 #include <QEventLoop>
@@ -23,13 +28,78 @@
 #include <QCloseEvent>
 #include <QQmlContext>
 #include <QScopedValueRollback>
+#include <QSet>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
 
 #include <algorithm>
+#include <limits>
 
 namespace {
+// Automation observes cached scalar/row callbacks. Each request traverses a bounded
+// QObject path and, for model data, serializes only one bounded role value.
+QObject* propertyObject(QObject* root, const QString& path)
+{
+    if (!root || path.isEmpty() || path.size() > 512) return nullptr;
+    const auto parts = path.split('.');
+    if (parts.size() > 16) return nullptr;
+    QPointer<QObject> current{root};
+    for (const auto& part : parts) {
+        if (!current || part.isEmpty() || part.size() > 128) return nullptr;
+        const auto value = current->property(part.toUtf8().constData());
+        if (!current) return nullptr;
+        current = value.value<QObject*>();
+    }
+    return current.data();
+}
+
+void insertTypedValue(QJsonObject& response, const QVariant& value)
+{
+    if (value.metaType() == QMetaType::fromType<quint64>()) {
+        response[QStringLiteral("valueType")] = QStringLiteral("quint64");
+        response[QStringLiteral("value")] = QString::number(value.toULongLong());
+    } else response[QStringLiteral("value")] = QJsonValue::fromVariant(value);
+}
+
+bool boundedRoleValue(const QVariant& value)
+{
+    std::vector<std::pair<QVariant, int>> pending;
+    pending.reserve(128); pending.emplace_back(value, 0);
+    int nodes{0}; qsizetype characters{0};
+    while (!pending.empty()) {
+        auto [item, depth] = std::move(pending.back()); pending.pop_back();
+        if (depth > 8 || ++nodes > 128) return false;
+        const auto type = item.metaType().id();
+        if (!item.isValid() || item.isNull() || type == QMetaType::Bool || type == QMetaType::Int ||
+            type == QMetaType::UInt || type == QMetaType::Long || type == QMetaType::ULong ||
+            type == QMetaType::LongLong || type == QMetaType::ULongLong || type == QMetaType::Short ||
+            type == QMetaType::UShort || type == QMetaType::Char || type == QMetaType::SChar ||
+            type == QMetaType::UChar || type == QMetaType::Float || type == QMetaType::Double) continue;
+        if (type == QMetaType::QString) {
+            const auto text = item.toString(); characters += text.size();
+            if (text.size() > 1024 || characters > 16384) return false;
+        } else if (type == QMetaType::QVariantMap) {
+            const auto values = item.toMap();
+            if (values.size() > 32 || pending.size() + size_t(values.size()) > 128) return false;
+            for (auto it = values.cbegin(); it != values.cend(); ++it) {
+                characters += it.key().size();
+                if (it.key().size() > 128 || characters > 16384) return false;
+                pending.emplace_back(it.value(), depth + 1);
+            }
+        } else if (type == QMetaType::QStringList) {
+            const auto values = item.toStringList();
+            if (values.size() > 32 || pending.size() + size_t(values.size()) > 128) return false;
+            for (const auto& child : values) pending.emplace_back(QVariant{child}, depth + 1);
+        } else if (type == QMetaType::QVariantList) {
+            const auto values = item.toList();
+            if (values.size() > 32 || pending.size() + size_t(values.size()) > 128) return false;
+            for (const auto& child : values) pending.emplace_back(child, depth + 1);
+        } else return false;
+    }
+    return true;
+}
+
 QByteArray okResponse()
 {
     QJsonObject resp;
@@ -37,116 +107,36 @@ QByteArray okResponse()
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
 }
 
+QByteArray clickError(const QString& message)
+{
+    QJsonObject resp;
+    resp[QStringLiteral("error")] = message;
+    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+}
+
 QByteArray clickObject(QObject* obj)
 {
     if (!obj) {
-        QJsonObject resp;
-        resp[QStringLiteral("error")] = QStringLiteral("Cannot click null object");
-        return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+        return clickError(QStringLiteral("Cannot click null object"));
     }
 
-    // Preferred path: AbstractButton::click() runs the full press/release/
-    // clicked pipeline synchronously and toggles `checked` when checkable.
-    // Available on QQuickAbstractButton from Qt 6.8+ (Q_REVISION(6, 8)).
+    if (auto* item = qobject_cast<QQuickItem*>(obj)) {
+        QString error;
+        if (!qmltest::ClickQuickItem(item, &error, 5'000, /*fail_fast_if_disabled=*/true)) {
+            return clickError(error);
+        }
+        return okResponse();
+    }
+
     const QMetaObject* meta = obj->metaObject();
-    if (int idx = meta->indexOfMethod("click()"); idx >= 0) {
-        if (meta->method(idx).invoke(obj, Qt::DirectConnection)) return okResponse();
+    if (meta->indexOfProperty("enabled") >= 0 && !obj->property("enabled").toBool()) {
+        return clickError(QStringLiteral("Cannot click disabled object"));
     }
     if (int idx = meta->indexOfMethod("trigger()"); idx >= 0) {
         if (meta->method(idx).invoke(obj, Qt::DirectConnection)) return okResponse();
     }
 
-    // Qt < 6.8 does not expose QQuickAbstractButton::click(). Prefer a real
-    // mouse press/release before falling back to raw signal emission so QML
-    // handlers run the same way they do for user clicks.
-    if (auto* item = qobject_cast<QQuickItem*>(obj)) {
-        QQuickWindow* window = item->window();
-        if (window && item->isVisible() && item->isEnabled() &&
-            item->width() > 0 && item->height() > 0) {
-            QTimer clicked_timer;
-            QMetaObject::Connection clicked_connection;
-            if (meta->indexOfSignal("clicked()") >= 0) {
-                clicked_timer.setSingleShot(true);
-                clicked_timer.setInterval(10000);
-                clicked_connection = QObject::connect(
-                    obj,
-                    SIGNAL(clicked()),
-                    &clicked_timer,
-                    SLOT(stop()),
-                    Qt::DirectConnection);
-                if (clicked_connection) clicked_timer.start();
-            }
-
-            const QPointF center = item->mapToScene(
-                QPointF(item->width() / 2.0, item->height() / 2.0));
-            const QPoint pos = center.toPoint();
-
-            QMouseEvent press(QEvent::MouseButtonPress, pos, window->mapToGlobal(pos),
-                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-            QMouseEvent release(QEvent::MouseButtonRelease, pos, window->mapToGlobal(pos),
-                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-
-            QCoreApplication::sendEvent(window, &press);
-            QCoreApplication::sendEvent(window, &release);
-            QCoreApplication::processEvents();
-
-            if (clicked_connection) {
-                const bool clicked_emitted{!clicked_timer.isActive()};
-                QObject::disconnect(clicked_connection);
-                clicked_timer.stop();
-                if (clicked_emitted) return okResponse();
-            } else {
-                return okResponse();
-            }
-        }
-    }
-
-    // Last resort: invoke the same user-action signals a checkable button
-    // would normally emit. Qt < 6.8 does not expose AbstractButton::click(),
-    // and the synthetic mouse path is not reliable for every control/backend.
-    // `toggle()` updates `checked`, while `toggled()` and `clicked()` run QML
-    // handlers such as onToggled/onClicked.
-    bool invoked_any{false};
-    if (obj->property("checkable").toBool()) {
-        QTimer toggled_timer;
-        QMetaObject::Connection toggled_connection;
-        if (meta->indexOfSignal("toggled()") >= 0) {
-            toggled_timer.setSingleShot(true);
-            toggled_timer.setInterval(10000);
-            toggled_connection = QObject::connect(
-                obj,
-                SIGNAL(toggled()),
-                &toggled_timer,
-                SLOT(stop()),
-                Qt::DirectConnection);
-            if (toggled_connection) toggled_timer.start();
-        }
-
-        bool toggled_checked{false};
-        if (int idx = meta->indexOfMethod("toggle()"); idx >= 0) {
-            toggled_checked = meta->method(idx).invoke(obj, Qt::DirectConnection);
-            invoked_any |= toggled_checked;
-        }
-
-        if (toggled_connection) {
-            const bool toggled_emitted{!toggled_timer.isActive()};
-            QObject::disconnect(toggled_connection);
-            toggled_timer.stop();
-            if (toggled_checked && !toggled_emitted) {
-                if (int idx = meta->indexOfSignal("toggled()"); idx >= 0) {
-                    invoked_any |= meta->method(idx).invoke(obj, Qt::DirectConnection);
-                }
-            }
-        }
-    }
-    if (int idx = meta->indexOfSignal("clicked()"); idx >= 0) {
-        invoked_any |= meta->method(idx).invoke(obj, Qt::DirectConnection);
-    }
-    if (invoked_any) return okResponse();
-
-    QJsonObject resp;
-    resp[QStringLiteral("error")] = QStringLiteral("Cannot click object");
-    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+    return clickError(QStringLiteral("Cannot click object"));
 }
 
 struct KeyStroke {
@@ -170,6 +160,7 @@ std::optional<KeyStroke> ToKeyStroke(const QChar ch)
     case u'.': return KeyStroke{Qt::Key_Period, Qt::NoModifier};
     case u'-': return KeyStroke{Qt::Key_Minus, Qt::NoModifier};
     case u'_': return KeyStroke{Qt::Key_Minus, Qt::ShiftModifier};
+    case u'#': return KeyStroke{Qt::Key_3, Qt::ShiftModifier};
     case u'/': return KeyStroke{Qt::Key_Slash, Qt::NoModifier};
     case u'\\': return KeyStroke{Qt::Key_Backslash, Qt::NoModifier};
     case u':': return KeyStroke{Qt::Key_Semicolon, Qt::ShiftModifier};
@@ -286,58 +277,37 @@ void TestBridge::handleClientDisconnected()
 
 QObject* TestBridge::findObjectByName(const QString& name) const
 {
-    // Traverse both QObject children and visual childItems so that items
-    // pushed into a StackView (which are visual children before QObject
-    // parenting is fully settled) are also reachable.
-    QList<QObject*> matches;
-    QSet<const QObject*> visited;
-
-    struct Visitor {
-        const QString& name;
-        QList<QObject*>& matches;
-        QSet<const QObject*>& visited;
-        void visit(QObject* root) {
-            if (!root || visited.contains(root)) return;
-            visited.insert(root);
-            if (root->objectName() == name) matches.append(root);
-            for (QObject* child : root->children()) visit(child);
-            if (auto* item = qobject_cast<QQuickItem*>(root)) {
-                for (QQuickItem* vchild : item->childItems()) visit(vchild);
-            }
+    if (name.contains(QLatin1Char('/'))) {
+        // A reused card may have the same child names in the background and in
+        // its modal. Resolve each part inside the previous one; an explicit
+        // scope never falls back to a global match.
+        const auto parts = name.split(QLatin1Char('/'));
+        if (name.size() > 512 || parts.size() > 16 || parts.contains(QString{})) {
+            m_last_lookup_error = QStringLiteral("invalid scoped name");
+            return nullptr;
         }
-    } visitor{name, matches, visited};
-
-    for (QObject* root : m_engine->rootObjects()) {
-        visitor.visit(root);
-    }
-
-    if (matches.isEmpty()) return nullptr;
-
-    // Prefer a visible QQuickItem (important when StackView keeps
-    // hidden pages in the tree with duplicate objectNames).
-    for (QObject* obj : matches) {
-        auto* item = qobject_cast<QQuickItem*>(obj);
-        if (item && item->isVisible()) return obj;
-    }
-
-    // Popups are QObjects rather than QQuickItems. Multiple pages may own
-    // the same shared modal component; prefer the one that is currently open.
-    for (QObject* obj : matches) {
-        if (obj->property("visible").toBool()) return obj;
-    }
-    // Each open wallet has its own pages, so closed popups share names across
-    // wallets. Prefer one declared inside a visible item, which belongs to
-    // the wallet that is shown.
-    for (QObject* obj : matches) {
-        for (QObject* parent = obj->parent(); parent; parent = parent->parent()) {
-            if (auto* item = qobject_cast<QQuickItem*>(parent)) {
-                if (item->isVisible()) return obj;
-                break;
-            }
+        QList<QObject*> roots = m_engine->rootObjects();
+        QObject* object{nullptr};
+        for (const auto& part : parts) {
+            const auto found = qmltest::FindNamedObject(roots, part);
+            m_last_lookup_error = found.error;
+            if (!found.object) return nullptr;
+            object = found.object;
+            roots = {object};
         }
+        return object;
     }
-    // Fall back to the first match.
-    return matches.first();
+    // Use the integration fixture's rules: search the selected wallet's view
+    // first, and report duplicate names instead of picking an arbitrary copy.
+    const auto found = qmltest::FindInApplication(m_engine->rootObjects(), name);
+    m_last_lookup_error = found.error;
+    return found.object;
+}
+
+QByteArray TestBridge::lookupErrorResponse(const QString& name) const
+{
+    if (m_last_lookup_error.isEmpty()) return errorResponse(QStringLiteral("Object not found: %1").arg(name));
+    return errorResponse(QStringLiteral("Object name %1 is ambiguous: %2").arg(name, m_last_lookup_error));
 }
 
 QObject* TestBridge::findNamedObjectInSubtree(QObject* root, const QString& name) const
@@ -428,25 +398,31 @@ QObject* TestBridge::resolveCurrentLeafItem(QObject* item) const
 
 void TestBridge::collectNamedObjects(QObject* root, std::vector<NamedObjectEntry>& results, QSet<const QObject*>& visited, int depth) const
 {
-    if (!root) return;
-    if (visited.contains(root)) return;
-    visited.insert(root);
+    std::vector<std::pair<QObject*, int>> pending{{root, depth}};
+    while (!pending.empty()) {
+        const auto [object, object_depth]{pending.back()};
+        pending.pop_back();
+        if (!object || visited.contains(object)) continue;
+        visited.insert(object);
 
-    if (!root->objectName().isEmpty()) {
-        NamedObjectEntry named_entry;
-        named_entry.object_name = root->objectName();
-        named_entry.class_name = QString::fromLatin1(root->metaObject()->className());
-        named_entry.depth = depth;
-        results.push_back(named_entry);
-    }
-    for (QObject* child : root->children()) {
-        collectNamedObjects(child, results, visited, depth + 1);
-    }
-    // Also traverse visual children for QQuickItem-based trees.
-    auto* item = qobject_cast<QQuickItem*>(root);
-    if (item) {
-        for (QQuickItem* visual_child : item->childItems()) {
-            collectNamedObjects(visual_child, results, visited, depth + 1);
+        if (!object->objectName().isEmpty()) {
+            NamedObjectEntry named_entry;
+            named_entry.object_name = object->objectName();
+            named_entry.class_name = QString::fromLatin1(object->metaObject()->className());
+            named_entry.depth = object_depth;
+            results.push_back(named_entry);
+        }
+        // Push in reverse order to preserve the original depth-first traversal:
+        // QObject children first, followed by visual children not yet visited.
+        if (auto* item = qobject_cast<QQuickItem*>(object)) {
+            const auto visual_children{item->childItems()};
+            for (auto it{visual_children.crbegin()}; it != visual_children.crend(); ++it) {
+                pending.emplace_back(*it, object_depth + 1);
+            }
+        }
+        const auto& children{object->children()};
+        for (auto it{children.crbegin()}; it != children.crend(); ++it) {
+            pending.emplace_back(*it, object_depth + 1);
         }
     }
 }
@@ -470,6 +446,10 @@ QByteArray TestBridge::processCommand(const QByteArray& json_cmd)
         return cmdGetProperty(
             obj.value(QStringLiteral("objectName")).toString(),
             obj.value(QStringLiteral("prop")).toString());
+    } else if (cmd == QLatin1String("get_enum_property")) {
+        return cmdGetEnumProperty(obj.value(QStringLiteral("objectName")).toString(), obj.value(QStringLiteral("prop")).toString());
+    } else if (cmd == QLatin1String("get_model_row")) {
+        return cmdGetModelRow(obj);
     } else if (cmd == QLatin1String("set_property")) {
         return cmdSetProperty(
             obj.value(QStringLiteral("objectName")).toString(),
@@ -540,6 +520,8 @@ QByteArray TestBridge::processCommand(const QByteArray& json_cmd)
         return okResponse();
     } else if (cmd == QLatin1String("set_clipboard_text")) {
         return cmdSetClipboardText(obj.value(QStringLiteral("text")).toString());
+    } else if (cmd == QLatin1String("text_locations")) {
+        return cmdTextLocations(obj.value(QStringLiteral("text")).toString());
     }
 
     return errorResponse(QStringLiteral("Unknown command: %1").arg(cmd));
@@ -619,7 +601,7 @@ QByteArray TestBridge::cmdGetProperty(const QString& object_name, const QString&
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     auto resolvePropertyPath = [](QObject* target, const QString& path) -> QVariant {
@@ -669,8 +651,99 @@ QByteArray TestBridge::cmdGetProperty(const QString& object_name, const QString&
     if (json_value.isNull() && value.canConvert<QVariantList>()) {
         json_value = QJsonValue::fromVariant(value.toList());
     }
-    resp[QStringLiteral("value")] = json_value;
+    if (value.metaType() == QMetaType::fromType<quint64>()) insertTypedValue(resp, value);
+    else resp[QStringLiteral("value")] = json_value;
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+}
+
+QByteArray TestBridge::cmdGetEnumProperty(const QString& object_name, const QString& prop)
+{
+    const QPointer<QObject> root{findObjectByName(object_name)};
+    if (!root || prop.isEmpty() || prop.size() > 512) return errorResponse(QStringLiteral("Enum object/property is unavailable"));
+    const auto dot = prop.lastIndexOf('.');
+    const QPointer<QObject> owner{dot < 0 ? root.data() : propertyObject(root, prop.left(dot))};
+    const auto key = prop.mid(dot + 1).toUtf8();
+    if (!owner || key.isEmpty() || key.size() > 128) return errorResponse(QStringLiteral("Enum property owner is unavailable"));
+    const auto index = owner->metaObject()->indexOfProperty(key.constData());
+    if (index < 0) return errorResponse(QStringLiteral("Enum property does not exist"));
+    const auto property = owner->metaObject()->property(index);
+    if (!property.isEnumType()) return errorResponse(QStringLiteral("Property is not a typed enum"));
+    const auto value = property.read(owner);
+    if (!owner || !root) return errorResponse(QStringLiteral("Enum property owner changed"));
+    const auto enumerator = property.enumerator();
+    const auto* name = enumerator.valueToKey(value.toInt());
+    if (!name) return errorResponse(QStringLiteral("Enum has no named value"));
+    QJsonObject response;
+    response[QStringLiteral("key")] = QString::fromLatin1(name);
+    response[QStringLiteral("enum")] = QString::fromLatin1(enumerator.name());
+    response[QStringLiteral("value")] = value.toInt();
+    return QJsonDocument(response).toJson(QJsonDocument::Compact);
+}
+
+QByteArray TestBridge::cmdGetModelRow(const QJsonObject& command)
+{
+    const QPointer<QObject> root{findObjectByName(command.value(QStringLiteral("objectName")).toString())};
+    const auto path = command.value(QStringLiteral("prop")).toString();
+    const QPointer<QAbstractItemModel> model{qobject_cast<QAbstractItemModel*>(propertyObject(root, path))};
+    if (!root || !model) return errorResponse(QStringLiteral("Read-only model is unavailable"));
+    quint64 model_id = m_observed_models.value(model.data());
+    if (!model_id) {
+        if (m_observed_models.size() >= 128 || m_next_model_id == std::numeric_limits<quint64>::max())
+            return errorResponse(QStringLiteral("Model inspection table is full"));
+        model_id = ++m_next_model_id;
+        auto* const observed_model = model.data();
+        m_observed_models.insert(observed_model, model_id);
+        connect(observed_model, &QObject::destroyed, this, [this, observed_model] { m_observed_models.remove(observed_model); });
+    }
+    if (command.contains(QStringLiteral("modelId"))) {
+        bool valid{false}; const auto id_text = command.value(QStringLiteral("modelId")).toString();
+        const auto expected_model = id_text.toULongLong(&valid);
+        if (!valid || id_text.size() > 20 || expected_model != model_id)
+            return errorResponse(QStringLiteral("Model identity changed"));
+    }
+    const auto revision_path = command.value(QStringLiteral("revisionProperty")).toString();
+    bool revision_ok{false};
+    const auto revision_text = command.value(QStringLiteral("revision")).toString();
+    const quint64 expected_revision = revision_text.toULongLong(&revision_ok);
+    if (!revision_path.isEmpty() && (!revision_ok || revision_text.size() > 20 || revision_path.size() > 512))
+        return errorResponse(QStringLiteral("Model revision is invalid"));
+    const auto matches_expected = [&] {
+        if (!root || !model || propertyObject(root, path) != model.data()) return false;
+        if (revision_path.isEmpty()) return true;
+        const auto dot = revision_path.lastIndexOf('.');
+        const QPointer<QObject> owner{dot < 0 ? root.data() : propertyObject(root, revision_path.left(dot))};
+        const auto key = revision_path.mid(dot + 1).toUtf8();
+        if (!owner || key.isEmpty() || key.size() > 128) return false;
+        const auto value = owner->property(key.constData());
+        bool valid{false}; const auto revision = value.toULongLong(&valid);
+        return root && owner && model && valid && revision == expected_revision;
+    };
+    if (!matches_expected()) return errorResponse(QStringLiteral("Model revision no longer matches"));
+    const int count = model->rowCount();
+    const int expected_count = command.value(QStringLiteral("expectedRows")).toInt(-1);
+    if (!matches_expected() || (expected_count >= 0 && count != expected_count)) return errorResponse(QStringLiteral("Model row count changed"));
+    const int row = command.value(QStringLiteral("row")).toInt(-1);
+    if (row < -1 || row >= count) return errorResponse(QStringLiteral("Model row is out of range"));
+    QVariant value;
+    if (row >= 0) {
+        const auto role_name = command.value(QStringLiteral("role")).toString().toUtf8();
+        if (role_name.isEmpty() || role_name.size() > 128) return errorResponse(QStringLiteral("Model role is invalid"));
+        const auto roles = model->roleNames();
+        if (!matches_expected() || roles.size() > 64) return errorResponse(QStringLiteral("Model role inventory is unavailable"));
+        const auto role = std::find_if(roles.cbegin(), roles.cend(), [&](const auto& name) { return name == role_name; });
+        if (role == roles.cend()) return errorResponse(QStringLiteral("Model role does not exist"));
+        const auto index = model->index(row, 0);
+        if (!matches_expected()) return errorResponse(QStringLiteral("Model changed before inspection"));
+        value = model->data(index, role.key());
+        if (!matches_expected() || model->rowCount() != count) return errorResponse(QStringLiteral("Model changed during inspection"));
+        if (!boundedRoleValue(value)) return errorResponse(QStringLiteral("Model role exceeds bounded inspection limits"));
+    }
+    QJsonObject response;
+    response[QStringLiteral("modelId")] = QString::number(model_id);
+    response[QStringLiteral("rowCount")] = count;
+    response[QStringLiteral("revision")] = revision_path.isEmpty() ? QJsonValue{} : QJsonValue{QString::number(expected_revision)};
+    insertTypedValue(response, value);
+    return QJsonDocument(response).toJson(QJsonDocument::Compact);
 }
 
 QByteArray TestBridge::cmdClick(const QString& object_name)
@@ -681,12 +754,14 @@ QByteArray TestBridge::cmdClick(const QString& object_name)
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QByteArray response = clickObject(obj);
-    if (QJsonDocument::fromJson(response).object().contains(QStringLiteral("error"))) {
-        return errorResponse(QStringLiteral("Cannot click object: %1").arg(object_name));
+    const QJsonObject parsed = QJsonDocument::fromJson(response).object();
+    if (parsed.contains(QStringLiteral("error"))) {
+        return errorResponse(QStringLiteral("Cannot click object %1: %2")
+                                 .arg(object_name, parsed.value(QStringLiteral("error")).toString()));
     }
     return response;
 }
@@ -699,7 +774,7 @@ QByteArray TestBridge::cmdSetProperty(const QString& object_name, const QString&
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
     if (!obj->property(prop.toUtf8().constData()).isValid()) {
         return errorResponse(QStringLiteral("Object %1 has no property %2").arg(object_name, prop));
@@ -729,7 +804,7 @@ QByteArray TestBridge::cmdInvoke(const QString& object_name, const QString& meth
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     const QMetaObject* meta = obj->metaObject();
@@ -768,13 +843,13 @@ QByteArray TestBridge::cmdInvokePropertyObject(const QString& object_name, const
     if (object_name.isEmpty() || prop.isEmpty() || method.isEmpty()) {
         return errorResponse(QStringLiteral("objectName, prop, and method are required"));
     }
-    if (args.size() > 1) {
+    if (args.size() > 1 || (args.size() == 1 && !args.at(0).isString())) {
         return errorResponse(QStringLiteral("Only zero or one string argument is supported"));
     }
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QObject* property_object = obj->property(prop.toUtf8().constData()).value<QObject*>();
@@ -788,24 +863,39 @@ QByteArray TestBridge::cmdInvokePropertyObject(const QString& object_name, const
     }
 
     const QMetaObject* meta = property_object->metaObject();
-    const int idx = meta->indexOfMethod(QMetaObject::normalizedSignature(signature.constData()));
+    int idx = meta->indexOfMethod(QMetaObject::normalizedSignature(signature.constData()));
+    if (idx < 0 && args.size() == 1 && !method.contains(QLatin1Char('('))) {
+        signature = method.toUtf8() + "(QUrl)";
+        idx = meta->indexOfMethod(QMetaObject::normalizedSignature(signature.constData()));
+    }
     if (idx < 0) {
         return errorResponse(QStringLiteral("Method not found: %1 on %2.%3").arg(QString::fromUtf8(signature), object_name, prop));
     }
 
     const QMetaMethod meta_method = meta->method(idx);
     const bool returns_bool = meta_method.returnMetaType() == QMetaType::fromType<bool>();
+    const bool returns_req_id = meta_method.returnMetaType() == QMetaType::fromType<quint64>();
     bool bool_result{false};
+    quint64 req_result{0};
     bool invoked{false};
     if (args.isEmpty()) {
-        invoked = returns_bool
-            ? meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(bool, bool_result))
-            : meta_method.invoke(property_object, Qt::DirectConnection);
+        if (returns_bool) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(bool, bool_result));
+        else if (returns_req_id) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(quint64, req_result));
+        else invoked = meta_method.invoke(property_object, Qt::DirectConnection);
     } else {
-        const QString arg = args.at(0).toString();
-        invoked = returns_bool
-            ? meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(bool, bool_result), Q_ARG(QString, arg))
-            : meta_method.invoke(property_object, Qt::DirectConnection, Q_ARG(QString, arg));
+        if (meta_method.parameterCount() != 1) return errorResponse(QStringLiteral("Method does not accept one supported argument"));
+        const auto type = meta_method.parameterMetaType(0);
+        if (type == QMetaType::fromType<QString>()) {
+            const QString arg = args.at(0).toString();
+            if (returns_bool) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(bool, bool_result), Q_ARG(QString, arg));
+            else if (returns_req_id) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(quint64, req_result), Q_ARG(QString, arg));
+            else invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_ARG(QString, arg));
+        } else if (type == QMetaType::fromType<QUrl>()) {
+            const QUrl arg{args.at(0).toString()};
+            if (returns_bool) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(bool, bool_result), Q_ARG(QUrl, arg));
+            else if (returns_req_id) invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_RETURN_ARG(quint64, req_result), Q_ARG(QUrl, arg));
+            else invoked = meta_method.invoke(property_object, Qt::DirectConnection, Q_ARG(QUrl, arg));
+        } else return errorResponse(QStringLiteral("Method argument is not QString or QUrl"));
     }
     if (!invoked) {
         return errorResponse(QStringLiteral("Could not invoke %1 on %2.%3").arg(QString::fromUtf8(signature), object_name, prop));
@@ -814,7 +904,7 @@ QByteArray TestBridge::cmdInvokePropertyObject(const QString& object_name, const
     QJsonObject resp = QJsonDocument::fromJson(okResponse()).object();
     if (returns_bool) {
         resp[QStringLiteral("value")] = bool_result;
-    }
+    } else if (returns_req_id) insertTypedValue(resp, QVariant::fromValue(req_result));
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
 }
 
@@ -826,7 +916,7 @@ QByteArray TestBridge::cmdSetText(const QString& object_name, const QString& tex
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     // Try "text" property first (covers TextField, TextInput, TextArea, etc.)
@@ -869,7 +959,7 @@ QByteArray TestBridge::cmdTypeText(const QString& object_name, const QString& te
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     auto* item = qobject_cast<QQuickItem*>(obj);
@@ -1046,6 +1136,10 @@ QByteArray TestBridge::cmdWaitForProperty(const QString& object_name, const QStr
         return QJsonDocument(resp).toJson(QJsonDocument::Compact);
     }
 
+    if (!m_last_lookup_error.isEmpty()) {
+        return errorResponse(QStringLiteral("Timed out waiting for property: %1.%2; the name is ambiguous: %3")
+                                 .arg(object_name, prop, m_last_lookup_error));
+    }
     return errorResponse(QStringLiteral("Timed out waiting for property: %1.%2").arg(object_name, prop));
 }
 
@@ -1057,7 +1151,7 @@ QByteArray TestBridge::cmdGetText(const QString& object_name)
 
     QObject* obj = findObjectByName(object_name);
     if (!obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(object_name));
+        return lookupErrorResponse(object_name);
     }
 
     QVariant text_val = obj->property("text");
@@ -1078,7 +1172,7 @@ QByteArray TestBridge::cmdClickListItem(const QString& view_object_name, int row
 
     QObject* view_obj = findObjectByName(view_object_name);
     if (!view_obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(view_object_name));
+        return lookupErrorResponse(view_object_name);
     }
 
     QObject* target_obj = findListItem(view_obj, row_index);
@@ -1111,7 +1205,7 @@ QByteArray TestBridge::cmdGetListItemProperty(const QString& view_object_name, i
 
     QObject* view_obj = findObjectByName(view_object_name);
     if (!view_obj) {
-        return errorResponse(QStringLiteral("Object not found: %1").arg(view_object_name));
+        return lookupErrorResponse(view_object_name);
     }
 
     QObject* item_obj = findListItem(view_obj, row_index);
@@ -1261,6 +1355,21 @@ QByteArray TestBridge::cmdSetClipboardText(const QString& text)
     QGuiApplication::clipboard()->setText(text);
     QJsonObject resp;
     resp[QStringLiteral("ok")] = true;
+    return QJsonDocument(resp).toJson(QJsonDocument::Compact);
+}
+
+QByteArray TestBridge::cmdTextLocations(const QString& text)
+{
+    if (text.isEmpty()) {
+        return errorResponse(QStringLiteral("text is required"));
+    }
+    QJsonArray locations;
+    for (QObject* root : m_engine->rootObjects()) {
+        for (const auto& location : qmltest::SecretTextLocations(root, text)) locations.append(location);
+    }
+    QJsonObject resp;
+    resp[QStringLiteral("ok")] = true;
+    resp[QStringLiteral("locations")] = locations;
     return QJsonDocument(resp).toJson(QJsonDocument::Compact);
 }
 

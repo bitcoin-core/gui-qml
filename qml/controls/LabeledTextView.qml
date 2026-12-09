@@ -5,26 +5,30 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import org.bitcoincore.qt 1.0
 
 LabeledField {
     id: root
 
     property string fieldObjectName: ""
     property alias text: input.text
+    readonly property alias exactText: exactDocument.text
+    readonly property alias exactTextValid: exactDocument.valid
     property alias placeholderText: input.placeholderText
     property alias readOnly: input.readOnly
     property alias inputMethodHints: input.inputMethodHints
     property alias wrapMode: input.wrapMode
     readonly property alias field: input
     property int fieldHeight: 132
-    property int fieldCornerRadius: Theme.radius.field
     property int fieldPadding: Theme.space.l
-    property color fieldBackgroundColor: Theme.color.surface1
+    fieldBackgroundColor: Theme.color.surface1
     property color fieldTextColor: enabled ? Theme.color.neutral9 : Theme.color.disabledContent
     property color placeholderColor: enabled ? Theme.color.placeholder : Theme.color.disabledContent
     property var fieldTextStyle: Theme.text.description
 
     signal textEdited(string text)
+
+    ExactTextDocument { id: exactDocument; document: input.textDocument }
 
     TextArea {
         id: input
@@ -34,6 +38,7 @@ LabeledField {
         Layout.fillWidth: true
         Layout.preferredHeight: root.fieldHeight
         enabled: root.enabled
+        textFormat: TextEdit.PlainText
         color: root.fieldTextColor
         placeholderTextColor: root.placeholderColor
         font: root.fieldTextStyle.font
@@ -59,7 +64,7 @@ LabeledField {
             }
         }
 
-        onTextChanged: root.textEdited(text)
+        onTextChanged: if (length <= 32768) root.textEdited(text)
 
         Keys.onTabPressed: (event) => {
             const next = input.nextItemInFocusChain(true)

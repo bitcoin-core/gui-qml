@@ -13,9 +13,7 @@
 class NetworkStatusModel : public QObject
 {
     Q_OBJECT
-    Q_PROPERTY(bool reachabilityAvailable READ reachabilityAvailable NOTIFY reachabilityChanged)
     Q_PROPERTY(bool networkOffline READ networkOffline NOTIFY reachabilityChanged)
-    Q_PROPERTY(QString reachability READ reachability NOTIFY reachabilityChanged)
 
 public:
     explicit NetworkStatusModel(QObject* parent = nullptr);

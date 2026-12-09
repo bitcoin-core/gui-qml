@@ -62,24 +62,33 @@ AbstractButton {
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 
     contentItem: Item {
-        implicitWidth: contentRow.implicitWidth
+        implicitWidth: Math.ceil(contentRow.implicitWidth)
         implicitHeight: contentRow.implicitHeight
 
+        // The row fills the button; spacers centre the content and the label
+        // elides only when the button is narrower than the content. A width
+        // bound to the row's own implicit width loops on Qt 6.2. Ceil the
+        // text's preferred/maximum width so integer layout rounding never
+        // trims a fractional pixel and elides text that fits.
         RowLayout {
             id: contentRow
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, parent.width)
-            spacing: root.text.length > 0 && root.iconSource.toString().length > 0
-                ? root.contentSpacing : 0
+            anchors.fill: parent
+            spacing: 0
+            Item { visible: root.iconSource.toString().length > 0; Layout.fillWidth: true; Layout.preferredWidth: 0 }
             Icon {
+                Layout.rightMargin: root.text.length > 0 ? root.contentSpacing : 0
                 visible: root.iconSource.toString().length > 0
                 source: root.iconSource
                 size: root.iconSize
                 color: root.textColor
             }
             CoreText {
+                objectName: root.objectName.length > 0 ? root.objectName + "Label" : ""
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
+                Layout.preferredWidth: Math.ceil(implicitWidth)
+                Layout.maximumWidth: root.iconSource.toString().length > 0
+                    ? Math.ceil(implicitWidth) + 1 : Number.POSITIVE_INFINITY
                 wrap: false
                 elide: Text.ElideRight
                 visible: root.text.length > 0
@@ -88,6 +97,7 @@ AbstractButton {
                 color: root.textColor
                 horizontalAlignment: Text.AlignHCenter
             }
+            Item { visible: root.iconSource.toString().length > 0; Layout.fillWidth: true; Layout.preferredWidth: 0 }
         }
     }
 

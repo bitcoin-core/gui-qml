@@ -11,9 +11,14 @@ LabeledField {
     id: root
 
     property alias text: input.text
+    // The document's real content. TextEdit.text reports U+00A0 as a space.
+    // Not valid past the exact copy's size bound; use text then.
+    readonly property alias exactText: exactDocument.text
+    readonly property alias exactTextValid: exactDocument.valid
     property alias placeholderText: input.placeholderText
     property alias inputObjectName: input.objectName
-    property alias readOnly: input.readOnly
+    property bool readOnly: false
+    readonly property alias field: input
     readonly property alias inputActiveFocus: input.activeFocus
     property var textStyle: Theme.text.description
     property bool interceptPaste: false
@@ -22,49 +27,75 @@ LabeledField {
 
     signal textEdited()
     signal editingFinished()
-    signal pasteRequested()
+    // A pasted payment URI. With interceptPaste it is imported, not inserted.
+    signal paymentUriPasted(string text)
 
-    function paymentUri(text) {
-        const trimmed = String(text).trim()
-        return interceptPaste && trimmed.toLowerCase().startsWith("bitcoin:") ? trimmed : ""
+    function paste(primary) {
+        const text = primary ? Clipboard.selectionText() : Clipboard.text()
+        if (!text.length || !root.enabled || root.readOnly) return
+        if (root.interceptPaste && BitcoinUri.isPaymentUri(text)) {
+            root.paymentUriPasted(text)
+            return
+        }
+        const start = Math.min(input.selectionStart, input.selectionEnd)
+        input.syncingFromModel = true
+        input.remove(start, Math.max(input.selectionStart, input.selectionEnd))
+        input.insert(start, text)
+        input.cursorPosition = start + text.length
+        input.syncingFromModel = false
+        root.textEdited()
     }
-
-    function pastedPaymentUri(previousText, currentText) {
-        const clipboardText = Clipboard.text()
-        const uri = paymentUri(clipboardText)
-        if (!uri.length || previousText === currentText) return ""
-        const offset = String(currentText).indexOf(clipboardText)
-        if (offset < 0) return ""
-        const prefix = String(currentText).slice(0, offset)
-        const suffix = String(currentText).slice(offset + clipboardText.length)
-        return String(previousText).startsWith(prefix)
-            && String(previousText).endsWith(suffix) ? uri : ""
-    }
-
-    function paste() { input.paste() }
-
     onPaymentUriRestoreTextChanged: if (interceptPaste) input.syncFromModel()
+    TextEditMenu {
+        id: editMenu
+        textEdit: input
+        pasteEnabled: root.enabled && !root.readOnly
+        menuObjectName: root.inputObjectName + "ContextMenu"
+        onPasteRequested: (primary) => root.paste(primary)
+    }
+
+    ExactTextDocument {
+        id: exactDocument
+        document: input.textDocument
+        // The TextArea and this copy observe the same document change in either
+        // order. Announce an edit once the copy includes it.
+        onChanged: input.announcePendingEdit()
+    }
 
     TextArea {
         id: input
         property bool syncingFromModel: false
+        property bool editPending: false
+
+        function exactMatchesText() {
+            return !exactDocument.valid
+                || exactDocument.text.replace(/\u00a0/g, " ").replace(/\u2028/g, "\n") === text
+        }
+        function announcePendingEdit() {
+            if (!editPending || !exactMatchesText()) return
+            editPending = false
+            root.textEdited()
+        }
 
         function syncFromModel() {
-            if (text === root.paymentUriRestoreText) return
+            // Inside a change the exact copy can still hold the previous content;
+            // compare it only once it is current, so a restored NBSP keeps the cursor.
+            const current = exactDocument.valid && exactMatchesText() ? exactDocument.text : text
+            if (current === root.paymentUriRestoreText) return
             syncingFromModel = true
             text = root.paymentUriRestoreText
             syncingFromModel = false
         }
 
+        // A native paste (such as a platform menu) of a payment URI.
         function handlePaymentUriInput() {
-            const uri = root.pastedPaymentUri(root.paymentUriRestoreText, text)
+            if (!root.interceptPaste) return false
+            const uri = BitcoinUri.pastedPaymentUri(root.paymentUriRestoreText, text, Clipboard.text())
             if (!uri.length) return false
             syncFromModel()
-            root.pasteRequested()
-            syncFromModel()
+            root.paymentUriPasted(uri)
             return true
         }
-
         Layout.fillWidth: true
         Layout.preferredHeight: Math.max(56, contentHeight + topPadding + bottomPadding)
         topPadding: 14
@@ -79,12 +110,18 @@ LabeledField {
         placeholderTextColor: enabled ? Theme.color.placeholder : Theme.color.disabledContent
         background: Item {}
         selectByMouse: true
+        readOnly: root.readOnly
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.RightButton | Qt.MiddleButton
+            onPressed: (mouse) => editMenu.pointerPressed(mouse)
+        }
         Accessible.name: root.label
         Accessible.description: root.errorText.length ? root.errorText : root.supportingText
 
         Keys.onPressed: (event) => {
             if (root.interceptPaste && event.matches(StandardKey.Paste)) {
-                root.pasteRequested()
+                root.paste(false)
                 event.accepted = true
             }
         }
@@ -102,7 +139,9 @@ LabeledField {
         // focused as edits, excluding updates restored from the model.
         onTextChanged: {
             if (syncingFromModel || !activeFocus) return
-            if (!handlePaymentUriInput()) root.textEdited()
+            if (handlePaymentUriInput()) return
+            editPending = true
+            announcePendingEdit()
         }
         onEditingFinished: root.editingFinished()
     }

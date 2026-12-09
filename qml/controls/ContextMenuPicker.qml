@@ -5,7 +5,6 @@
 
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
-import org.bitcoincore.qt 1.0
 
 Item {
     id: root
@@ -17,6 +16,8 @@ Item {
     property string subtitleRole: ""
     property string iconRole: ""
     property string objectNameRole: ""
+    // Without objectNameRole, name each row objectNamePrefix + its value.
+    property string objectNamePrefix: ""
     property string subtitleObjectNameRole: ""
     property bool multiSelect: false
     property var selectedValues: []
@@ -66,9 +67,12 @@ Item {
         return offset
     }
     function _rowObjectName(item) {
-        if (root.objectNameRole === "" || typeof item !== 'object' || item === null) return ""
-        const v = item[root.objectNameRole]
-        return v === undefined || v === null ? "" : v
+        if (typeof item !== 'object' || item === null) return ""
+        const role = root.objectNameRole !== "" ? root.objectNameRole : root.objectNamePrefix !== "" ? root.valueRole : ""
+        if (role === "") return ""
+        const v = item[role]
+        if (v === undefined || v === null) return ""
+        return root.objectNameRole !== "" ? v : root.objectNamePrefix + v
     }
     function _rowSubtitleObjectName(item) {
         if (root.subtitleObjectNameRole === "" || typeof item !== 'object' || item === null) return ""
@@ -123,7 +127,8 @@ Item {
                     property url rowIconSource: root._rowIconSource(rowData)
                     property string subtitleObjectName: root._rowSubtitleObjectName(rowData)
                     objectName: root._rowObjectName(rowData)
-                    readonly property bool selected: root.multiSelect ? root.selectedValues.indexOf(rowValue) >= 0 : root.currentValue === rowValue
+                    highlightSelected: false
+                    selected: root.multiSelect ? root.selectedValues.indexOf(rowValue) >= 0 : root.currentValue === rowValue
                     readonly property int _effectiveHeight: root._rowHeight(rowData)
 
                     Accessible.name: rowText
