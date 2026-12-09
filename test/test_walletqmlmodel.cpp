@@ -903,10 +903,17 @@ void WalletQmlModelTests::backupWalletForwardsPath()
     QVERIFY(model->settingsError().isEmpty());
 
     // A backup would not carry the state that finishes an interrupted import.
-    model->setHistoryRecovery(QStringLiteral("failed"));
+    model->setHistoryRecovery(QStringLiteral("running"));
     QVERIFY(!model->backupWallet("/tmp/fake-wallet.bak"));
     QCOMPARE(wallet->backup_calls, 1);
     QVERIFY(model->settingsError().contains("hasn't finished"));
+
+    // One that can't finish by itself can still be backed up.
+    for (const QString& state : {QStringLiteral("failed"), QStringLiteral("incomplete")}) {
+        model->setHistoryRecovery(state);
+        QVERIFY(model->backupWallet("/tmp/fake-wallet.bak"));
+    }
+    QCOMPARE(wallet->backup_calls, 3);
 }
 
 void WalletQmlModelTests::availableReceiveAddressTypesHideUnavailableTaproot()
