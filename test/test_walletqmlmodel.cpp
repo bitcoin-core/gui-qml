@@ -25,6 +25,7 @@
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/walletqmlmodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
+#include <qml/walletfiledestination.h>
 #include <script/descriptor.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -889,6 +890,7 @@ private Q_SLOTS:
     void exportWatchOnlyWalletReplacesFileOnlyAfterSuccess();
     void exportWatchOnlyWalletNeedsPrivateKeys();
     void backupWalletKeepsExistingFileUnlessReplacing();
+    void replacingKeepsAnOpenWalletDatabase();
     void encryptWalletUpdatesSecurityState();
     void changeWalletPassphraseForwardsPasswords();
     void backupWalletForwardsPath();
@@ -1439,6 +1441,40 @@ void WalletQmlModelTests::backupWalletKeepsExistingFileUnlessReplacing()
     const QString fresh{dir.filePath("fresh.bak")};
     QVERIFY(model->backupWallet(fresh));
     QCOMPARE(ReadFile(fresh), QByteArray{"new"});
+}
+
+void WalletQmlModelTests::replacingKeepsAnOpenWalletDatabase()
+{
+    auto [wallet, model] = MakeWalletModel();
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path{dir.filePath("external/wallet.dat")};
+    const fs::path file{fs::u8path(path.toStdString())};
+    auto open_wallet{std::make_unique<wallet::SQLiteDatabase>(file.parent_path(), file, wallet::DatabaseOptions{})};
+    const QByteArray original{ReadFile(path)};
+    wallet->backup_wallet_fn = [](const std::string& destination) {
+        WriteFile(QString::fromStdString(destination), "backup");
+        return true;
+    };
+    wallet->export_watch_only_wallet_fn = [](const fs::path& destination) -> util::Result<std::string> {
+        WriteFile(QString::fromStdString(fs::PathToString(destination)), "watch-only");
+        return fs::PathToString(destination);
+    };
+
+    QVERIFY(!model->backupWallet(path, /*replace=*/true));
+    QCOMPARE(model->settingsError(), WalletDatabaseInUseError());
+    QCOMPARE(ReadFile(path), original);
+
+    QSignalSpy failed{model.get(), &WalletQmlModel::watchOnlyWalletExportFailed};
+    QVERIFY(model->exportWatchOnlyWallet(path, /*replace=*/true));
+    QTRY_COMPARE(failed.count(), 1);
+    QCOMPARE(failed.at(0).at(0).toString(), WalletDatabaseInUseError());
+    QCOMPARE(ReadFile(path), original);
+    QVERIFY(QDir{dir.filePath("external")}.entryList({"*.partial*"}, QDir::Files).isEmpty());
+
+    open_wallet.reset();
+    QVERIFY(model->backupWallet(path, /*replace=*/true));
+    QCOMPARE(ReadFile(path), QByteArray{"backup"});
 }
 
 void WalletQmlModelTests::exportWatchOnlyWalletNeedsPrivateKeys()

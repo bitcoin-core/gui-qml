@@ -21,6 +21,7 @@
 #include <qml/models/walletqmlmodeltransaction.h>
 #include <qml/models/transactionflow.h>
 #include <qml/util.h>
+#include <qml/walletfiledestination.h>
 
 #include <base58.h>
 #include <chainparams.h>
@@ -683,7 +684,11 @@ QString WriteWalletFile(const fs::path& destination, bool replace, const std::fu
     for (int suffix{1}; std::filesystem::exists(partial, error); ++suffix) {
         partial = fs::PathFromString(fs::PathToString(destination) + strprintf(".partial%d", suffix));
     }
-    const QString write_error{write(partial)};
+    QString write_error{write(partial)};
+    // Checked last, as a wallet can be loaded from the file while this writes.
+    if (write_error.isEmpty() && IsWalletDatabaseInUse(QString::fromStdString(fs::PathToString(destination)))) {
+        write_error = WalletDatabaseInUseError();
+    }
     if (!write_error.isEmpty()) {
         std::error_code ignored;
         fs::remove(partial, ignored);

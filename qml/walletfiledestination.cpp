@@ -4,6 +4,15 @@
 
 #include <qml/walletfiledestination.h>
 
+#include <qml/datadir.h>
+
+#include <util/fs.h>
+#include <wallet/db.h>
+#include <wallet/sqlite.h>
+
+#include <stdexcept>
+#include <string_view>
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -38,23 +47,58 @@ QVariantMap Blocked(const QString& error)
     return {{QStringLiteral("status"), QStringLiteral("blocked")}, {QStringLiteral("error"), error}};
 }
 
+QByteArray SqliteWalletHeader(const QString& path)
+{
+    QFile file{path};
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QByteArray header{file.read(72)};
+    // Core stores the network magic as the application id.
+    const bool wallet{header.startsWith(QByteArray("SQLite format 3\0", 16)) && header.size() >= 72 &&
+                      header.mid(68, 4) != QByteArray(4, '\0')};
+    return wallet ? header : QByteArray{};
+}
+
+bool IsSqliteWalletFile(const QString& path)
+{
+    return !SqliteWalletHeader(path).isEmpty();
+}
+
 } // namespace
 
 bool IsWalletDatabaseFile(const QString& path)
 {
+    if (IsSqliteWalletFile(path)) return true;
     QFile file{path};
     if (!file.open(QIODevice::ReadOnly)) return false;
-    const QByteArray header{file.read(72)};
-
-    if (header.startsWith(QByteArray("SQLite format 3\0", 16))) {
-        // Core stores the network magic as the application id.
-        return header.size() >= 72 && header.mid(68, 4) != QByteArray(4, '\0');
-    }
+    const QByteArray header{file.read(16)};
 
     // Berkeley DB btree magic, in either byte order, as Core's IsBDBFile.
     if (file.size() < 4096 || header.size() < 16) return false;
     const QByteArray magic{header.mid(12, 4)};
     return magic == QByteArray("\x00\x05\x31\x62", 4) || magic == QByteArray("\x62\x31\x05\x00", 4);
+}
+
+bool IsWalletDatabaseInUse(const QString& path)
+{
+    // Core only opens SQLite wallets, and holds an exclusive lock while open.
+    // Renaming over the file would not respect that lock.
+    const QByteArray header{SqliteWalletHeader(path)};
+    if (header.isEmpty()) return false;
+    // A damaged header also fails to lock, but no wallet can have it open.
+    const int page_size{(uchar(header.at(16)) << 8) | uchar(header.at(17))};
+    if (page_size != 1 && (page_size < 512 || (page_size & (page_size - 1)) != 0)) return false;
+    const fs::path file{QmlDataDir::QStringToPath(path)};
+    try {
+        wallet::SQLiteDatabase probe{file.parent_path(), file, wallet::DatabaseOptions{}};
+        return false;
+    } catch (const std::runtime_error& e) {
+        return std::string_view{e.what()}.find("Unable to obtain an exclusive lock") != std::string_view::npos;
+    }
+}
+
+QString WalletDatabaseInUseError()
+{
+    return QCoreApplication::translate("WalletFileDestination", "This wallet file is open in this app or another one. Choose another location.");
 }
 
 QString DefaultWalletFileName(const QString& wallet_name, bool watch_only, const QDate& date)
@@ -128,7 +172,7 @@ QVariantMap DescribeWalletFileDestination(const QString& path,
     const QString resolved{CleanPath(info.absolutePath()) + '/' + info.fileName()};
     for (const QString& protected_path : protected_paths) {
         if (!protected_path.isEmpty() && IsSameOrInside(resolved, CleanPath(protected_path))) {
-            return Blocked(QCoreApplication::translate("WalletFileDestination", "Wallet files can't be saved in the wallets folder. Choose another location."));
+            return Blocked(QCoreApplication::translate("WalletFileDestination", "Wallet files can't be saved in the wallets folder or in an open wallet's folder. Choose another location."));
         }
     }
 
@@ -142,6 +186,7 @@ QVariantMap DescribeWalletFileDestination(const QString& path,
         result.insert(QStringLiteral("status"), QStringLiteral("available"));
         return result;
     }
+    if (IsWalletDatabaseInUse(local)) return Blocked(WalletDatabaseInUseError());
     const QFileInfo keep_both{KeepBothPath(local, watch_only, now)};
     result.insert(QStringLiteral("status"), IsWalletDatabaseFile(local) ? QStringLiteral("walletFile") : QStringLiteral("otherFile"));
     result.insert(QStringLiteral("keepBothPath"), QDir::toNativeSeparators(keep_both.absoluteFilePath()));
