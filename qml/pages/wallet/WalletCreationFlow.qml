@@ -269,6 +269,7 @@ Item {
     Component {
         id: multisigKeys
         OnboardingView {
+            id: keysPage
             objectName: "multisigKeysPage"
             readonly property var form: loadedChildView
             showNavigationBar: false
@@ -291,12 +292,26 @@ Item {
                 spacing: Theme.space.l
                 readonly property bool canBuild: threshold.valid && signers.valid && keys.text.trim().length > 0
 
+                function scrollToError() {
+                    const view = keysPage.scrollView.contentItem
+                    view.contentY = Math.max(0, view.contentHeight - view.height)
+                }
+
+                onHeightChanged: if (keys.errorText) Qt.callLater(scrollToError)
+
                 function buildDescriptor() {
                     const k = Number(threshold.text)
                     const n = Number(signers.text)
                     const result = walletController.createMultisigDescriptor(keys.text, k, n)
-                    if (result.error) keys.errorText = result.error
-                    else root.push(multisigPreview, { "descriptor": result.descriptor, "threshold": k, "signerCount": n })
+                    if (result.error) {
+                        keys.errorText = result.error
+                        // Enter in a number field would otherwise scroll back to the top of the form.
+                        if (!keysPage.primaryButton.activeFocus)
+                            keysPage.primaryButton.forceActiveFocus(Qt.TabFocusReason)
+                        Qt.callLater(scrollToError)
+                        return
+                    }
+                    root.push(multisigPreview, { "setup": result, "threshold": k, "signerCount": n })
                 }
 
                 FormSection {
@@ -361,7 +376,7 @@ Item {
         OnboardingView {
             id: preview
             objectName: "multisigDescriptorPage"
-            required property string descriptor
+            required property var setup
             required property int threshold
             required property int signerCount
             showNavigationBar: false
@@ -378,17 +393,99 @@ Item {
             primaryButtonObjectName: "multisigCloseButton"
             onPrimaryClicked: root.finished(false, null)
 
-            childView: LabeledTextArea {
-                inputObjectName: "multisigDescriptor"
-                //: Label for the public descriptor that the coordinator can copy.
-                label: qsTr("Descriptor")
-                text: preview.descriptor
-                textStyle: Theme.text.monoBody
-                fieldSurface: true
-                readOnly: true
-                showCopyButton: true
-                copyButtonObjectName: "multisigCopyDescriptorButton"
-                onCopyRequested: Clipboard.setText(text)
+            childView: ColumnLayout {
+                id: review
+                readonly property var setup: preview.setup
+                spacing: Theme.space.l
+
+                ToastBanner {
+                    objectName: "multisigFingerprintWarning"
+                    shown: {
+                        const fingerprints = review.setup.origins.map(key => key.fingerprint)
+                        return new Set(fingerprints).size < fingerprints.length
+                    }
+                    Layout.fillWidth: true
+                    tone: ToastBanner.Warning
+                    //: Matching master key fingerprints may mean that one signer controls multiple keys.
+                    text: qsTr("Some keys have the same fingerprint. Check that each key belongs to an independent signer.")
+                }
+
+                FormSection {
+                    Layout.fillWidth: true
+                    surfaceLevel: 1
+                    //: Lists each cosigner's master fingerprint and derivation path in descriptor order.
+                    title: qsTr("Cosigner keys")
+
+                    Column {
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: review.setup.origins
+                            delegate: ValueRow {
+                                required property int index
+                                required property var modelData
+                                objectName: "multisigOrigin" + index
+                                width: parent.width
+                                showDivider: !Positioner.isLastItem
+                                //: %1 is the position of the cosigner's key in the multisig descriptor.
+                                title: qsTr("Key %1").arg(index + 1)
+                                //: %1 is the eight-digit hexadecimal fingerprint of a cosigner's master key.
+                                description: qsTr("Fingerprint %1").arg(modelData.fingerprint)
+                                value: modelData.originPath
+                                valueTextStyle: Theme.text.monoCaption
+                                valueWrap: true
+                                stacksTrailingItem: SizeClass.isCompact(width)
+                            }
+                        }
+                    }
+                }
+
+                FormSection {
+                    Layout.fillWidth: true
+                    surfaceLevel: 1
+                    //: The coordinator and cosigners compare the first addresses before importing the descriptor.
+                    title: qsTr("Compare addresses")
+                    //: These addresses belong to a proposed multisig setup that has not been saved.
+                    description: qsTr("Check each address in full with your cosigners. Do not send funds to either address.")
+
+                    Column {
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: review.setup.addresses
+                            delegate: FormRow {
+                                id: addressRow
+                                required property int index
+                                required property string modelData
+                                width: parent.width
+                                showDivider: !Positioner.isLastItem
+                                //: The first address for incoming payments in the multisig preview.
+                                title: index === 0 ? qsTr("First receive address")
+                                    //: The first address for change returned to the multisig wallet after a payment.
+                                    : qsTr("First change address")
+                                bodyItem: AddressLabel {
+                                    objectName: "multisigAddress" + addressRow.index
+                                    Layout.fillWidth: true
+                                    address: addressRow.modelData
+                                    interactive: false
+                                    textStyle: Theme.text.monoCaption
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LabeledTextArea {
+                    Layout.fillWidth: true
+                    inputObjectName: "multisigDescriptor"
+                    //: Label for the public descriptor that the coordinator can copy.
+                    label: qsTr("Descriptor")
+                    text: review.setup.descriptor
+                    textStyle: Theme.text.monoBody
+                    fieldSurface: true
+                    readOnly: true
+                    showCopyButton: true
+                    copyButtonObjectName: "multisigCopyDescriptorButton"
+                    onCopyRequested: Clipboard.setText(text)
+                }
             }
         }
     }

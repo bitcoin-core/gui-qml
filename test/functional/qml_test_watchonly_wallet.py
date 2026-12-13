@@ -117,13 +117,16 @@ def case_type_selector_import_flow(harness):
 
 
 def case_type_selector_multisig(harness):
-    """Build multisig descriptors from public keys without creating a wallet."""
+    """Check the GUI preview against a watch-only import on the source node."""
     harness.start_source_node()
-    keys = []
-    for signer in ("alice", "bob", "carol", "dave", "eve"):
+    signers = ("alice", "bob", "carol", "dave", "alice")
+    for signer in set(signers):
         rpc_call(harness.source_rpc_port, "createwallet", {"wallet_name": signer, "blank": True})
         rpc_call(harness.source_rpc_port, "addhdkey", wallet=signer)
-        key = rpc_call(harness.source_rpc_port, "derivehdkey", ["m/87h/1h/0h"], wallet=signer)
+
+    keys = []
+    for account, signer in enumerate(signers):
+        key = rpc_call(harness.source_rpc_port, "derivehdkey", [f"m/87h/1h/{account}h"], wallet=signer)
         keys.append(key["origin"] + key["xpub"])
 
     harness.start_gui()
@@ -140,6 +143,7 @@ def case_type_selector_multisig(harness):
         gui.set_text("multisigCosignerKeys", "\n".join(invalid))
         gui.click("multisigBuildButton")
         errors.add(gui.wait_for_property("multisigKeysField", "errorText", bool))
+        gui.wait_for_property("multisigKeysPage", "scrollView.contentItem.atYEnd", True)
         assert gui.get_text("multisigCosignerKeys") == "\n".join(invalid)
     assert len(errors) == 2
 
@@ -149,9 +153,26 @@ def case_type_selector_multisig(harness):
         gui.wait_for_page("multisigDescriptorPage")
         desc = f"wsh(sortedmulti({threshold}," + ",".join(key + "/<0;1>/*" for key in sorted(cosigners)) + "))"
         checksum = rpc_call(harness.source_rpc_port, "getdescriptorinfo", [desc])["checksum"]
-        assert gui.get_text("multisigDescriptor") == f"{desc}#{checksum}"
+        descriptor = gui.get_text("multisigDescriptor")
+        assert descriptor == f"{desc}#{checksum}"
+        for i, key in enumerate(sorted(cosigners)):
+            fingerprint, path = key[1:].split("]")[0].split("/", 1)
+            assert fingerprint in gui.get_property(f"multisigOrigin{i}", "description")
+            assert gui.get_property(f"multisigOrigin{i}", "value") == f"m/{path}"
+
+        port = harness.source_rpc_port
+        observer = f"observer_{threshold}_of_{len(cosigners)}"
+        rpc_call(port, "createwallet", {"wallet_name": observer, "blank": True, "disable_private_keys": True})
+        request = {"desc": descriptor, "active": True, "timestamp": "now"}
+        result = rpc_call(port, "importdescriptors", [[request]], wallet=observer)
+        assert result[0]["success"], result
+        receive = gui.get_property("multisigAddress0", "address")
+        change = gui.get_property("multisigAddress1", "address")
+        assert rpc_call(port, "getnewaddress", ["", "bech32"], wallet=observer) == receive
+        assert rpc_call(port, "getrawchangeaddress", ["bech32"], wallet=observer) == change
 
     check_descriptor(2, keys[:3])
+    assert not gui.get_property("multisigFingerprintWarning", "visible")
     gui.click("onboardingBackButton")
     gui.wait_for_page("multisigKeysPage")
     assert gui.get_property("multisigBuildButton", "enabled")
@@ -164,6 +185,7 @@ def case_type_selector_multisig(harness):
     gui.set_text("multisigThreshold", "3")
     gui.set_text("multisigSignerCount", "5")
     check_descriptor(3, keys)
+    assert gui.get_property("multisigFingerprintWarning", "visible")
     gui.click("multisigCloseButton")
     gui.wait_for_property("walletCreationModal", "visible", False)
     assert not rpc_call(harness.gui_rpc_port, "listwalletdir")["wallets"]

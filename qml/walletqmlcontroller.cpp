@@ -8,15 +8,19 @@
 #include <qml/models/walletqmlmodel.h>
 #include <qml/util.h>
 
+#include <addresstype.h>
 #include <common/args.h>
 #include <common/settings.h>
 #include <interfaces/node.h>
 #include <key_io.h>
 #include <outputtype.h>
 #include <script/descriptor.h>
+#include <script/signingprovider.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
+#include <util/bip32.h>
 #include <util/result.h>
+#include <util/strencodings.h>
 #include <util/time.h>
 #include <wallet/walletutil.h>
 #include <wallet/scriptpubkeyman.h>
@@ -745,7 +749,38 @@ QVariantMap WalletQmlController::createMultisigDescriptor(const QString& cosigne
 
     const auto descriptor{CreateMultisigDescriptor(threshold, keys, OutputType::BECH32)};
     if (!descriptor) return {{"error", QString::fromStdString(util::ErrorString(descriptor).translated)}};
-    return {{"descriptor", QString::fromStdString(*descriptor)}};
+
+    //: The multisig preview could not show the cosigner key origins or the first addresses.
+    const QVariantMap invalid{{"error", tr("Could not preview the multisig setup.")}};
+    FlatSigningProvider provider;
+    std::string error;
+    const auto paths{Parse(*descriptor, provider, error, /*require_checksum=*/true)};
+    if (paths.size() != 2) return invalid;
+    QStringList addresses;
+    for (const auto& path : paths) {
+        FlatSigningProvider derived;
+        std::vector<CScript> scripts;
+        CTxDestination destination;
+        if (!path->Expand(0, provider, scripts, derived) || scripts.size() != 1
+            || !ExtractDestination(scripts.front(), destination)) {
+            return invalid;
+        }
+        addresses.append(QString::fromStdString(EncodeDestination(destination)));
+    }
+
+    QVariantMap origins;
+    for (const auto& key : keys) {
+        const auto parsed{ParsePubkey(key, provider, error)};
+        if (parsed.size() != 1) return invalid;
+        const auto origin{parsed.front()->GetOriginInfo()};
+        if (!origin) return invalid;
+        const auto canonical{parsed.front()->ToString(PubkeyProvider::StringType::CANONICAL)};
+        origins.insert(QString::fromStdString(canonical), QVariantMap{
+            {"fingerprint", QString::fromStdString(HexStr(origin->fingerprint))},
+            {"originPath", QString::fromStdString(WriteHDKeypath(origin->path))},
+        });
+    }
+    return {{"descriptor", QString::fromStdString(*descriptor)}, {"origins", origins.values()}, {"addresses", addresses}};
 }
 
 bool WalletQmlController::validateXpub(const QString& xpub) const
