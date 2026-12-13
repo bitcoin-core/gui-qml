@@ -116,18 +116,57 @@ def case_type_selector_import_flow(harness):
     print("  Import wallet type selector flow PASSED")
 
 
-def case_type_selector_disabled_options(harness):
-    """Test that unavailable wallet types are omitted."""
+def case_type_selector_multisig(harness):
+    """Build multisig descriptors from public keys without creating a wallet."""
+    harness.start_source_node()
+    keys = []
+    for signer in ("alice", "bob", "carol", "dave", "eve"):
+        rpc_call(harness.source_rpc_port, "createwallet", {"wallet_name": signer, "blank": True})
+        rpc_call(harness.source_rpc_port, "addhdkey", wallet=signer)
+        key = rpc_call(harness.source_rpc_port, "derivehdkey", ["m/87h/1h/0h"], wallet=signer)
+        keys.append(key["origin"] + key["xpub"])
+
     harness.start_gui()
     gui = harness.driver
-
     open_type_selector(gui)
-    print("  Type selector opened")
+    gui.click("walletTypeMultisig")
+    gui.wait_for_page("multisigKeysPage")
+    assert gui.get_text("multisigThreshold") == "2"
+    assert gui.get_text("multisigSignerCount") == "3"
+    assert not gui.get_property("multisigBuildButton", "enabled")
 
-    assert not gui.object_exists("walletTypeMultiKey"), "Multi-key option should not be shown"
-    assert not gui.object_exists("walletTypeCustom"), "Custom option should not be shown"
+    errors = set()
+    for invalid in (keys[:2], [keys[0], keys[1], keys[0]]):
+        gui.set_text("multisigCosignerKeys", "\n".join(invalid))
+        gui.click("multisigBuildButton")
+        errors.add(gui.wait_for_property("multisigKeysField", "errorText", bool))
+        assert gui.get_text("multisigCosignerKeys") == "\n".join(invalid)
+    assert len(errors) == 2
 
-    print("  Disabled options check PASSED")
+    def check_descriptor(threshold, cosigners):
+        gui.set_text("multisigCosignerKeys", "\n".join(sorted(cosigners, reverse=True)))
+        gui.click("multisigBuildButton")
+        gui.wait_for_page("multisigDescriptorPage")
+        desc = f"wsh(sortedmulti({threshold}," + ",".join(key + "/<0;1>/*" for key in sorted(cosigners)) + "))"
+        checksum = rpc_call(harness.source_rpc_port, "getdescriptorinfo", [desc])["checksum"]
+        assert gui.get_text("multisigDescriptor") == f"{desc}#{checksum}"
+
+    check_descriptor(2, keys[:3])
+    gui.click("onboardingBackButton")
+    gui.wait_for_page("multisigKeysPage")
+    assert gui.get_property("multisigBuildButton", "enabled")
+
+    for threshold, signer_count in ((0, 3), (3, 2), (1, 1), (2, 21)):
+        gui.set_text("multisigThreshold", str(threshold))
+        gui.set_text("multisigSignerCount", str(signer_count))
+        assert not gui.get_property("multisigBuildButton", "enabled"), (threshold, signer_count)
+
+    gui.set_text("multisigThreshold", "3")
+    gui.set_text("multisigSignerCount", "5")
+    check_descriptor(3, keys)
+    gui.click("multisigCloseButton")
+    gui.wait_for_property("walletCreationModal", "visible", False)
+    assert not rpc_call(harness.gui_rpc_port, "listwalletdir")["wallets"]
 
 
 def run_case(case_name, port_offset, case_body):
@@ -183,9 +222,9 @@ def run_tests():
     )
 
     failures += run_case(
-        "type_selector_disabled",
+        "type_selector_multisig",
         port_offset=110,
-        case_body=case_type_selector_disabled_options,
+        case_body=case_type_selector_multisig,
     )
 
     if failures > 0:

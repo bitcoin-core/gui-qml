@@ -12,6 +12,7 @@
 #include <common/settings.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <script/descriptor.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
@@ -728,6 +729,23 @@ void WalletQmlController::clearWalletMigrationStatus()
 {
     setWalletMigrationInProgress(false);
     setWalletMigrationError(QString());
+}
+
+QVariantMap WalletQmlController::createMultisigDescriptor(const QString& cosigner_keys, int threshold, int signer_count) const
+{
+    std::vector<std::string> keys;
+    for (const QString& line : cosigner_keys.split(QLatin1Char('\n'))) {
+        const QString key{line.trimmed()};
+        if (!key.isEmpty()) keys.push_back(key.toStdString());
+    }
+    if (static_cast<int>(keys.size()) != signer_count) {
+        //: %1 is the number of signers and %2 is the number of public keys entered.
+        return {{"error", tr("Enter one key per signer. Expected %1, received %2.").arg(signer_count).arg(keys.size())}};
+    }
+
+    const auto descriptor{CreateMultisigDescriptor(threshold, keys, OutputType::BECH32)};
+    if (!descriptor) return {{"error", QString::fromStdString(util::ErrorString(descriptor).translated)}};
+    return {{"descriptor", QString::fromStdString(*descriptor)}};
 }
 
 bool WalletQmlController::validateXpub(const QString& xpub) const

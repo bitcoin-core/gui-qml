@@ -239,6 +239,7 @@ Item {
                                                        "modalView": root.modalView })
             onWatchOnlySelected: root.push(formPage, { "watchOnly": true,
                                                          "modalView": root.modalView })
+            onMultisigSelected: root.push(multisigKeys)
             onExternalSignerSelected: {
                 walletController.clearWalletLoadStatus()
                 walletController.refreshExternalSignerStatus()
@@ -261,6 +262,133 @@ Item {
                 root.creatingWallet = true
                 if (watchOnly) walletController.createWatchOnlyWallet(name, xpub)
                 else walletController.createSingleSigWallet(name, passphrase)
+            }
+        }
+    }
+
+    Component {
+        id: multisigKeys
+        OnboardingView {
+            objectName: "multisigKeysPage"
+            readonly property var form: loadedChildView
+            showNavigationBar: false
+            usesSharedNavigation: true
+            showCloseButton: root.modalView
+            onCloseClicked: root.finished(false, null)
+            maximumContentWidth: 700
+            //: Heading for the coordinator collecting public keys for a multisig descriptor.
+            heading: qsTr("Collect cosigner keys")
+            //: The coordinator enters one extended public key from each signer.
+            subheading: qsTr("Paste one extended public key from each independent signer, one per line.")
+            //: Checks the public keys and shows the resulting multisig descriptor.
+            primaryButtonText: qsTr("Build descriptor")
+            primaryButtonObjectName: "multisigBuildButton"
+            primaryButtonEnabled: !!form && form.canBuild
+            onPrimaryClicked: form.buildDescriptor()
+
+            childView: ColumnLayout {
+                id: fields
+                spacing: Theme.space.l
+                readonly property bool canBuild: threshold.valid && signers.valid && keys.text.trim().length > 0
+
+                function buildDescriptor() {
+                    const k = Number(threshold.text)
+                    const n = Number(signers.text)
+                    const result = walletController.createMultisigDescriptor(keys.text, k, n)
+                    if (result.error) keys.errorText = result.error
+                    else root.push(multisigPreview, { "descriptor": result.descriptor, "threshold": k, "signerCount": n })
+                }
+
+                FormSection {
+                    Layout.fillWidth: true
+                    surfaceLevel: 1
+
+                    TextFieldRow {
+                        id: threshold
+                        readonly property bool valid: field.acceptableInput && Number(text) <= Number(signers.text)
+                        fieldObjectName: "multisigThreshold"
+                        Layout.fillWidth: true
+                        //: Minimum number of signatures needed to spend from the multisig wallet.
+                        title: qsTr("Required signatures")
+                        fieldWidth: 48
+                        text: "2"
+                        inputMethodHints: Qt.ImhDigitsOnly
+                        validator: IntValidator { bottom: 1; locale: "C" }
+                        onAccepted: if (fields.canBuild) fields.buildDescriptor()
+                        //: %1 is the total number of signers.
+                        errorText: signers.valid && !valid ? qsTr("Enter a number from 1 to %1.").arg(signers.text) : ""
+                    }
+
+                    TextFieldRow {
+                        id: signers
+                        readonly property bool valid: field.acceptableInput && Number(text) <= 20
+                        fieldObjectName: "multisigSignerCount"
+                        Layout.fillWidth: true
+                        showDivider: false
+                        //: Each signer contributes one public key to the descriptor.
+                        title: qsTr("Total signers")
+                        fieldWidth: 48
+                        text: "3"
+                        inputMethodHints: Qt.ImhDigitsOnly
+                        validator: IntValidator { bottom: 2; locale: "C" }
+                        onAccepted: if (fields.canBuild) fields.buildDescriptor()
+                        //: A P2WSH multisig descriptor supports between 2 and 20 public keys.
+                        errorText: valid ? "" : qsTr("Enter a number from 2 to 20.")
+                        onTextEdited: keys.errorText = ""
+                    }
+                }
+
+                LabeledTextArea {
+                    id: keys
+                    objectName: "multisigKeysField"
+                    inputObjectName: "multisigCosignerKeys"
+                    Layout.fillWidth: true
+                    //: Label for the public key expressions pasted by the coordinator.
+                    label: qsTr("Cosigner keys")
+                    //: %1 is a public key example with a fingerprint and a BIP 87 path for the current network.
+                    supportingText: qsTr("Include the fingerprint and derivation path, for example %1")
+                        .arg(chainModel.networkName === "MAIN" ? "[a1b2c3d4/87h/0h/0h]xpub..." : "[a1b2c3d4/87h/1h/0h]tpub...")
+                    fieldSurface: true
+                    textStyle: Theme.text.monoBody
+                    onTextChanged: errorText = ""
+                }
+            }
+        }
+    }
+
+    Component {
+        id: multisigPreview
+        OnboardingView {
+            id: preview
+            objectName: "multisigDescriptorPage"
+            required property string descriptor
+            required property int threshold
+            required property int signerCount
+            showNavigationBar: false
+            usesSharedNavigation: true
+            showCloseButton: root.modalView
+            onCloseClicked: root.finished(false, null)
+            maximumContentWidth: 700
+            //: %1 is the number of required signatures and %2 is the total number of signers.
+            heading: qsTr("%1-of-%2 P2WSH multisig").arg(threshold).arg(signerCount)
+            //: The coordinator may or may not be one of the signers.
+            subheading: qsTr("Ask each signer to verify this descriptor. No wallet has been created.")
+            //: Closes the multisig descriptor preview without saving a wallet.
+            primaryButtonText: qsTr("Close preview")
+            primaryButtonObjectName: "multisigCloseButton"
+            onPrimaryClicked: root.finished(false, null)
+
+            childView: LabeledTextArea {
+                inputObjectName: "multisigDescriptor"
+                //: Label for the public descriptor that the coordinator can copy.
+                label: qsTr("Descriptor")
+                text: preview.descriptor
+                textStyle: Theme.text.monoBody
+                fieldSurface: true
+                readOnly: true
+                showCopyButton: true
+                copyButtonObjectName: "multisigCopyDescriptorButton"
+                onCopyRequested: Clipboard.setText(text)
             }
         }
     }
