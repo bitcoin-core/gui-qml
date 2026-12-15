@@ -8,6 +8,7 @@
 #include <qml/models/bitcoinaddress.h>
 #include <qml/models/walletqmlmodel.h>
 
+#include <kernel/chainparams.h>
 #include <key_io.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
