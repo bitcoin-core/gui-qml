@@ -13,6 +13,7 @@
 #include <qml/models/receiverequesthistorymodel.h>
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
+#include <qml/models/descriptoranalysismodel.h>
 #include <qml/models/signverifymessagemodel.h>
 #include <qml/models/transactionactivitymodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
@@ -89,6 +90,7 @@ private:
     Q_PROPERTY(CoinsListModel* coinsListModel READ coinsListModel CONSTANT)
     Q_PROPERTY(SendRecipientsListModel* recipients READ sendRecipientList CONSTANT)
     Q_PROPERTY(SignVerifyMessageModel* signVerifyMessageModel READ signVerifyMessageModel CONSTANT)
+    Q_PROPERTY(DescriptorAnalysisModel* descriptorAnalysisModel READ descriptorAnalysisModel CONSTANT)
     Q_PROPERTY(PaymentRequest* currentPaymentRequest READ currentPaymentRequest CONSTANT)
     Q_PROPERTY(PaymentRequest* receivingAddress READ receivingAddress CONSTANT)
     Q_PROPERTY(PaymentRequest* detailPaymentRequest READ detailPaymentRequest CONSTANT)
@@ -159,6 +161,7 @@ public:
     CoinsListModel* coinsListModel() const { return m_coins_list_model; }
     SendRecipientsListModel* sendRecipientList() const { return m_send_recipients; }
     SignVerifyMessageModel* signVerifyMessageModel() const { return m_sign_verify_message_model; }
+    DescriptorAnalysisModel* descriptorAnalysisModel() const { return m_descriptor_analysis_model; }
     PaymentRequest* currentPaymentRequest() const { return m_current_payment_request; }
     PaymentRequest* receivingAddress() const { return m_receiving_address; }
     Q_INVOKABLE bool ensureReceivingAddress(bool next = false, const QString& address_type = {});
@@ -376,6 +379,7 @@ private:
     CoinsListModel* m_coins_list_model{nullptr};
     SendRecipientsListModel* m_send_recipients{nullptr};
     SignVerifyMessageModel* m_sign_verify_message_model{nullptr};
+    DescriptorAnalysisModel* m_descriptor_analysis_model{nullptr};
     PaymentRequest* m_current_payment_request{nullptr};
     PaymentRequest* m_receiving_address{nullptr};
     PaymentRequest* m_detail_payment_request{nullptr};

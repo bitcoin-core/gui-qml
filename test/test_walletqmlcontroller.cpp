@@ -13,6 +13,7 @@
 #include <scheduler.h>
 #include <test/mocks/mocknode.h>
 #include <util/translation.h>
+#include <wallet/descriptor_analyzer.h>
 #include <wallet/imports.h>
 #include <wallet/types.h>
 #include <wallet/walletutil.h>
@@ -202,6 +203,7 @@ public:
     }
     bool getPubKey(const CScript&, const CKeyID&, CPubKey&) override { return false; }
     util::Expected<CExtPubKey, wallet::WalletError> addHDKey(const std::optional<CExtKey>& key) override { return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}}; }
+    util::Expected<wallet::WalletDescriptorAnalysis, wallet::WalletError> analyzeDescriptor(const std::string&) override { return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}}; }
     SigningResult signMessage(const std::string&, const PKHash&, std::string&) override
     {
         return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;

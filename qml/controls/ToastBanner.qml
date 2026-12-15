@@ -39,6 +39,14 @@ Rectangle {
     signal actionTriggered()
     signal dismissed()
 
+    // Moves keyboard focus to the action, for a page that shows the banner in
+    // place of the control that had focus. Returns false when there is none.
+    function focusAction() {
+        if (!actionButton.visible) return false
+        actionButton.forceActiveFocus(Qt.TabFocusReason)
+        return true
+    }
+
     color: backgroundColor
     radius: Theme.radius.card
     implicitHeight: contentRow.height + 16

@@ -61,6 +61,7 @@ PageStack {
             "updating": root.wallet ? root.wallet.isEncrypted : false
         })
         onSignVerifyMessageRequested: root.push(signVerifyPage)
+        onVerifyMultisigDescriptorRequested: root.push(verifyMultisigDescriptorPage)
         onCoinsRequested: root.push(coinsPage)
         onAddressesRequested: {
             if (!root.wallet) return
@@ -89,6 +90,14 @@ PageStack {
     Component {
         id: signVerifyPage
         SignVerifyMessage {
+            wallet: root.wallet
+            onBack: root.pop()
+        }
+    }
+
+    Component {
+        id: verifyMultisigDescriptorPage
+        VerifyMultisigDescriptor {
             wallet: root.wallet
             onBack: root.pop()
         }

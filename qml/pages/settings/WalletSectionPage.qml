@@ -25,6 +25,7 @@ SettingsPage {
     signal selectWalletRequested()
     signal passwordRequested()
     signal signVerifyMessageRequested()
+    signal verifyMultisigDescriptorRequested()
     signal addressesRequested()
     signal coinsRequested()
 
@@ -200,9 +201,17 @@ SettingsPage {
             objectName: "walletSignVerifyMessageRow"
             Layout.fillWidth: true
             title: qsTr("Sign or verify message")
-            showDivider: false
             showsDisclosureIndicator: true
             onClicked: root.signVerifyMessageRequested()
+        }
+
+        ListRow {
+            objectName: "walletVerifyMultisigDescriptorRow"
+            Layout.fillWidth: true
+            title: qsTr("Verify multisig descriptor")
+            showDivider: false
+            showsDisclosureIndicator: true
+            onClicked: root.verifyMultisigDescriptorRequested()
         }
     }
 
