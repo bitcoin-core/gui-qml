@@ -250,8 +250,10 @@ def drain_change_keypool(gui_rpc_port, wallet_name):
 def configure_fallback_wallet(harness, wallet_name):
     process = start_node(harness.bitcoind_binary, harness.gui_datadir, harness.gui_rpc_port)
     try:
-        rpc_call(harness.gui_rpc_port, "createwallet", {"wallet_name": wallet_name, "blank": True})
-        rpc_call(harness.gui_rpc_port, "encryptwallet", [WALLET_PASSWORD], wallet=wallet_name)
+        # Encrypted at creation: encrypting an existing wallet over RPC is
+        # deprecated (bitcoin/bitcoin#36387).
+        rpc_call(harness.gui_rpc_port, "createwallet",
+                 {"wallet_name": wallet_name, "blank": True, "passphrase": WALLET_PASSWORD})
         rpc_call(harness.gui_rpc_port, "walletpassphrase", [WALLET_PASSWORD, 60], wallet=wallet_name)
         external_desc = descsum_create(FALLBACK_DESC_EXTERNAL)
         internal_desc = descsum_create(FALLBACK_DESC_INTERNAL)

@@ -158,7 +158,7 @@ void ClearTransactionInputScripts(CMutableTransaction& tx)
 {
     for (CTxIn& input : tx.vin) {
         input.scriptSig.clear();
-        input.scriptWitness.SetNull();
+        input.scriptWitness = {};
     }
 }
 
