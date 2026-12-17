@@ -29,16 +29,32 @@ Pane {
     }
     readonly property bool saved: !!request && request.id !== ""
     readonly property bool paymentReceived: !!request && request.paymentReceived
-    readonly property bool sharing: visible && saved && !paymentReceived && !!wallet
+    readonly property bool addressShareable: visible && saved && !paymentReceived && !!wallet
         && !wallet.receiveRequestReconciliationPending
+    // The QR code and copied request encode the saved request, so they are
+    // offered only while the public fields in the form still match it,
+    // including after a failed update. The private note is never shared.
+    readonly property bool publicDetailsEdited: saved
+        && (amountInput.modified && amountInSatoshis(amountInput.text) !== request.amount.satoshi
+            || labelInput.modified && labelInput.text !== request.label
+            || messageInput.modified && messageInput.text !== request.message)
+    readonly property bool sharing: addressShareable && !publicDetailsEdited
     readonly property bool hasFields: amountInput.text.trim() !== "" || labelInput.text.trim() !== ""
         || messageInput.text.trim() !== "" || noteInput.text.trim() !== ""
     readonly property bool modified: amountInput.modified || labelInput.modified || messageInput.modified || noteInput.modified
     readonly property bool hasPublicFields: showAmount || showMessage || showRecipientName
+    // A draft started from Addresses keeps the address picked there. If that
+    // address is paid before the request is created, the user chooses what
+    // happens next instead of the draft moving to another address.
+    readonly property bool pickedAddressPaid: !modalView && !!request && !saved && request.address !== ""
+        && !!wallet && !!wallet.receivingAddress && wallet.receivingAddress.paymentReceived
+        && request.address === wallet.receivingAddress.address
     onShowAmountChanged: if (!showAmount) clearPublicField("amount", amountInput)
     onShowMessageChanged: if (!showMessage) clearPublicField("message", messageInput)
     onShowRecipientNameChanged: if (!showRecipientName) clearPublicField("label", labelInput)
     signal retryAddressRequested()
+    signal newAddressRequested()
+    signal pickedAddressCancelled()
     signal requestAgain(string requestId)
     signal created(string requestId)
     signal closeRequested()
@@ -204,7 +220,9 @@ Pane {
 
     function saveQRToFile(fileUrl) {
         return captureQR(function(result) {
-            if (!result.saveToFile(decodeURIComponent(fileUrl.toString().replace(/^file:\/\//, ""))))
+            // Pass the url itself: the url overload turns it into a local path
+            // for the platform, such as C:/... on Windows.
+            if (!result.saveToFile(fileUrl))
                 root.showActionFailure(qsTr("QR code not saved"), qsTr("The QR code could not be saved. Please try again."))
         })
     }
@@ -356,9 +374,12 @@ Pane {
                     showsQrActions: !root.paymentReceived
                     qrActionsEnabled: root.sharing
                     showsRequestAgain: true
+                    // A new request starts from the saved one, so it would
+                    // silently drop edits that are not saved yet.
+                    requestAgainEnabled: !root.modified
                     onCopyQrRequested: root.copyQR()
                     onSaveQrRequested: root.openSaveQRDialog()
-                    onRequestAgainRequested: root.requestAgain(root.request.id)
+                    onRequestAgainRequested: if (!root.modified) root.requestAgain(root.request.id)
                     onDeleteRequested: root.deleteRequest()
                 }
             }
@@ -397,7 +418,23 @@ Pane {
                 Layout.preferredHeight: 184
                 Layout.alignment: Qt.AlignHCenter
                 radius: 10
-                color: Theme.color.qrBackground
+                color: root.publicDetailsEdited ? "transparent" : Theme.color.qrBackground
+                InfoBanner {
+                    objectName: "requestPaymentQRUnappliedEdits"
+                    visible: root.publicDetailsEdited
+                    anchors.fill: parent
+                    bannerLayout: InfoBanner.Layout.Vertical
+                    contentMargin: 16
+                    contentSpacing: 10
+                    iconSource: "image://images/qr-code"
+                    iconSize: 32
+                    //: Shown in place of the payment request QR code while an edited amount, Pay to or message is not yet saved.
+                    message: qsTr("Update the payment request to show its QR code.")
+                    messageObjectName: "requestPaymentQRUnappliedEditsText"
+                    backgroundColor: Theme.color.infoTint
+                    iconColor: Theme.color.info
+                    messageColor: Theme.color.infoText
+                }
                 QRImage {
                     id: qrImage
                     objectName: "requestPaymentQRImage"
@@ -442,7 +479,7 @@ Pane {
                 objectName: "paymentRequestCreatedDate"
                 visible: root.saved && !!root.request.createdIso
                 Layout.fillWidth: true
-                Layout.topMargin: root.sharing ? 4 : 0
+                Layout.topMargin: root.sharing || root.publicDetailsEdited ? 4 : 0
                 text: visible ? qsTr("Created %1").arg(new Date(root.request.createdIso).toLocaleString(Qt.locale(), Locale.ShortFormat)) : ""
                 textStyle: Theme.text.caption
                 color: Theme.color.neutral7
@@ -463,7 +500,7 @@ Pane {
                 Layout.topMargin: Theme.space.m
                 address: root.request ? root.request.address : ""
                 textStyle: Theme.text.monoDescription
-                interactive: !root.saved || root.sharing
+                interactive: !root.saved || root.addressShareable
                 clipboard: root.clipboard
                 surfaceLevel: 2
             }
@@ -658,8 +695,23 @@ Pane {
             horizontalAlignment: Text.AlignLeft
             wrap: true
         }
+        InfoBanner {
+            objectName: "requestPaymentPickedAddressPaid"
+            visible: root.pickedAddressPaid
+            Layout.fillWidth: true
+            bannerLayout: InfoBanner.Layout.Vertical
+            //: Shown in Receive when the address picked in Addresses received a payment before the payment request was created.
+            message: qsTr("This address received a payment, so it can't be used for a new payment request. You can create this request with a new address instead.")
+            messageObjectName: "requestPaymentPickedAddressPaidText"
+            //: Button that keeps the payment request details and moves them to a new receiving address.
+            primaryButtonText: qsTr("New address")
+            //: Button that discards the payment request draft and returns to the address list.
+            dismissButtonText: qsTr("Cancel")
+            onPrimaryClicked: root.newAddressRequested()
+            onDismissClicked: root.pickedAddressCancelled()
+        }
         LinkButton {
-            visible: !root.modalView && !!root.wallet && !!root.wallet.receivingAddress
+            visible: !root.modalView && !root.pickedAddressPaid && !!root.wallet && !!root.wallet.receivingAddress
                 && (root.wallet.receivingAddress.address === "" || root.wallet.receivingAddress.paymentReceived)
             Layout.alignment: Qt.AlignHCenter
             //: Retry generating the receiving address after a failure.
@@ -668,7 +720,8 @@ Pane {
         }
         PrimaryButton {
             objectName: "requestPaymentGenerateButton"
-            visible: !root.saved
+            // The paid-address notice carries the next step instead.
+            visible: !root.saved && !root.pickedAddressPaid
             Layout.topMargin: root.modalView ? 0 : 16
             enabled: !!root.wallet && !!root.wallet.receivingAddress
                 && root.wallet.receivingAddress.address !== "" && !root.wallet.receivingAddress.paymentReceived

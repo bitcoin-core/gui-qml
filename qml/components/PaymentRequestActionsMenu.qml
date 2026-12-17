@@ -16,6 +16,7 @@ ContextMenu {
     property bool showsQrActions: false
     property bool qrActionsEnabled: true
     property bool showsRequestAgain: false
+    property bool requestAgainEnabled: true
     property string copyRequestObjectName: "requestPaymentCopyMenuButton"
     property string deleteObjectName: "requestPaymentDeleteMenuButton"
 
@@ -52,6 +53,7 @@ ContextMenu {
     ContextMenuButton {
         objectName: "requestPaymentAgainMenuButton"
         visible: root.showsRequestAgain
+        enabled: root.requestAgainEnabled
         text: qsTr("Request again")
         onTriggered: root.requestAgainRequested()
     }

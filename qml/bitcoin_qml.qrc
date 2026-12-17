@@ -291,6 +291,7 @@
         <file alias="plus">res/icons/plus.png</file>
         <file alias="plus-filled">res/icons/plus-filled.png</file>
         <file alias="refresh">res/icons/refresh.png</file>
+        <file alias="qr-code">res/icons/qr-code.png</file>
         <file alias="pending">res/icons/pending.png</file>
         <file alias="search">res/icons/search.png</file>
         <file alias="share">res/icons/share.png</file>
