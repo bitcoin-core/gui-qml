@@ -181,6 +181,7 @@ public:
     qint64 availableSendBalanceSatoshi() const;
     SendRecipient* maximumRecipient() const { return m_maximum_recipient.data(); }
     Q_INVOKABLE void useMaximum();
+    Q_INVOKABLE void clearMaximum();
     Q_INVOKABLE void setCustomFeeTarget(unsigned int target);
     CFeeRate dustRelayFee() const;
     bool sendAmountExhaustsBalance() const;

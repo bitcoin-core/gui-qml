@@ -6,6 +6,7 @@ import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtTest 1.2
 import org.bitcoincore.qt 1.0
+import "../../qml/controls"
 import "../../qml/pages"
 import "../../qml/pages/wallet"
 
@@ -19,6 +20,9 @@ TestCase {
     property bool walletAvailable: true
     property bool preInitOnboardingRan: false
     property var windowUnderTest: null
+    // Queued before the window is created, as the command line does.
+    property var paymentUris: []
+    property string motionMode: ""
 
     SignalSpy {
         id: shutdownSpy
@@ -45,10 +49,18 @@ TestCase {
         nodeModel.setStartupErrorForTest("")
         desktopWindowBehaviorModel.minimizeOnClose = false
         shutdownSpy.clear()
+        paymentUriHandler.clearForTest()
+        paymentUris = []
+        if (motionMode.length > 0) {
+            Theme.motion.mode = motionMode
+            motionMode = ""
+        }
     }
 
     function createMain(wallet_enabled, preinit_onboarding_ran, no_wallets_found, wallet_dir_loaded, initialized) {
+        const uris = paymentUris
         cleanup()
+        for (const uri of uris) paymentUriHandler.queueForTest(uri)
         walletAvailable = wallet_enabled
         preInitOnboardingRan = preinit_onboarding_ran || false
         walletController.reset()
@@ -316,5 +328,280 @@ TestCase {
         verify(findChild(window, "desktopWalletsPage") !== null)
         verify(findChild(window, "walletBadge") !== null)
         verify(findChild(window, "createWalletWizard") === null)
+    }
+
+    function test_payment_uri_leaves_queue_once_applied() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const review = findChild(wallets.activeView.sendPage, "sendPaymentRequestReviewPopup")
+        verify(review !== null)
+        tryCompare(review, "opened", true)
+        compare(paymentUriHandler.hasPendingRequest, true)
+        findChild(review, "paymentRequestReviewApplyButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+        compare(testSendRecipient.address.address, "bcrt1qroutingaddress")
+        compare(window.paymentUriDeliveryInFlight, false)
+    }
+
+    function test_payment_uri_kept_when_its_wallet_view_closes() {
+        testSendRecipient.address.setAddress("bcrt1qexistingaddress")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        // The review holds the request.
+        tryCompare(window, "paymentUriDeliveryInFlight", true)
+        wait(50)
+        compare(window.paymentUriDeliveryInFlight, true)
+
+        walletController.setOpenWallets([])
+        tryCompare(window, "paymentUriDeliveryInFlight", false)
+        compare(paymentUriHandler.hasPendingRequest, true)
+        compare(paymentUriHandler.pendingRequest(), "bitcoin:bcrt1qroutingaddress")
+        compare(testSendRecipient.address.address, "bcrt1qexistingaddress")
+    }
+
+    function test_payment_uri_interrupted_by_leaving_send_waits_for_send() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const sendPage = wallets.activeView.sendPage
+        const review = findChild(sendPage, "sendPaymentRequestReviewPopup")
+        verify(review !== null)
+        tryCompare(review, "opened", true)
+
+        wallets.openReceive()
+        tryCompare(review, "visible", false)
+        wait(50)
+        compare(sendPage.visible, false)
+        compare(review.opened, false)
+        compare(paymentUriHandler.hasPendingRequest, true)
+
+        wallets.openSend()
+        tryCompare(review, "opened", true)
+        compare(review.address, "bcrt1qroutingaddress")
+        findChild(review, "paymentRequestReviewDiscardButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+    }
+
+    function test_payment_uri_moves_to_a_retained_wallet_while_the_first_review_closes() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        motionMode = Theme.motion.mode
+        Theme.motion.mode = "full"
+        walletController.setOpenWallets([testWalletModel, testSecondWalletModel])
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const first = wallets.activeView
+        const firstReview = findChild(first.sendPage, "sendPaymentRequestReviewPopup")
+        tryCompare(firstReview, "opened", true)
+
+        walletController.setSelectedWalletObject(testSecondWalletModel)
+        tryVerify(function() { return wallets.activeView !== null && wallets.activeView !== first })
+        const second = wallets.activeView
+        const secondReview = findChild(second.sendPage, "sendPaymentRequestReviewPopup")
+        verify(secondReview !== null)
+        compare(firstReview.opened, false)
+        tryCompare(secondReview, "opened", true)
+        compare(secondReview.address, "bcrt1qroutingaddress")
+        compare(secondReview.walletName, "second")
+        tryCompare(firstReview, "visible", false)
+        compare(testSendRecipient.address.address, "")
+
+        findChild(secondReview, "paymentRequestReviewApplyButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+        compare(testSendRecipient.address.address, "")
+        compare(testSecondWalletModel.recipients.current.address.address, "bcrt1qroutingaddress")
+    }
+
+    function test_payment_uri_waiting_for_send_keeps_waiting_in_another_wallet() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const first = wallets.activeView
+        const firstReview = findChild(first.sendPage, "sendPaymentRequestReviewPopup")
+        tryCompare(firstReview, "opened", true)
+        wallets.openReceive()
+        tryCompare(firstReview, "visible", false)
+
+        walletController.setOpenWallets([testWalletModel, testSecondWalletModel])
+        walletController.setSelectedWalletObject(testSecondWalletModel)
+        tryVerify(function() { return wallets.activeView !== null && wallets.activeView !== first })
+        const second = wallets.activeView
+        const secondReview = findChild(second.sendPage, "sendPaymentRequestReviewPopup")
+        verify(secondReview !== null)
+        wait(50)
+        compare(second.sendPage.visible, false)
+        compare(secondReview.visible, false)
+        compare(paymentUriHandler.hasPendingRequest, true)
+
+        wallets.openSend()
+        tryCompare(secondReview, "opened", true)
+        compare(secondReview.address, "bcrt1qroutingaddress")
+        findChild(secondReview, "paymentRequestReviewDiscardButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+    }
+
+    function test_payment_uri_waits_for_the_uri_importer() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const sendPage = wallets.activeView.sendPage
+        const review = findChild(sendPage, "sendPaymentRequestReviewPopup")
+        const importer = findChild(sendPage, "sendUriImportPopup")
+        verify(review !== null)
+        verify(importer !== null)
+        tryCompare(review, "opened", true)
+        wallets.openReceive()
+        tryCompare(review, "visible", false)
+
+        wallets.openUriImporter()
+        tryCompare(importer, "opened", true)
+        wait(50)
+        compare(review.visible, false)
+
+        importer.close()
+        tryCompare(review, "opened", true)
+        compare(review.address, "bcrt1qroutingaddress")
+        findChild(review, "paymentRequestReviewDiscardButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+    }
+
+    function test_payment_uri_waits_for_the_psbt_importer() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const sendPage = wallets.activeView.sendPage
+        const review = findChild(sendPage, "sendPaymentRequestReviewPopup")
+        const psbtOpen = findChild(sendPage, "sendPsbtOpenDialog")
+        verify(review !== null)
+        verify(psbtOpen !== null)
+        tryCompare(review, "opened", true)
+        wallets.openReceive()
+        tryCompare(review, "visible", false)
+
+        wallets.openPsbtImporter()
+        tryCompare(psbtOpen, "visible", true)
+        wait(50)
+        compare(review.visible, false)
+
+        psbtOpen.close()
+        tryCompare(psbtOpen, "visible", false)
+        tryCompare(review, "opened", true)
+        findChild(review, "paymentRequestReviewDiscardButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+    }
+
+    function test_payment_uri_queued_after_startup_is_delivered() {
+        testSendRecipient.address.setAddress("")
+        const window = createMain(true)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const review = findChild(wallets.activeView.sendPage, "sendPaymentRequestReviewPopup")
+        verify(review !== null)
+        wait(50)
+        compare(review.opened, false)
+
+        paymentUriHandler.queueForTest("bitcoin:bcrt1qlateaddress")
+        tryCompare(review, "opened", true)
+        compare(review.address, "bcrt1qlateaddress")
+        findChild(review, "paymentRequestReviewDiscardButton").clicked()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
+    }
+
+    function test_no_wallet_notice_gives_way_to_wallet_creation_after_onboarding() {
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true, true, true, false, false)
+        const notice = findChild(window, "paymentUriNoWalletPopup")
+        const creation = findChild(window, "walletCreationModal")
+        walletController.setInitialized(true)
+        walletListModel.setWalletDirLoaded(true)
+        tryCompare(creation, "opened", true)
+        wait(50)
+        compare(notice.visible, false)
+        compare(paymentUriHandler.hasPendingRequest, true)
+
+        creation.close()
+        tryCompare(creation, "visible", false)
+        tryCompare(notice, "opened", true)
+        compare(paymentUriHandler.hasPendingRequest, true)
+    }
+
+    function test_no_wallet_notice_returns_after_a_loaded_wallet_unloads() {
+        testSendRecipient.address.setAddress("")
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true, false, true)
+        const notice = findChild(window, "paymentUriNoWalletPopup")
+        verify(notice !== null)
+        tryCompare(notice, "opened", true)
+
+        walletController.setNoWalletsFound(false)
+        walletController.setOpenWallets([testWalletModel])
+        walletController.setWalletLoaded(true)
+        tryCompare(notice, "visible", false)
+        const wallets = findChild(window, "desktopWalletsPage")
+        tryVerify(function() { return wallets.activeView !== null })
+        const review = findChild(wallets.activeView.sendPage, "sendPaymentRequestReviewPopup")
+        tryCompare(review, "opened", true)
+
+        walletController.setOpenWallets([])
+        walletController.setWalletLoaded(false)
+        tryCompare(notice, "opened", true)
+        compare(paymentUriHandler.hasPendingRequest, true)
+    }
+
+    function test_no_wallet_notice_waits_for_a_legacy_wallet_migration() {
+        paymentUris = ["bitcoin:bcrt1qroutingaddress"]
+        const window = createMain(true, false, true)
+        walletController.setNoWalletsFound(false)
+        const notice = findChild(window, "paymentUriNoWalletPopup")
+        const walletSelect = findChild(window, "walletSelectPopup")
+        const migration = findChild(window, "walletMigrationPopup")
+        verify(notice !== null)
+        verify(walletSelect !== null)
+        verify(migration !== null)
+        tryCompare(notice, "opened", true)
+
+        findChild(notice.contentItem, "paymentUriNoWalletOpenButton").clicked()
+        tryCompare(walletSelect, "opened", true)
+        tryCompare(notice, "visible", false)
+
+        // A legacy wallet closes the wallet list and asks to migrate it.
+        migration.open()
+        walletSelect.close()
+        tryCompare(walletSelect, "visible", false)
+        wait(50)
+        compare(notice.visible, false)
+
+        migration.close()
+        tryCompare(notice, "opened", true)
+        compare(paymentUriHandler.hasPendingRequest, true)
+    }
+
+    function test_escape_on_wallet_disabled_notice_reports_the_next_request() {
+        paymentUris = ["bitcoin:bcrt1qfirstaddress", "bitcoin:bcrt1qsecondaddress"]
+        const window = createMain(false)
+        const popup = findChild(window, "paymentUriWalletDisabledPopup")
+        verify(popup !== null)
+        tryCompare(popup, "opened", true)
+
+        // Escape on the notice runs AlertPopup.cancel().
+        popup.cancel()
+        tryVerify(function() { return paymentUriHandler.pendingRequest() === "bitcoin:bcrt1qsecondaddress" })
+        tryCompare(popup, "opened", true)
+
+        popup.cancel()
+        tryCompare(paymentUriHandler, "hasPendingRequest", false)
     }
 }
