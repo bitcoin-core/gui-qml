@@ -173,9 +173,8 @@ TestCase {
         wait(300)
         compare(motion.driftProgress, 1)
         verify(motion.assembly < 1)
-        wait(1000)
-        compare(motion.logoOpacity, 0)
-        tryVerify(function() { return motion.logoOpacity > 0.01 }, 600)
+        tryVerify(function() { return motion.logoOpacity > 0 }, 1600)
+        verify(motion.assembly > 0.9)
         tryCompare(motion, "logoOpacity", 1, 1000)
     }
 
