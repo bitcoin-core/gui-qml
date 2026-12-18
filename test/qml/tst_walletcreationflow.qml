@@ -5,6 +5,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtTest 1.2
+import org.bitcoincore.qt 1.0
 import "../../qml/controls"
 import "../../qml/components"
 import "../../qml/pages/wallet"
@@ -245,6 +246,71 @@ TestCase {
         compare(last.text, "third")
         compare(name.text, "Carol")
         verify(review.enabled)
+    }
+
+    function openMultisigPreview() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+        for (let i = 0; i < 3; ++i) findChild(flow, "multisigKey" + i).text = "key" + i
+        findChild(flow, "multisigBuildButton").clicked()
+        tryCompare(flow, "busy", false)
+        return flow
+    }
+
+    function test_multisig_copy_keeps_buttons_in_place() {
+        const flow = openMultisigPreview()
+        const copy = findChild(flow, "multisigCopyDescriptorButton")
+        const create = findChild(flow, "multisigWatchOnlyButton")
+        const geometry = button => button.mapToItem(flow, 0, 0, button.width, button.height)
+        const scale = Theme.textScale
+        try {
+            Theme.textScale = 1.3
+            for (const width of [452, 720]) {
+                tryCompare(copy, "text", "Copy descriptor")
+                flow.width = width
+                verify(waitForRendering(flow))
+                const copyRect = geometry(copy)
+                const createRect = geometry(create)
+                Clipboard.setText("")
+                mouseClick(copy)
+                verify(waitForRendering(flow))
+                compare(copy.text, "Copied")
+                compare(Clipboard.text(), findChild(flow, "multisigDescriptor").text)
+                compare(geometry(copy), copyRect)
+                compare(geometry(create), createRect)
+            }
+
+            create.clicked()
+            tryCompare(copy, "visible", false)
+            compare(copy.text, "Copy descriptor")
+            flow.goBack()
+            tryCompare(copy, "visible", true)
+            compare(copy.text, "Copy descriptor")
+        } finally {
+            Theme.textScale = scale
+        }
+    }
+
+    function test_multisig_requires_confirmation_each_time() {
+        const flow = openMultisigPreview()
+        const preview = flow.currentItem
+        for (let i = 0; i < 2; ++i) {
+            findChild(preview, "multisigWatchOnlyButton").clicked()
+            tryCompare(flow, "busy", false)
+            const form = flow.currentItem
+            compare(form.multisigDescriptor, preview.descriptor)
+            verify(!findChild(form, "watchOnlyXpubInput").visible)
+            const confirm = findChild(form, "multisigSignersConfirmed")
+            verify(!confirm.checked)
+            findChild(form, "createWalletNameInput").text = "Coordinator"
+            verify(!form.canCreate)
+            mouseClick(confirm)
+            verify(form.canCreate)
+            flow.goBack()
+            tryCompare(flow, "busy", false)
+            compare(flow.currentItem, preview)
+        }
     }
 
     function test_external_signer_uses_onboarding_form_and_ready_page() {

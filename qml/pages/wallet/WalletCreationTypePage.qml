@@ -63,8 +63,8 @@ OnboardingView {
             enabled: !root.importingWallet
             //: Wallet type that opens the multisig descriptor builder.
             title: qsTr("Multisig")
-            //: Explains the scope of the preview before the user enters any public keys.
-            description: qsTr("Build a P2WSH descriptor without creating a wallet.")
+            //: The coordinator can share the descriptor without creating a local wallet.
+            description: qsTr("Build a P2WSH descriptor and optionally create a watch-only wallet.")
             iconSource: "image://images/two-keys-filled"
             onClicked: root.multisigSelected()
         }

@@ -15,6 +15,8 @@ OnboardingView {
     showNavigationBar: false
     usesSharedNavigation: true
     property bool watchOnly: false
+    property string multisigDescriptor: ""
+    readonly property bool multisig: multisigDescriptor.length > 0
     property bool modalView: false
     property bool creating: false
     property string nameError: ""
@@ -24,11 +26,14 @@ OnboardingView {
     readonly property bool passwordsMatch: loadedChildView
         && loadedChildView.passwordText.length > 0
         && loadedChildView.passwordText === loadedChildView.confirmText
-    readonly property bool canCreate: loadedChildView && walletController.initialized && !creating
-        && !walletController.walletLoadInProgress && loadedChildView.walletName.trim().length > 0
-        && (watchOnly ? validXpub : loadedChildView.encryptWallet
-            ? passwordsMatch && loadedChildView.passwordLossAcknowledged
-            : loadedChildView.unencryptedWalletAcknowledged)
+    readonly property bool canCreate: {
+        if (!loadedChildView || !walletController.initialized || creating || walletController.walletLoadInProgress) return false
+        if (loadedChildView.walletName.trim().length === 0) return false
+        if (multisig) return loadedChildView.signersConfirmed
+        if (watchOnly) return validXpub
+        if (loadedChildView.encryptWallet) return passwordsMatch && loadedChildView.passwordLossAcknowledged
+        return loadedChildView.unencryptedWalletAcknowledged
+    }
 
     signal cancel()
     signal createRequested(string name, string xpub, string passphrase)
@@ -50,7 +55,10 @@ OnboardingView {
 
     title: ""
     heading: watchOnly ? qsTr("Watch-only wallet") : qsTr("Single-key wallet")
-    subheading: watchOnly
+    subheading: multisig
+        //: This new watch-only wallet does not scan for the full payment history of an existing wallet.
+        ? qsTr("Track new payments to this multisig wallet. Each signer keeps their own keys.")
+        : watchOnly
         ? qsTr("See balances and activity without keeping spending keys in this app. An external signer is needed to spend.")
         : qsTr("You can control it in this application.\nWallet data will be stored locally in your hard drive.")
     maximumContentWidth: 800
@@ -78,6 +86,7 @@ OnboardingView {
         id: fields
         property alias walletName: nameEntry.text
         property alias xpubText: xpubEntry.text
+        readonly property bool signersConfirmed: confirmation.checked
         property alias encryptWallet: encryptCheck.checked
         property alias passwordText: passwordEntry.text
         property alias confirmText: confirmEntry.text
@@ -98,6 +107,7 @@ OnboardingView {
             id: nameEntry
             objectName: "createWalletNameEntry"
             Layout.fillWidth: true
+            readOnly: root.creating
             label: qsTr("Wallet name")
             fieldObjectName: "createWalletNameInput"
             placeholderText: qsTr("e.g. My bitcoin wallet")
@@ -106,6 +116,7 @@ OnboardingView {
             labelSpacing: 6
             messageSpacing: 8
             fieldBackgroundColor: Theme.color.surface2
+            onAccepted: if (confirmation.checked) root.submit()
             onTextEdited: {
                 root.nameError = ""
                 walletController.clearWalletCreateStatus()
@@ -184,10 +195,20 @@ OnboardingView {
             }
         }
 
+        CheckBox {
+            id: confirmation
+            objectName: "multisigSignersConfirmed"
+            visible: root.multisig
+            enabled: !root.creating
+            Layout.fillWidth: true
+            //: The coordinator confirms that all signers independently checked the same descriptor.
+            text: qsTr("All signers verified this descriptor.")
+        }
+
         LabeledTextArea {
             id: xpubEntry
             objectName: "createWalletXpubEntry"
-            visible: root.watchOnly
+            visible: root.watchOnly && !root.multisig
             Layout.fillWidth: true
             label: qsTr("Extended public key (xpub)")
             inputObjectName: "watchOnlyXpubInput"

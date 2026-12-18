@@ -24,7 +24,8 @@ OnboardingView {
     title: ""
     heading: watchOnly ? qsTr("Your watch-only wallet is ready") : qsTr("Your wallet is ready")
     subheading: watchOnly
-        ? qsTr("You can view its balance and activity here. Spending requires an external signer.")
+        //: A watch-only wallet can track payments but has no signing keys.
+        ? qsTr("You can view its balance and activity here. Transactions must be signed outside this wallet.")
         : qsTr("Make a small test transaction before storing a larger amount.")
     maximumContentWidth: 800
     showBackButton: false

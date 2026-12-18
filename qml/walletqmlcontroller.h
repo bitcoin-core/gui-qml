@@ -65,6 +65,7 @@ public:
     Q_INVOKABLE void createSingleSigWallet(const QString &name, const QString &passphrase);
     Q_INVOKABLE bool createExternalSignerWallet(const QString& name);
     Q_INVOKABLE void createWatchOnlyWallet(const QString &name, const QString &xpub);
+    Q_INVOKABLE void createMultisigWatchOnlyWallet(const QString& name, const QString& descriptor);
     Q_INVOKABLE void importWallet(const QString& path);
     Q_INVOKABLE void clearWalletCreateStatus();
     Q_INVOKABLE void clearWalletLoadStatus();
@@ -163,6 +164,7 @@ private:
     void retireWallet(WalletQmlModel* wallet_model, bool remove);
     void checkShutdownFinished();
     using WalletSetupFn = std::function<QString(interfaces::Wallet& wallet)>;
+    bool prepareWatchOnlyWallet(const QString& name);
     void createWalletAsync(const QString& name,
                            SecureString passphrase,
                            uint64_t wallet_creation_flags,

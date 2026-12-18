@@ -59,6 +59,11 @@ Item {
     function pop() { return pages.pop() }
     function goBack() { pages.goBack() }
 
+    function showWatchOnlyForm(descriptor = "") {
+        root.push(formPage, { "watchOnly": true, "modalView": root.modalView,
+                              "multisigDescriptor": descriptor })
+    }
+
     function showReady() {
         if (root.busy) {
             root.readyPending = true
@@ -237,8 +242,7 @@ Item {
             onCancel: root.finished(false, null)
             onRegularSelected: root.push(formPage, { "watchOnly": false,
                                                        "modalView": root.modalView })
-            onWatchOnlySelected: root.push(formPage, { "watchOnly": true,
-                                                         "modalView": root.modalView })
+            onWatchOnlySelected: root.showWatchOnlyForm()
             onMultisigSelected: root.push(multisigKeys)
             onExternalSignerSelected: {
                 walletController.clearWalletLoadStatus()
@@ -260,7 +264,8 @@ Item {
                 root.completedWatchOnly = watchOnly
                 root.completedEncrypted = !watchOnly && passphrase.length > 0
                 root.creatingWallet = true
-                if (watchOnly) walletController.createWatchOnlyWallet(name, xpub)
+                if (multisig) walletController.createMultisigWatchOnlyWallet(name, multisigDescriptor)
+                else if (watchOnly) walletController.createWatchOnlyWallet(name, xpub)
                 else walletController.createSingleSigWallet(name, passphrase)
             }
         }
@@ -465,17 +470,34 @@ Item {
             required property bool duplicateFingerprint
             showNavigationBar: false
             usesSharedNavigation: true
-            showCloseButton: root.modalView
+            showCloseButton: true
             onCloseClicked: root.finished(false, null)
             maximumContentWidth: 700
             //: %1 is the number of required signatures and %2 is the total number of signers.
             heading: qsTr("%1-of-%2 P2WSH multisig").arg(threshold).arg(signerCount)
-            //: The coordinator may or may not be one of the signers.
-            subheading: qsTr("Ask each signer to verify this descriptor. No wallet has been created.")
-            //: Closes the multisig descriptor preview without saving a wallet.
-            primaryButtonText: qsTr("Close preview")
-            primaryButtonObjectName: "multisigCloseButton"
-            onPrimaryClicked: root.finished(false, null)
+            //: The coordinator shares the public descriptor for each signer to check independently.
+            subheading: qsTr("Ask each signer to check the keys and spending rules on their own device. Once everyone agrees, you can create a watch-only wallet.")
+            //: Copies the public multisig descriptor to the clipboard for sharing with the signers.
+            readonly property string copyText: qsTr("Copy descriptor")
+            //: Brief confirmation on the multisig preview button after copying the descriptor.
+            readonly property string copiedText: qsTr("Copied")
+            primaryButtonText: copiedResetTimer.running ? copiedText : copyText
+            primaryButton.alternateText: copiedResetTimer.running ? copyText : copiedText
+            primaryButtonObjectName: "multisigCopyDescriptorButton"
+            onPrimaryClicked: {
+                Clipboard.setText(descriptor)
+                copiedResetTimer.restart()
+            }
+            //: Opens a form to name the watch-only wallet before importing this descriptor.
+            secondaryButtonText: qsTr("Create wallet…")
+            secondaryButtonObjectName: "multisigWatchOnlyButton"
+            onSecondaryClicked: root.showWatchOnlyForm(descriptor)
+            onVisibleChanged: if (!visible) copiedResetTimer.stop()
+
+            Timer {
+                id: copiedResetTimer
+                interval: 1000
+            }
 
             childView: ColumnLayout {
                 id: details
@@ -518,9 +540,6 @@ Item {
                     textStyle: Theme.text.monoBody
                     fieldSurface: true
                     readOnly: true
-                    showCopyButton: true
-                    copyButtonObjectName: "multisigCopyDescriptorButton"
-                    onCopyRequested: Clipboard.setText(text)
                 }
             }
         }

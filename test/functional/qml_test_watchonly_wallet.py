@@ -117,7 +117,7 @@ def case_type_selector_import_flow(harness):
 
 
 def case_type_selector_multisig(harness):
-    """Build multisig descriptors from public keys without creating a wallet."""
+    """Check the GUI preview against a watch-only import on the source node."""
     harness.start_source_node()
     signers = ("alice", "bob", "carol", "dave", "alice")
     for signer in set(signers):
@@ -175,6 +175,14 @@ def case_type_selector_multisig(harness):
         descriptor = gui.get_text("multisigDescriptor")
         assert descriptor == f"{desc}#{checksum}"
 
+        port = harness.source_rpc_port
+        observer = f"observer_{threshold}_of_{len(cosigners)}"
+        rpc_call(port, "createwallet", {"wallet_name": observer, "blank": True, "disable_private_keys": True})
+        request = {"desc": descriptor, "active": True, "timestamp": "now"}
+        result = rpc_call(port, "importdescriptors", [[request]], wallet=observer)
+        assert result[0]["success"], result
+        return observer
+
     gui.set_text("multisigName0", "Alice")
     gui.set_text("multisigName2", "Carol")
     check_descriptor(2, keys[:3])
@@ -191,11 +199,22 @@ def case_type_selector_multisig(harness):
 
     gui.set_text("multisigThreshold", "3")
     gui.set_text("multisigSignerCount", "5")
-    check_descriptor(3, keys)
+    observer = check_descriptor(3, keys)
     assert gui.get_property("multisigFingerprintWarning", "visible")
-    gui.click("multisigCloseButton")
-    gui.wait_for_property("walletCreationModal", "visible", False)
+    gui.click("multisigWatchOnlyButton")
+    gui.wait_for_page("createWalletFormPage")
+    gui.set_text("createWalletNameInput", "coordinator")
+    assert not gui.get_property("createWalletFormCreateButton", "enabled")
     assert not rpc_call(harness.gui_rpc_port, "listwalletdir")["wallets"]
+    gui.click("multisigSignersConfirmed")
+    gui.click("createWalletFormCreateButton")
+    gui.wait_for_page("walletCreationReadyPage", timeout_ms=15000)
+    gui.click("createWalletReadyDoneButton")
+    gui.wait_for_property("walletCreationModal", "visible", False)
+    assert not rpc_call(harness.gui_rpc_port, "getwalletinfo", wallet="coordinator")["private_keys_enabled"]
+    for method, params in (("getnewaddress", ["", "bech32"]), ("getrawchangeaddress", ["bech32"])):
+        expected = rpc_call(harness.source_rpc_port, method, params, wallet=observer)
+        assert rpc_call(harness.gui_rpc_port, method, params, wallet="coordinator") == expected
 
 
 def run_case(case_name, port_offset, case_body):

@@ -186,6 +186,7 @@ public:
 
     bool private_keys_disabled{false};
     bool external_signer{false};
+    std::vector<wallet::ImportResult> import_results{{wallet::WalletErrorCode::GenericError, "not implemented", /*warnings=*/{}, /*general_error=*/true}};
 
     bool encryptWallet(const SecureString&) override { return true; }
     bool isCrypted() override { return false; }
@@ -246,7 +247,7 @@ public:
     {
         return std::nullopt;
     }
-    std::vector<wallet::ImportResult> importDescriptors(std::vector<wallet::ImportDescriptorRequest>&) override { return {wallet::ImportResult{wallet::WalletErrorCode::GenericError, "not implemented", /*warnings=*/{}, /*general_error=*/true}}; }
+    std::vector<wallet::ImportResult> importDescriptors(std::vector<wallet::ImportDescriptorRequest>&) override { return import_results; }
     interfaces::WalletBalances getBalances() override { return {}; }
     bool tryGetBalances(interfaces::WalletBalances&, uint256&) override { return false; }
     CAmount getBalance() override { return m_state ? m_state->balance.load() : 0; }
@@ -330,6 +331,7 @@ private Q_SLOTS:
     void validateXpubTrimsWhitespace();
     void createWatchOnlyInvalidXpubSetsError();
     void createWatchOnlyCleansUpWhenDescriptorImportFails();
+    void multisigImportFailureReportsCauseWithoutDescriptor();
     void externalSignerCreationRequiresConfiguredPath();
     void externalSignerCreationRequiresExactlyOneSigner();
     void externalSignerSuggestionUsesSignerName();
@@ -692,6 +694,38 @@ void WalletQmlControllerTests::createWatchOnlyCleansUpWhenDescriptorImportFails(
     QCOMPARE(create_spy.count(), 0);
     QVERIFY(!controller.isWalletLoaded());
     QVERIFY(!controller.walletLoadInProgress());
+}
+
+void WalletQmlControllerTests::multisigImportFailureReportsCauseWithoutDescriptor()
+{
+    FakeWallet::State wallet_state;
+    std::vector<wallet::ImportResult> results;
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    ConfigureExpectedControllerInitialization(node, loader);
+    loader.create_wallet_fn = [&](const std::string& name, const SecureString&, uint64_t, std::vector<bilingual_str>&) {
+        auto wallet = std::make_unique<FakeWallet>(name, &wallet_state);
+        wallet->import_results = results;
+        return util::Result<std::unique_ptr<interfaces::Wallet>>{std::move(wallet)};
+    };
+
+    DrainingWalletController controller(node);
+    controller.initialize();
+    const QString descriptor{"wsh(sortedmulti(2,key1/<0;1>/*,key2/<0;1>/*))#checksum"};
+    const QString warning{"The wallet file was created, but the multisig setup could not be completed."};
+
+    results = {{wallet::WalletErrorCode::GenericError, "Could not add descriptor '" + descriptor.toStdString() + "': write failed"}};
+    controller.createMultisigWatchOnlyWallet("rejected", descriptor);
+    QTRY_COMPARE_WITH_TIMEOUT(controller.walletLoadError(), warning + "\nCould not add descriptor '...': write failed", 5000);
+
+    results = {{wallet::WalletErrorCode::MiscError, "Rescan aborted by user.", /*warnings=*/{}, /*general_error=*/true}};
+    controller.createMultisigWatchOnlyWallet("aborted", descriptor);
+    QTRY_COMPARE_WITH_TIMEOUT(controller.walletLoadError(), warning + "\nRescan aborted by user.", 5000);
+
+    results.clear();
+    controller.createMultisigWatchOnlyWallet("missing", descriptor);
+    QTRY_COMPARE_WITH_TIMEOUT(controller.walletLoadError(), warning, 5000);
 }
 
 void WalletQmlControllerTests::externalSignerCreationRequiresConfiguredPath()
