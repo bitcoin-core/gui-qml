@@ -12,7 +12,9 @@
 #include <common/settings.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <script/descriptor.h>
+#include <script/signingprovider.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
 #include <util/result.h>
@@ -26,6 +28,8 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -728,6 +732,36 @@ void WalletQmlController::clearWalletMigrationStatus()
 {
     setWalletMigrationInProgress(false);
     setWalletMigrationError(QString());
+}
+
+QVariantMap WalletQmlController::createMultisigDescriptor(const QStringList& cosigner_keys, int threshold) const
+{
+    std::vector<std::string> keys;
+    for (const auto& key : cosigner_keys) keys.push_back(key.trimmed().toStdString());
+
+    const auto descriptor{CreateMultisigDescriptor(threshold, keys, OutputType::BECH32)};
+    QVariantMap input_indices;
+    std::set<KeyFingerprint> fingerprints;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        FlatSigningProvider provider;
+        std::string error;
+        const auto parsed{ParsePubkey(keys[i], provider, error)};
+        const auto origin{parsed.size() == 1 ? parsed.front()->GetOriginInfo() : std::nullopt};
+        // TODO: Use the invalid key index from Bitcoin Core when available.
+        if (!origin || !provider.keys.empty() || !parsed.front()->GetRootExtPubKey()) {
+            //: Shown below a cosigner's key if the public key or its origin is missing or invalid.
+            const auto message{tr("Enter an extended public key with its fingerprint and derivation path.")};
+            return {{"keyIndex", static_cast<int>(i)}, {"error", message}};
+        }
+        const auto canonical{parsed.front()->ToString(PubkeyProvider::StringType::CANONICAL)};
+        input_indices.insert(QString::fromStdString(canonical), static_cast<int>(i));
+        fingerprints.insert(origin->fingerprint);
+    }
+    if (!descriptor) return {{"error", QString::fromStdString(util::ErrorString(descriptor).translated)}};
+
+    return {{"descriptor", QString::fromStdString(*descriptor)},
+            {"keyOrder", input_indices.values()},
+            {"duplicateFingerprint", fingerprints.size() < keys.size()}};
 }
 
 bool WalletQmlController::validateXpub(const QString& xpub) const

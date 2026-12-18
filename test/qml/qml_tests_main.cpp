@@ -1817,6 +1817,8 @@ class MockWalletController : public QObject
     Q_PROPERTY(QString walletMigrationError MEMBER m_wallet_migration_error NOTIFY walletMigrationErrorChanged)
     Q_PROPERTY(QString lastImportedWalletName MEMBER m_last_imported_wallet_name NOTIFY lastImportedWalletInfoChanged)
     Q_PROPERTY(QString lastImportedWalletKeyScheme MEMBER m_last_imported_wallet_key_scheme NOTIFY lastImportedWalletInfoChanged)
+    Q_PROPERTY(QStringList lastMultisigKeys MEMBER m_last_multisig_keys)
+    Q_PROPERTY(int lastMultisigThreshold MEMBER m_last_multisig_threshold)
     Q_PROPERTY(bool canCreateExternalSignerWallet MEMBER m_can_create_external_signer_wallet NOTIFY externalSignerStatusChanged)
     Q_PROPERTY(QString externalSignerName MEMBER m_external_signer_name NOTIFY externalSignerStatusChanged)
     Q_PROPERTY(QString externalSignerError MEMBER m_external_signer_error NOTIFY externalSignerStatusChanged)
@@ -1845,6 +1847,8 @@ public:
     QString m_wallet_migration_error;
     QString m_last_imported_wallet_name;
     QString m_last_imported_wallet_key_scheme;
+    QStringList m_last_multisig_keys;
+    int m_last_multisig_threshold{0};
     bool m_can_create_external_signer_wallet{false};
     QString m_external_signer_name;
     QString m_external_signer_error;
@@ -1908,6 +1912,14 @@ public:
     {
         clearWalletLoadStatus();
         Q_EMIT walletCreateSucceeded(reportedWallet());
+    }
+    Q_INVOKABLE QVariantMap createMultisigDescriptor(const QStringList& keys, int threshold)
+    {
+        m_last_multisig_keys = keys;
+        m_last_multisig_threshold = threshold;
+        QVariantList key_order;
+        for (int i = 0; i < keys.size(); ++i) key_order.append(i);
+        return {{"descriptor", "test descriptor"}, {"keyOrder", key_order}, {"duplicateFingerprint", false}};
     }
     Q_INVOKABLE void createSingleSigWallet(const QString&, const QString&)
     {
@@ -2004,6 +2016,8 @@ public:
         clearWalletMigrationStatus();
         m_last_imported_wallet_name.clear();
         m_last_imported_wallet_key_scheme.clear();
+        m_last_multisig_keys.clear();
+        m_last_multisig_threshold = 0;
         m_external_signer_refresh_calls = 0;
         m_can_create_external_signer_wallet = false;
         m_external_signer_name.clear();

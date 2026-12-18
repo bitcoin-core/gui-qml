@@ -21,6 +21,8 @@
 #include <QObject>
 #include <QThread>
 #include <QSet>
+#include <QStringList>
+#include <QVariantMap>
 
 struct WalletLoadNotifications;
 
@@ -69,6 +71,7 @@ public:
     Q_INVOKABLE void migrateWallet(const QString& path, const QString& passphrase = QString());
     Q_INVOKABLE void clearWalletMigrationStatus();
     Q_INVOKABLE bool validateXpub(const QString& xpub) const;
+    Q_INVOKABLE QVariantMap createMultisigDescriptor(const QStringList& cosigner_keys, int threshold) const;
     Q_INVOKABLE QString normalizeWalletPath(const QString& path) const;
     Q_INVOKABLE bool walletPathExists(const QString& path) const;
     Q_INVOKABLE QString homePath() const;

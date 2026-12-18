@@ -153,6 +153,100 @@ TestCase {
         verifyCursorNavigation(input, flow.currentItem.scrollView)
     }
 
+    function test_multisig_explains_required_signatures() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryVerify(function() { return findChild(flow, "multisigPolicyFooter") !== null })
+
+        const summary = findChild(flow, "multisigPolicyFooter")
+        const threshold = findChild(flow, "multisigThreshold")
+        const count = findChild(flow, "multisigSignerCount")
+        verify(summary.visible)
+        compare(summary.text, "Any 2 of the 3 keys can authorize a payment.")
+        threshold.text = "1"
+        compare(summary.text, "Any one of the 3 keys can authorize a payment.")
+        threshold.text = "4"
+        verify(!summary.visible)
+        count.text = "4"
+        verify(summary.visible)
+        compare(summary.text, "All 4 keys are required to authorize a payment.")
+        count.text = "20"
+        verify(summary.visible)
+        count.text = "21"
+        verify(!summary.visible)
+    }
+
+    function test_multisig_rejects_multiple_keys_in_one_field() {
+        const flow = createFlow()
+        flow.width = 320
+        flow.height = 440
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+
+        const field = findChild(flow, "multisigKeyField0")
+        const first = findChild(flow, "multisigKey0")
+        const second = findChild(flow, "multisigKey1")
+        const last = findChild(flow, "multisigKey2")
+        const review = findChild(flow, "multisigBuildButton")
+        const key = "[a1b2c3d4/87h/0h/0h]" + validXpub
+        const keys = [key, key, key].join("\n")
+        first.forceActiveFocus(Qt.TabFocusReason)
+        first.insert(0, keys)
+        compare(first.text, keys)
+        compare(field.errorText, "Enter one public key per field.")
+        verify(waitForRendering(flow))
+        verify(field.height > flow.currentItem.scrollView.height)
+        verifyItemInViewport(findChild(flow, "multisigKeyField0Message"), flow.currentItem.scrollView)
+        verifyCursorNavigation(first, flow.currentItem.scrollView)
+        compare(second.text, "")
+        compare(last.text, "")
+        second.text = "second"
+        last.text = "third"
+        verify(!review.enabled)
+        first.undo()
+        compare(first.text, "")
+        verify(!review.enabled)
+        first.text = "first"
+        verify(review.enabled)
+    }
+
+    function test_multisig_keeps_signers_when_editing_key_count() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+
+        const count = findChild(flow, "multisigSignerCount")
+        const first = findChild(flow, "multisigKey0")
+        const second = findChild(flow, "multisigKey1")
+        const last = findChild(flow, "multisigKey2")
+        const name = findChild(flow, "multisigName2")
+        const review = findChild(flow, "multisigBuildButton")
+        first.text = "first"
+        second.text = "second"
+        last.text = "third"
+        name.text = "Carol"
+        findChild(flow, "multisigThreshold").text = "1"
+        count.text = ""
+        count.text = "2"
+        verify(!last.visible)
+        verify(review.enabled)
+        review.clicked()
+        tryCompare(flow, "busy", false)
+        compare(walletController.lastMultisigKeys, ["first", "second"])
+        compare(walletController.lastMultisigThreshold, 1)
+        verify(!findChild(flow, "multisigSignerNames").visible)
+
+        flow.goBack()
+        tryCompare(flow, "busy", false)
+        count.text = "3"
+        verify(last.visible)
+        compare(first.text, "first")
+        compare(second.text, "second")
+        compare(last.text, "third")
+        compare(name.text, "Carol")
+        verify(review.enabled)
+    }
+
     function test_external_signer_uses_onboarding_form_and_ready_page() {
         walletController.canCreateExternalSignerWallet = true
         walletController.externalSignerName = "trezor_t"
