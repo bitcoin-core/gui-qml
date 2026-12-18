@@ -8,14 +8,19 @@
 #include <qml/models/walletqmlmodel.h>
 #include <qml/util.h>
 
+#include <addresstype.h>
 #include <common/args.h>
 #include <common/settings.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <script/descriptor.h>
+#include <script/signingprovider.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
+#include <util/bip32.h>
 #include <util/result.h>
+#include <util/strencodings.h>
 #include <util/time.h>
 #include <wallet/walletutil.h>
 #include <wallet/scriptpubkeyman.h>
@@ -728,6 +733,54 @@ void WalletQmlController::clearWalletMigrationStatus()
 {
     setWalletMigrationInProgress(false);
     setWalletMigrationError(QString());
+}
+
+QVariantMap WalletQmlController::createMultisigDescriptor(const QString& cosigner_keys, int threshold, int signer_count) const
+{
+    std::vector<std::string> keys;
+    for (const QString& line : cosigner_keys.split(QLatin1Char('\n'))) {
+        const QString key{line.trimmed()};
+        if (!key.isEmpty()) keys.push_back(key.toStdString());
+    }
+    if (static_cast<int>(keys.size()) != signer_count) {
+        //: %1 is the number of signers and %2 is the number of public keys entered.
+        return {{"error", tr("Enter one key per signer. Expected %1, received %2.").arg(signer_count).arg(keys.size())}};
+    }
+
+    const auto descriptor{CreateMultisigDescriptor(threshold, keys, OutputType::BECH32)};
+    if (!descriptor) return {{"error", QString::fromStdString(util::ErrorString(descriptor).translated)}};
+
+    //: The multisig preview could not show the cosigner key origins or the first addresses.
+    const QVariantMap invalid{{"error", tr("Could not preview the multisig setup.")}};
+    FlatSigningProvider provider;
+    std::string error;
+    const auto paths{Parse(*descriptor, provider, error, /*require_checksum=*/true)};
+    if (paths.size() != 2) return invalid;
+    QStringList addresses;
+    for (const auto& path : paths) {
+        FlatSigningProvider derived;
+        std::vector<CScript> scripts;
+        CTxDestination destination;
+        if (!path->Expand(0, provider, scripts, derived) || scripts.size() != 1
+            || !ExtractDestination(scripts.front(), destination)) {
+            return invalid;
+        }
+        addresses.append(QString::fromStdString(EncodeDestination(destination)));
+    }
+
+    QVariantMap origins;
+    for (const auto& key : keys) {
+        const auto parsed{ParsePubkey(key, provider, error)};
+        if (parsed.size() != 1) return invalid;
+        const auto origin{parsed.front()->GetOriginInfo()};
+        if (!origin) return invalid;
+        const auto canonical{parsed.front()->ToString(PubkeyProvider::StringType::CANONICAL)};
+        origins.insert(QString::fromStdString(canonical), QVariantMap{
+            {"fingerprint", QString::fromStdString(HexStr(origin->fingerprint))},
+            {"originPath", QString::fromStdString(WriteHDKeypath(origin->path))},
+        });
+    }
+    return {{"descriptor", QString::fromStdString(*descriptor)}, {"origins", origins.values()}, {"addresses", addresses}};
 }
 
 bool WalletQmlController::validateXpub(const QString& xpub) const

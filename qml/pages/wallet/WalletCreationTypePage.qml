@@ -19,6 +19,7 @@ OnboardingView {
     signal cancel()
     signal regularSelected()
     signal watchOnlySelected()
+    signal multisigSelected()
     signal externalSignerSelected()
     signal importSelected()
 
@@ -55,6 +56,17 @@ OnboardingView {
             description: qsTr("Keep an eye on another wallet you have.")
             iconSource: "image://images/visible-filled"
             onClicked: root.watchOnlySelected()
+        }
+        WalletCreationTypeRow {
+            objectName: "walletTypeMultisig"
+            Layout.fillWidth: true
+            enabled: !root.importingWallet
+            //: Wallet type that opens the multisig descriptor builder.
+            title: qsTr("Multisig")
+            //: Explains the scope of the preview before the user enters any public keys.
+            description: qsTr("Build a P2WSH descriptor without creating a wallet.")
+            iconSource: "image://images/two-keys-filled"
+            onClicked: root.multisigSelected()
         }
         WalletCreationTypeRow {
             objectName: "walletTypeExternalSigner"
