@@ -51,7 +51,7 @@ TestCase {
         tryVerify(function() {
             const position = item.mapToItem(viewport, 0, 0)
             return position.y >= 8 && position.y + item.height <= viewport.height - 8
-        }, 1000, "Focused control and its focus outline must be visible")
+        }, 1000, item.objectName + " must be fully visible in the viewport")
     }
 
     function test_keyboard_navigation_scrolls_wallet_form_at_minimum_window_size() {
@@ -125,6 +125,32 @@ TestCase {
         flow.finished.connect(function(openActivity) { finished = openActivity })
         findChild(ready, "createWalletReadyDoneButton").clicked()
         compare(finished, true)
+    }
+
+    function verifyCursorNavigation(input, viewport) {
+        for (const key of [Qt.Key_Home, Qt.Key_End]) {
+            keyClick(key, Qt.ControlModifier)
+            compare(input.cursorPosition, key === Qt.Key_Home ? 0 : input.length)
+            tryVerify(function() {
+                const cursor = input.cursorRectangle
+                const y = input.mapToItem(viewport, 0, cursor.y).y
+                return y >= 0 && y + cursor.height <= viewport.height
+            }, 1000, input.objectName + " must keep the caret visible")
+        }
+    }
+
+    function test_watch_only_keeps_caret_visible_in_long_invalid_key() {
+        const flow = createFlow()
+        flow.width = 320
+        flow.height = 440
+        findChild(flow, "walletTypeViewOnly").clicked()
+        tryCompare(flow, "busy", false)
+        const input = findChild(flow, "watchOnlyXpubInput")
+        input.forceActiveFocus(Qt.TabFocusReason)
+        input.insert(0, "wsh(sortedmulti(2," + [validXpub, validXpub, validXpub].join(",") + "))")
+        verify(findChild(flow, "createWalletXpubEntry").errorText.length > 0)
+        verifyItemInViewport(findChild(flow, "createWalletXpubEntryMessage"), flow.currentItem.scrollView)
+        verifyCursorNavigation(input, flow.currentItem.scrollView)
     }
 
     function test_external_signer_uses_onboarding_form_and_ready_page() {
