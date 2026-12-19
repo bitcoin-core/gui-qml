@@ -12,11 +12,14 @@
 #include <common/settings.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <script/descriptor.h>
+#include <script/signingprovider.h>
 #include <support/allocators/secure.h>
 #include <univalue.h>
 #include <util/result.h>
 #include <util/time.h>
+#include <wallet/imports.h>
 #include <wallet/walletutil.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/wallet.h>
@@ -26,6 +29,8 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -52,6 +57,10 @@ struct WalletLoadNotifications {
 };
 
 namespace {
+constexpr uint64_t WATCH_ONLY_FLAGS{wallet::WALLET_FLAG_DISABLE_PRIVATE_KEYS |
+                                    wallet::WALLET_FLAG_DESCRIPTORS |
+                                    wallet::WALLET_FLAG_BLANK_WALLET};
+
 struct WalletCommandResult {
     std::unique_ptr<interfaces::Wallet> wallet;
     QString error;
@@ -615,17 +624,29 @@ bool WalletQmlController::createExternalSignerWallet(const QString& name)
     return true;
 }
 
-void WalletQmlController::createWatchOnlyWallet(const QString &name, const QString &xpub)
+bool WalletQmlController::prepareWatchOnlyWallet(const QString& name)
 {
     if (m_wallet_load_in_progress) {
-        return;
+        return false;
     }
     clearWalletLoadStatus();
     clearWalletMigrationStatus();
     if (!m_initialized) {
         setWalletLoadError(tr("Wallets are still loading. Try again in a moment."));
-        return;
+        return false;
     }
+
+    const QString name_error = walletNameAvailabilityError(name);
+    if (!name_error.isEmpty()) {
+        setWalletLoadError(name_error);
+        return false;
+    }
+    return true;
+}
+
+void WalletQmlController::createWatchOnlyWallet(const QString &name, const QString &xpub)
+{
+    if (!prepareWatchOnlyWallet(name)) return;
 
     const std::string xpub_str = xpub.trimmed().toStdString();
     CExtPubKey ext_pubkey = DecodeExtPubKey(xpub_str);
@@ -634,15 +655,6 @@ void WalletQmlController::createWatchOnlyWallet(const QString &name, const QStri
         return;
     }
 
-    const QString name_error = walletNameAvailabilityError(name);
-    if (!name_error.isEmpty()) {
-        setWalletLoadError(name_error);
-        return;
-    }
-
-    const uint64_t creation_flags = wallet::WALLET_FLAG_DISABLE_PRIVATE_KEYS |
-                                    wallet::WALLET_FLAG_DESCRIPTORS |
-                                    wallet::WALLET_FLAG_BLANK_WALLET;
     std::vector<std::pair<std::string, bool>> descriptors = {
         {"wpkh(" + xpub_str + "/0/*)", /*internal=*/false},
         {"wpkh(" + xpub_str + "/1/*)", /*internal=*/true},
@@ -650,7 +662,7 @@ void WalletQmlController::createWatchOnlyWallet(const QString &name, const QStri
 
     createWalletAsync(name.trimmed(),
                       SecureString{},
-                      creation_flags,
+                      WATCH_ONLY_FLAGS,
                       WalletLoadAction::Create,
                       /*report_create_error=*/false,
                       [descriptors = std::move(descriptors)](interfaces::Wallet& wallet) {
@@ -728,6 +740,59 @@ void WalletQmlController::clearWalletMigrationStatus()
 {
     setWalletMigrationInProgress(false);
     setWalletMigrationError(QString());
+}
+
+void WalletQmlController::createMultisigWatchOnlyWallet(const QString& name, const QString& descriptor)
+{
+    if (!prepareWatchOnlyWallet(name)) return;
+
+    createWalletAsync(name, SecureString{}, WATCH_ONLY_FLAGS, WalletLoadAction::Create,
+                      /*report_create_error=*/false, [descriptor](interfaces::Wallet& wallet) {
+        std::vector<wallet::ImportDescriptorRequest> requests(1);
+        requests[0].descriptor = descriptor.toStdString();
+        requests[0].active = true;
+        const auto results{wallet.importDescriptors(requests)};
+        if (results.size() == 1 && !results.front().has_error()) return QString{};
+
+        //: Shown when creating a watch-only wallet. A rescan can fail after the descriptor has been saved.
+        const auto warning{WalletQmlController::tr("The wallet file was created, but the multisig setup could not be completed.")};
+        if (results.size() != 1) return warning;
+
+        const auto& error = results.front().error->wallet_error.message;
+        auto detail = QString::fromStdString(error.translated.empty() ? error.original : error.translated);
+        if (!descriptor.isEmpty()) detail.replace(descriptor, QStringLiteral("..."));
+        return detail.isEmpty() ? warning : warning + '\n' + detail;
+    });
+}
+
+QVariantMap WalletQmlController::createMultisigDescriptor(const QStringList& cosigner_keys, int threshold) const
+{
+    std::vector<std::string> keys;
+    for (const auto& key : cosigner_keys) keys.push_back(key.trimmed().toStdString());
+
+    const auto descriptor{CreateMultisigDescriptor(threshold, keys, OutputType::BECH32)};
+    QVariantMap input_indices;
+    std::set<KeyFingerprint> fingerprints;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        FlatSigningProvider provider;
+        std::string error;
+        const auto parsed{ParsePubkey(keys[i], provider, error)};
+        const auto origin{parsed.size() == 1 ? parsed.front()->GetOriginInfo() : std::nullopt};
+        // TODO: Use the invalid key index from Bitcoin Core when available.
+        if (!origin || !provider.keys.empty() || !parsed.front()->GetRootExtPubKey()) {
+            //: Shown below a cosigner's key if the public key or its origin is missing or invalid.
+            const auto message{tr("Enter an extended public key with its fingerprint and derivation path.")};
+            return {{"keyIndex", static_cast<int>(i)}, {"error", message}};
+        }
+        const auto canonical{parsed.front()->ToString(PubkeyProvider::StringType::CANONICAL)};
+        input_indices.insert(QString::fromStdString(canonical), static_cast<int>(i));
+        fingerprints.insert(origin->fingerprint);
+    }
+    if (!descriptor) return {{"error", QString::fromStdString(util::ErrorString(descriptor).translated)}};
+
+    return {{"descriptor", QString::fromStdString(*descriptor)},
+            {"keyOrder", input_indices.values()},
+            {"duplicateFingerprint", fingerprints.size() < keys.size()}};
 }
 
 bool WalletQmlController::validateXpub(const QString& xpub) const

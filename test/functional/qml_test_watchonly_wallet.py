@@ -116,18 +116,105 @@ def case_type_selector_import_flow(harness):
     print("  Import wallet type selector flow PASSED")
 
 
-def case_type_selector_disabled_options(harness):
-    """Test that unavailable wallet types are omitted."""
+def case_type_selector_multisig(harness):
+    """Check the GUI preview against a watch-only import on the source node."""
+    harness.start_source_node()
+    signers = ("alice", "bob", "carol", "dave", "alice")
+    for signer in set(signers):
+        rpc_call(harness.source_rpc_port, "createwallet", {"wallet_name": signer, "blank": True})
+        rpc_call(harness.source_rpc_port, "addhdkey", wallet=signer)
+
+    keys = []
+    for account, signer in enumerate(signers):
+        key = rpc_call(harness.source_rpc_port, "derivehdkey", [f"m/87h/1h/{account}h"], wallet=signer)
+        keys.append(key["origin"] + key["xpub"])
+
     harness.start_gui()
     gui = harness.driver
-
     open_type_selector(gui)
-    print("  Type selector opened")
+    gui.click("walletTypeMultisig")
+    gui.wait_for_page("multisigKeysPage")
+    assert gui.get_text("multisigThreshold") == "2"
+    assert gui.get_text("multisigSignerCount") == "3"
+    assert not gui.get_property("multisigBuildButton", "enabled")
 
-    assert not gui.object_exists("walletTypeMultiKey"), "Multi-key option should not be shown"
-    assert not gui.object_exists("walletTypeCustom"), "Custom option should not be shown"
+    gui.set_text("multisigKey0", "invalid")
+    gui.set_text("multisigKey1", keys[1])
+    assert not gui.get_property("multisigBuildButton", "enabled")
+    gui.set_text("multisigKey2", keys[2])
+    gui.click("multisigBuildButton")
+    key_error = gui.wait_for_property("multisigKeyField0", "errorText", bool)
+    gui.wait_for_property("multisigKey0", "activeFocus", True)
+    assert gui.get_text("multisigKey0") == "invalid"
+    assert not gui.get_property("multisigKeysError", "shown")
 
-    print("  Disabled options check PASSED")
+    gui.set_text("multisigKey2", keys[0])
+    assert gui.get_property("multisigKeyField0", "errorText") == key_error
+    gui.set_text("multisigKey0", keys[0])
+    assert not gui.get_property("multisigKeyField0", "errorText")
+    gui.click("multisigBuildButton")
+    assert gui.wait_for_property("multisigKeysError", "text", bool) != key_error
+    gui.wait_for_property("multisigKeysPage", "scrollView.contentItem.atYEnd", True)
+    assert gui.get_text("multisigKey2") == keys[0]
+
+    gui.set_text("multisigKey2", "invalid")
+    gui.click("multisigBuildButton")
+    gui.wait_for_property("multisigKeyField2", "errorText", bool)
+    gui.set_text("multisigSignerCount", "2")
+    gui.set_text("multisigSignerCount", "3")
+    assert not gui.get_property("multisigKeyField2", "errorText")
+
+    def check_descriptor(threshold, cosigners):
+        for i, key in enumerate(sorted(cosigners, reverse=True)):
+            gui.set_text(f"multisigKey{i}", key)
+        gui.click("multisigBuildButton")
+        gui.wait_for_page("multisigDescriptorPage")
+        assert gui.get_property("multisigDescriptorPage", "heading") == f"{threshold}-of-{len(cosigners)} P2WSH multisig"
+        desc = f"wsh(sortedmulti({threshold}," + ",".join(key + "/<0;1>/*" for key in sorted(cosigners)) + "))"
+        checksum = rpc_call(harness.source_rpc_port, "getdescriptorinfo", [desc])["checksum"]
+        descriptor = gui.get_text("multisigDescriptor")
+        assert descriptor == f"{desc}#{checksum}"
+
+        port = harness.source_rpc_port
+        observer = f"observer_{threshold}_of_{len(cosigners)}"
+        rpc_call(port, "createwallet", {"wallet_name": observer, "blank": True, "disable_private_keys": True})
+        request = {"desc": descriptor, "active": True, "timestamp": "now"}
+        result = rpc_call(port, "importdescriptors", [[request]], wallet=observer)
+        assert result[0]["success"], result
+        return observer
+
+    gui.set_text("multisigName0", "Alice")
+    gui.set_text("multisigName2", "Carol")
+    check_descriptor(2, keys[:3])
+    assert not gui.get_property("multisigFingerprintWarning", "visible")
+    assert gui.get_text("multisigSignerNames") == "Key 1: Carol\nKey 2: —\nKey 3: Alice"
+    gui.click("onboardingBackButton")
+    gui.wait_for_page("multisigKeysPage")
+    assert gui.get_property("multisigBuildButton", "enabled")
+
+    for threshold, signer_count in ((0, 3), (3, 2), (1, 1), (2, 21)):
+        gui.set_text("multisigThreshold", str(threshold))
+        gui.set_text("multisigSignerCount", str(signer_count))
+        assert not gui.get_property("multisigBuildButton", "enabled"), (threshold, signer_count)
+
+    gui.set_text("multisigThreshold", "3")
+    gui.set_text("multisigSignerCount", "5")
+    observer = check_descriptor(3, keys)
+    assert gui.get_property("multisigFingerprintWarning", "visible")
+    gui.click("multisigWatchOnlyButton")
+    gui.wait_for_page("createWalletFormPage")
+    gui.set_text("createWalletNameInput", "coordinator")
+    assert not gui.get_property("createWalletFormCreateButton", "enabled")
+    assert not rpc_call(harness.gui_rpc_port, "listwalletdir")["wallets"]
+    gui.click("multisigSignersConfirmed")
+    gui.click("createWalletFormCreateButton")
+    gui.wait_for_page("walletCreationReadyPage", timeout_ms=15000)
+    gui.click("createWalletReadyDoneButton")
+    gui.wait_for_property("walletCreationModal", "visible", False)
+    assert not rpc_call(harness.gui_rpc_port, "getwalletinfo", wallet="coordinator")["private_keys_enabled"]
+    for method, params in (("getnewaddress", ["", "bech32"]), ("getrawchangeaddress", ["bech32"])):
+        expected = rpc_call(harness.source_rpc_port, method, params, wallet=observer)
+        assert rpc_call(harness.gui_rpc_port, method, params, wallet="coordinator") == expected
 
 
 def run_case(case_name, port_offset, case_body):
@@ -183,9 +270,9 @@ def run_tests():
     )
 
     failures += run_case(
-        "type_selector_disabled",
+        "type_selector_multisig",
         port_offset=110,
-        case_body=case_type_selector_disabled_options,
+        case_body=case_type_selector_multisig,
     )
 
     if failures > 0:

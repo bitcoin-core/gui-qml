@@ -37,10 +37,19 @@ Button {
     property int backgroundRadius: Theme.radius.s
     property url iconSource: ""
     property var textStyle: bold ? Theme.text.buttonStrong : Theme.text.button
+    property string alternateText: ""
 
     contentItem: Item {
         implicitWidth: contentRow.implicitWidth
         implicitHeight: contentRow.implicitHeight
+
+        CoreText {
+            id: alternateLabel
+            visible: false
+            text: root.alternateText
+            textStyle: root.textStyle
+            wrap: false
+        }
 
         RowLayout {
             id: contentRow
@@ -66,6 +75,7 @@ Button {
             CoreText {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
+                Layout.preferredWidth: Math.ceil(Math.max(implicitWidth, alternateLabel.implicitWidth))
                 wrap: false
                 elide: Text.ElideRight
                 Layout.alignment: Qt.AlignVCenter

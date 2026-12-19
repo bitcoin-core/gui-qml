@@ -5,6 +5,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtTest 1.2
+import org.bitcoincore.qt 1.0
 import "../../qml/controls"
 import "../../qml/components"
 import "../../qml/pages/wallet"
@@ -51,7 +52,7 @@ TestCase {
         tryVerify(function() {
             const position = item.mapToItem(viewport, 0, 0)
             return position.y >= 8 && position.y + item.height <= viewport.height - 8
-        }, 1000, "Focused control and its focus outline must be visible")
+        }, 1000, item.objectName + " must be fully visible in the viewport")
     }
 
     function test_keyboard_navigation_scrolls_wallet_form_at_minimum_window_size() {
@@ -125,6 +126,191 @@ TestCase {
         flow.finished.connect(function(openActivity) { finished = openActivity })
         findChild(ready, "createWalletReadyDoneButton").clicked()
         compare(finished, true)
+    }
+
+    function verifyCursorNavigation(input, viewport) {
+        for (const key of [Qt.Key_Home, Qt.Key_End]) {
+            keyClick(key, Qt.ControlModifier)
+            compare(input.cursorPosition, key === Qt.Key_Home ? 0 : input.length)
+            tryVerify(function() {
+                const cursor = input.cursorRectangle
+                const y = input.mapToItem(viewport, 0, cursor.y).y
+                return y >= 0 && y + cursor.height <= viewport.height
+            }, 1000, input.objectName + " must keep the caret visible")
+        }
+    }
+
+    function test_watch_only_keeps_caret_visible_in_long_invalid_key() {
+        const flow = createFlow()
+        flow.width = 320
+        flow.height = 440
+        findChild(flow, "walletTypeViewOnly").clicked()
+        tryCompare(flow, "busy", false)
+        const input = findChild(flow, "watchOnlyXpubInput")
+        input.forceActiveFocus(Qt.TabFocusReason)
+        input.insert(0, "wsh(sortedmulti(2," + [validXpub, validXpub, validXpub].join(",") + "))")
+        verify(findChild(flow, "createWalletXpubEntry").errorText.length > 0)
+        verifyItemInViewport(findChild(flow, "createWalletXpubEntryMessage"), flow.currentItem.scrollView)
+        verifyCursorNavigation(input, flow.currentItem.scrollView)
+    }
+
+    function test_multisig_explains_required_signatures() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryVerify(function() { return findChild(flow, "multisigPolicyFooter") !== null })
+
+        const summary = findChild(flow, "multisigPolicyFooter")
+        const threshold = findChild(flow, "multisigThreshold")
+        const count = findChild(flow, "multisigSignerCount")
+        verify(summary.visible)
+        compare(summary.text, "Any 2 of the 3 keys can authorize a payment.")
+        threshold.text = "1"
+        compare(summary.text, "Any one of the 3 keys can authorize a payment.")
+        threshold.text = "4"
+        verify(!summary.visible)
+        count.text = "4"
+        verify(summary.visible)
+        compare(summary.text, "All 4 keys are required to authorize a payment.")
+        count.text = "20"
+        verify(summary.visible)
+        count.text = "21"
+        verify(!summary.visible)
+    }
+
+    function test_multisig_rejects_multiple_keys_in_one_field() {
+        const flow = createFlow()
+        flow.width = 320
+        flow.height = 440
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+
+        const field = findChild(flow, "multisigKeyField0")
+        const first = findChild(flow, "multisigKey0")
+        const second = findChild(flow, "multisigKey1")
+        const last = findChild(flow, "multisigKey2")
+        const review = findChild(flow, "multisigBuildButton")
+        const key = "[a1b2c3d4/87h/0h/0h]" + validXpub
+        const keys = [key, key, key].join("\n")
+        first.forceActiveFocus(Qt.TabFocusReason)
+        first.insert(0, keys)
+        compare(first.text, keys)
+        compare(field.errorText, "Enter one public key per field.")
+        verify(waitForRendering(flow))
+        verify(field.height > flow.currentItem.scrollView.height)
+        verifyItemInViewport(findChild(flow, "multisigKeyField0Message"), flow.currentItem.scrollView)
+        verifyCursorNavigation(first, flow.currentItem.scrollView)
+        compare(second.text, "")
+        compare(last.text, "")
+        second.text = "second"
+        last.text = "third"
+        verify(!review.enabled)
+        first.undo()
+        compare(first.text, "")
+        verify(!review.enabled)
+        first.text = "first"
+        verify(review.enabled)
+    }
+
+    function test_multisig_keeps_signers_when_editing_key_count() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+
+        const count = findChild(flow, "multisigSignerCount")
+        const first = findChild(flow, "multisigKey0")
+        const second = findChild(flow, "multisigKey1")
+        const last = findChild(flow, "multisigKey2")
+        const name = findChild(flow, "multisigName2")
+        const review = findChild(flow, "multisigBuildButton")
+        first.text = "first"
+        second.text = "second"
+        last.text = "third"
+        name.text = "Carol"
+        findChild(flow, "multisigThreshold").text = "1"
+        count.text = ""
+        count.text = "2"
+        verify(!last.visible)
+        verify(review.enabled)
+        review.clicked()
+        tryCompare(flow, "busy", false)
+        compare(walletController.lastMultisigKeys, ["first", "second"])
+        compare(walletController.lastMultisigThreshold, 1)
+        verify(!findChild(flow, "multisigSignerNames").visible)
+
+        flow.goBack()
+        tryCompare(flow, "busy", false)
+        count.text = "3"
+        verify(last.visible)
+        compare(first.text, "first")
+        compare(second.text, "second")
+        compare(last.text, "third")
+        compare(name.text, "Carol")
+        verify(review.enabled)
+    }
+
+    function openMultisigPreview() {
+        const flow = createFlow()
+        findChild(flow, "walletTypeMultisig").clicked()
+        tryCompare(flow, "busy", false)
+        for (let i = 0; i < 3; ++i) findChild(flow, "multisigKey" + i).text = "key" + i
+        findChild(flow, "multisigBuildButton").clicked()
+        tryCompare(flow, "busy", false)
+        return flow
+    }
+
+    function test_multisig_copy_keeps_buttons_in_place() {
+        const flow = openMultisigPreview()
+        const copy = findChild(flow, "multisigCopyDescriptorButton")
+        const create = findChild(flow, "multisigWatchOnlyButton")
+        const geometry = button => button.mapToItem(flow, 0, 0, button.width, button.height)
+        const scale = Theme.textScale
+        try {
+            Theme.textScale = 1.3
+            for (const width of [452, 720]) {
+                tryCompare(copy, "text", "Copy descriptor")
+                flow.width = width
+                verify(waitForRendering(flow))
+                const copyRect = geometry(copy)
+                const createRect = geometry(create)
+                Clipboard.setText("")
+                mouseClick(copy)
+                verify(waitForRendering(flow))
+                compare(copy.text, "Copied")
+                compare(Clipboard.text(), findChild(flow, "multisigDescriptor").text)
+                compare(geometry(copy), copyRect)
+                compare(geometry(create), createRect)
+            }
+
+            create.clicked()
+            tryCompare(copy, "visible", false)
+            compare(copy.text, "Copy descriptor")
+            flow.goBack()
+            tryCompare(copy, "visible", true)
+            compare(copy.text, "Copy descriptor")
+        } finally {
+            Theme.textScale = scale
+        }
+    }
+
+    function test_multisig_requires_confirmation_each_time() {
+        const flow = openMultisigPreview()
+        const preview = flow.currentItem
+        for (let i = 0; i < 2; ++i) {
+            findChild(preview, "multisigWatchOnlyButton").clicked()
+            tryCompare(flow, "busy", false)
+            const form = flow.currentItem
+            compare(form.multisigDescriptor, preview.descriptor)
+            verify(!findChild(form, "watchOnlyXpubInput").visible)
+            const confirm = findChild(form, "multisigSignersConfirmed")
+            verify(!confirm.checked)
+            findChild(form, "createWalletNameInput").text = "Coordinator"
+            verify(!form.canCreate)
+            mouseClick(confirm)
+            verify(form.canCreate)
+            flow.goBack()
+            tryCompare(flow, "busy", false)
+            compare(flow.currentItem, preview)
+        }
     }
 
     function test_external_signer_uses_onboarding_form_and_ready_page() {

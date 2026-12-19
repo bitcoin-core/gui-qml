@@ -64,29 +64,42 @@ Page {
         else navigationStack.pop()
     }
 
+    readonly property Item focusedItem: Window.window ? Window.window.activeFocusItem : null
+    onFocusedItemChanged: Qt.callLater(ensureFocusedItemVisible)
+
     function ensureFocusedItemVisible() {
-        const window = root.Window.window
-        const item = window ? window.activeFocusItem : null
+        let item = focusedItem
         let ancestor = item
-        while (ancestor && ancestor !== contentFrame) ancestor = ancestor.parent
+        while (ancestor && ancestor !== contentFrame) {
+            const field = ancestor as LabeledField
+            if (field && field.errorText) item = field
+            ancestor = ancestor.parent
+        }
         if (!ancestor) return
 
         const flickable = scrollView.contentItem
-        const position = item.mapToItem(contentFrame, 0, 0)
         const margin = 8
+        let top = item.mapToItem(contentFrame, 0, 0).y
+        let bottom = top + item.height
+        const editor = focusedItem as TextArea
+        if (editor && item.height + 2 * margin > flickable.height) {
+            const cursor = editor.cursorRectangle
+            top = editor.mapToItem(contentFrame, 0, cursor.y).y
+            if (item === editor || bottom - top + 2 * margin > flickable.height) bottom = top + cursor.height
+        }
         let contentY = flickable.contentY
-        if (position.y - margin < contentY) {
-            contentY = position.y - margin
-        } else if (position.y + item.height + margin > contentY + flickable.height) {
-            contentY = position.y + item.height + margin - flickable.height
+        if (top - margin < contentY) {
+            contentY = top - margin
+        } else if (bottom + margin > contentY + flickable.height) {
+            contentY = bottom + margin - flickable.height
         }
         flickable.contentY = Math.max(0, Math.min(contentY,
             flickable.contentHeight - flickable.height))
     }
 
     Connections {
-        target: root.Window.window
-        function onActiveFocusItemChanged() {
+        target: root.focusedItem as TextArea
+        function onCursorRectangleChanged() {
             Qt.callLater(root.ensureFocusedItemVisible)
         }
     }
