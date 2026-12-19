@@ -27,14 +27,14 @@ class LineGraph : public QQuickPaintedItem
         explicit LineGraph(QQuickItem * parent = nullptr);
         void paint(QPainter * painter) override;
 
-        QColor backgroundColor() const { return m_background_color; };
-        QColor borderColor() const { return m_border_color; };
-        QColor gradientColor() const { return m_gradient_color; };
-        QColor lineColor() const { return m_line_color; };
-        QColor markerLineColor() const { return m_marker_line_color; };
-        int maxSamples() const { return m_max_samples; };
-        float maxValue() const { return m_max_value; };
-        QQueue<float> valueList() const { return m_value_list; };
+        QColor backgroundColor() const { return m_background_color; }
+        QColor borderColor() const { return m_border_color; }
+        QColor gradientColor() const { return m_gradient_color; }
+        QColor lineColor() const { return m_line_color; }
+        QColor markerLineColor() const { return m_marker_line_color; }
+        int maxSamples() const { return m_max_samples; }
+        float maxValue() const { return m_max_value; }
+        QQueue<float> valueList() const { return m_value_list; }
 
     public Q_SLOTS:
         void setBackgroundColor(QColor color);
