@@ -3,8 +3,23 @@ cmake_minimum_required(VERSION 3.22)
 project(BitcoinCoreApp
   DESCRIPTION "Bitcoin GUI"
   HOMEPAGE_URL "https://bitcoincore.org/"
-  LANGUAGES CXX
+  LANGUAGES NONE
 )
+
+# Detect user flags after loading the toolchain, before CMake initializes C++ defaults.
+set(cxx_flags_release_overridden FALSE)
+if(DEFINED CMAKE_CXX_FLAGS_RELEASE OR DEFINED CMAKE_CXX_FLAGS_RELEASE_INIT)
+  set(cxx_flags_release_overridden TRUE)
+endif()
+enable_language(CXX)
+
+# Match Core's default Release optimization.
+if(NOT MSVC AND NOT cxx_flags_release_overridden)
+  string(REGEX REPLACE "(^| )-O3( |$)" "\\1-O2\\2" release_flags "${CMAKE_CXX_FLAGS_RELEASE}")
+  set_property(CACHE CMAKE_CXX_FLAGS_RELEASE PROPERTY VALUE "${release_flags}")
+  unset(release_flags)
+endif()
+unset(cxx_flags_release_overridden)
 
 include(CMakeDependentOption)
 

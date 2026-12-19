@@ -28,6 +28,7 @@
 #include <test/mocks/mocknode.h>
 #include <test/mocks/mockwallet.h>
 #include <txmempool.h>
+#include <util/check.h>
 #include <wallet/coincontrol.h>
 #include <wallet/types.h>
 
@@ -181,7 +182,7 @@ public:
         if (missing_outputs || missing_scripts) {
             CMutableTransaction completed{*result->tx};
             for (size_t i = 0; i < recipients.size(); ++i) {
-                const CScript script{GetScriptForDestination(recipients[i].dest)};
+                const CScript script{*Assert(recipients[i].dest.GetScript())};
                 if (missing_outputs) completed.vout.emplace_back(recipients[i].nAmount, script);
                 else completed.vout[i].scriptPubKey = script;
             }
@@ -322,7 +323,6 @@ public:
     std::string last_signed_message;
     bool can_bump_transaction{true};
     bool sign_bump_result{true};
-    bool commit_bump_result{true};
 
     std::function<util::Result<CTransactionRef>(const std::vector<wallet::CRecipient>&,
                                                 const wallet::CCoinControl&,
@@ -486,7 +486,7 @@ public:
         if (missing_outputs || missing_scripts) {
             CMutableTransaction completed{*transaction};
             for (size_t i = 0; i < recipients.size(); ++i) {
-                const CScript script{GetScriptForDestination(recipients[i].dest)};
+                const CScript script{*Assert(recipients[i].dest.GetScript())};
                 if (missing_outputs) completed.vout.emplace_back(recipients[i].nAmount, script);
                 else completed.vout[i].scriptPubKey = script;
             }
@@ -503,29 +503,22 @@ public:
         ++commit_calls;
     }
     bool transactionCanBeBumped(const Txid&) override { return can_bump_transaction; }
-    bool createBumpTransaction(const Txid& txid,
-                               const wallet::CCoinControl&,
-                               std::vector<bilingual_str>&,
-                               CAmount& old_fee,
-                               CAmount& new_fee,
-                               CMutableTransaction& mtx) override
+    util::Expected<wallet::BumpTransactionResult, wallet::WalletError> createBumpTransaction(const Txid& txid, const wallet::CCoinControl&) override
     {
         ++create_bump_calls;
-        old_fee = 100;
-        new_fee = 200;
+        CMutableTransaction mtx;
         mtx.vin.emplace_back(COutPoint{txid, 0});
-        return true;
+        return wallet::BumpTransactionResult{100, 200, std::move(mtx), {}};
     }
     bool signBumpTransaction(CMutableTransaction&) override
     {
         ++sign_bump_calls;
         return sign_bump_result;
     }
-    bool commitBumpTransaction(const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid& bumped_txid) override
+    util::Expected<wallet::BumpCommitResult, wallet::WalletError> commitBumpTransaction(const Txid&, CTransactionRef, const std::vector<bip352::SilentPaymentsDestination>&) override
     {
         ++commit_bump_calls;
-        bumped_txid = Txid::FromUint256(uint256::ONE);
-        return commit_bump_result;
+        return wallet::BumpCommitResult{};
     }
     std::optional<common::PSBTError> fillPSBT(const common::PSBTFillOptions& options,
                                               size_t* n_signed,
@@ -1489,10 +1482,11 @@ void WalletQmlModelTests::scheduleFeeEstimates_usesDummyPreviewChangeDestination
                                         bool,
                                         int& change_pos,
                                         CAmount& fee) -> util::Result<CTransactionRef> {
-        if (std::get_if<CNoDestination>(&coin_control.destChange)) {
+        if (coin_control.destChange.IsNoDestination()) {
             saw_missing_change = true;
         }
-        if (!std::get_if<WitnessV0KeyHash>(&coin_control.destChange)) {
+        const auto change_destination = coin_control.destChange.GetTxDestination();
+        if (!std::holds_alternative<WitnessV0KeyHash>(change_destination)) {
             saw_wrong_change_type = true;
         }
         change_pos = -1;

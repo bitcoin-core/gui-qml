@@ -53,21 +53,21 @@ public:
 
     qreal currentTimeFraction() const { return m_current_time_fraction; }
     QList<qreal> blockTimeFractions() const { return m_block_time_fractions; }
-    double syncProgress() const { return m_sync_progress; };
-    bool connected() const { return m_is_connected; };
-    bool synced() const { return m_is_synced; };
-    bool paused() const { return m_is_paused; };
-    bool animateDial() const { return m_animate_dial; };
+    double syncProgress() const { return m_sync_progress; }
+    bool connected() const { return m_is_connected; }
+    bool synced() const { return m_is_synced; }
+    bool paused() const { return m_is_paused; }
+    bool animateDial() const { return m_animate_dial; }
     bool renderingActive() const { return m_rendering_active; }
-    int connectingAnimationDelayMs() const { return m_connecting_animation_delay_ms; };
-    bool showTimeTicks() const { return m_show_time_ticks; };
-    bool showBlockSegments() const { return m_show_block_segments; };
-    bool useGradientArcWhenSynced() const { return m_use_gradient_arc_when_synced; };
-    qreal penWidth() const { return m_pen_width; };
-    qreal scale() const { return m_scale; };
-    QColor backgroundColor() const { return m_background_color; };
-    QList<QColor> confirmationColors() const { return m_confirmation_colors; };
-    QColor timeTickColor() const { return m_time_tick_color; };
+    int connectingAnimationDelayMs() const { return m_connecting_animation_delay_ms; }
+    bool showTimeTicks() const { return m_show_time_ticks; }
+    bool showBlockSegments() const { return m_show_block_segments; }
+    bool useGradientArcWhenSynced() const { return m_use_gradient_arc_when_synced; }
+    qreal penWidth() const { return m_pen_width; }
+    qreal scale() const { return m_scale; }
+    QColor backgroundColor() const { return m_background_color; }
+    QList<QColor> confirmationColors() const { return m_confirmation_colors; }
+    QColor timeTickColor() const { return m_time_tick_color; }
 
 public Q_SLOTS:
     void setCurrentTimeFraction(qreal fraction);

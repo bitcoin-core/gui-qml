@@ -231,12 +231,15 @@ public:
     bool transactionCanBeBroadcast(const Txid&) override { return false; }
     util::Expected<void, wallet::WalletError> rebroadcastTransaction(const Txid&) override { return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}}; }
     bool transactionCanBeBumped(const Txid&) override { return false; }
-    bool createBumpTransaction(const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&, CAmount&, CAmount&, CMutableTransaction&) override
+    util::Expected<wallet::BumpTransactionResult, wallet::WalletError> createBumpTransaction(const Txid&, const wallet::CCoinControl&) override
     {
-        return false;
+        return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}};
     }
     bool signBumpTransaction(CMutableTransaction&) override { return false; }
-    bool commitBumpTransaction(const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid&) override { return false; }
+    util::Expected<wallet::BumpCommitResult, wallet::WalletError> commitBumpTransaction(const Txid&, CTransactionRef, const std::vector<bip352::SilentPaymentsDestination>&) override
+    {
+        return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::GenericError, Untranslated("not implemented")}};
+    }
     CTransactionRef getTx(const Txid&) override { return {}; }
     interfaces::WalletTx getWalletTx(const Txid&) override { return {}; }
     std::set<interfaces::WalletTx> getWalletTxs() override { return {}; }

@@ -244,7 +244,9 @@ def run_test(*, custom_fee_rate=None, save_screenshots=False, screenshot_root=No
         assert gui.get_property("walletBadge", "noWalletLoaded") is True, "Expected no wallet at startup"
         checkpoints.checkpoint("gui launched", gui)
 
-        rpc_call(harness.gui_rpc_port, "createwallet", {"wallet_name": GUI_WALLET_NAME})
+        review_password = "send-flow-review-test-password"
+        rpc_call(harness.gui_rpc_port, "createwallet", {"wallet_name": GUI_WALLET_NAME, "passphrase": review_password})
+        rpc_call(harness.gui_rpc_port, "walletpassphrase", [review_password, 600], wallet=GUI_WALLET_NAME)
         gui.wait_for_property("walletBadge", "text", GUI_WALLET_NAME, timeout_ms=20000)
         gui.wait_for_property("walletBadge", "noWalletLoaded", False, timeout_ms=10000)
         checkpoints.checkpoint("gui wallet created", gui)
@@ -620,8 +622,7 @@ def run_test(*, custom_fee_rate=None, save_screenshots=False, screenshot_root=No
         # selection. Leave 100 sats of headroom; this is below the change dust
         # threshold and is paid as fee, so the transaction still sweeps fully.
         manual_amount = Decimal(str(manual_tx["vout"][0]["value"])) - Decimal("0.00000100")
-        review_password = "send-flow-review-test-password"
-        rpc_call(harness.gui_rpc_port, "encryptwallet", [review_password], wallet=GUI_WALLET_NAME)
+        rpc_call(harness.gui_rpc_port, "walletlock", wallet=GUI_WALLET_NAME)
         gui.set_text("sendAmountInput", format(manual_amount, ".8f"))
         gui.wait_for_property("sendReviewButton", "enabled", True, timeout_ms=20000)
         gui.click("sendReviewButton")

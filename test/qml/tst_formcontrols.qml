@@ -295,6 +295,16 @@ TestCase {
         tryCompare(findChild(row, "exampleRowTitle"), "color", Theme.color.disabledContent)
     }
 
+    function test_formRowTitleWrapsWhenRequested() {
+        const row = createTemporaryObject(bodyRowComponent, host, {
+            width: 220, title: "Data directory for the selected Bitcoin network"
+        })
+        const title = findChild(row, "exampleBodyRowTitle")
+        tryCompare(title, "truncated", true)
+        row.titleWrap = true
+        tryVerify(function() { return title.lineCount > 1 && !title.truncated })
+    }
+
     function test_formRowValidationChangesHeightWithoutChangingPreferredWidth() {
         const row = createTemporaryObject(textFieldRowComponent, host, { width: 360 })
         verify(row !== null)
