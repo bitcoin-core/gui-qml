@@ -12,6 +12,7 @@
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
 
+#include <chainparams.h>
 #include <consensus/amount.h>
 #include <key_io.h>
 #include <addresstype.h>
@@ -136,6 +137,7 @@ void WalletQmlModelTransactionTests::txidTracksAssignedTransaction()
 
 void WalletQmlModelTransactionTests::reviewedRecipientsStayBoundToPreparedOutputs()
 {
+    SelectParams(ChainType::MAIN);
     const QString address{QStringLiteral("1BoatSLRHtKNngkdXEeobR76b53LETtpyT")};
     const QString edited_address{QStringLiteral("1BitcoinEaterAddressDontSendf59kuE")};
     SendRecipientsListModel recipients;

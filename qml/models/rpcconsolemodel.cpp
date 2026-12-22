@@ -190,7 +190,6 @@ QString FormatJsonReply(const std::string& raw, const QString& key_color_hex)
 }
 
 struct RpcExecutionResult {
-    QString time;
     int category{RpcConsoleModel::CMD_REPLY};
     QString formatted_html;
 };
@@ -200,7 +199,6 @@ RpcExecutionResult ExecuteAndFormatRpc(interfaces::Node& node,
                                        const QString& wallet_name,
                                        const QString& key_color_hex)
 {
-    const QString time = QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"));
     try {
         std::string executable_command = command.toStdString() + "\n";
 
@@ -220,12 +218,12 @@ RpcExecutionResult ExecuteAndFormatRpc(interfaces::Node& node,
                 "   example:    getblock(getblockhash(0) 1)[tx]\n\n"
                 "Results without keys can be queried with an integer in brackets.\n"
                 "   example:    getblock(getblockhash(0),1)[tx][0]\n\n");
-            return {time, RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(help)};
+            return {RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(help)};
         }
 
         std::string result;
         if (!RpcCommandExecutor::RPCExecuteCommandLine(node, result, executable_command, nullptr, wallet_name)) {
-            return {time, RpcConsoleModel::CMD_ERROR,
+            return {RpcConsoleModel::CMD_ERROR,
                     EscapeAndConvertWhitespace(RpcConsoleModel::tr("Parse error: unbalanced ' or \""))};
         }
         static constexpr int MAX_RESULT_CHARS = 50'000;
@@ -233,20 +231,20 @@ RpcExecutionResult ExecuteAndFormatRpc(interfaces::Node& node,
             QString truncated = QString::fromStdString(result).left(MAX_RESULT_CHARS);
             truncated += QLatin1Char('\n') + RpcConsoleModel::tr(
                 "[Output truncated at %1 characters. Use bitcoin-cli for the full result.]").arg(MAX_RESULT_CHARS);
-            return {time, RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(truncated)};
+            return {RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(truncated)};
         }
-        return {time, RpcConsoleModel::CMD_REPLY, FormatJsonReply(result, key_color_hex)};
+        return {RpcConsoleModel::CMD_REPLY, FormatJsonReply(result, key_color_hex)};
     } catch (UniValue& obj_error) {
         try {
             const int code = obj_error.find_value("code").getInt<int>();
             const std::string message = obj_error.find_value("message").get_str();
             const QString msg = QString::fromStdString(message) + QStringLiteral(" (code ") + QString::number(code) + QLatin1Char(')');
-            return {time, RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(msg)};
+            return {RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(msg)};
         } catch (const std::runtime_error&) {
-            return {time, RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(QString::fromStdString(obj_error.write()))};
+            return {RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(QString::fromStdString(obj_error.write()))};
         }
     } catch (const std::exception& e) {
-        return {time, RpcConsoleModel::CMD_ERROR,
+        return {RpcConsoleModel::CMD_ERROR,
                 EscapeAndConvertWhitespace(RpcConsoleModel::tr("Error: %1").arg(QString::fromStdString(e.what())))};
     }
 }
@@ -347,7 +345,8 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
         },
         [this](RpcExecutionResult res) {
             if (m_stopping) return;
-            m_output_model.appendRow(res.time, res.formatted_html, res.category);
+            const QString reply_time = QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"));
+            m_output_model.appendRow(reply_time, res.formatted_html, res.category);
             setExecuting(false);
         },
         [this](std::exception_ptr) {

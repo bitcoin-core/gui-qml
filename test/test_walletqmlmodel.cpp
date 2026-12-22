@@ -306,26 +306,26 @@ public:
         return it == m_transaction_details.end() ? interfaces::WalletTx{} : it->second;
     }
 
-    bool encrypted{true};
-    bool locked{true};
-    bool private_keys_disabled{false};
-    bool external_signer{false};
-    bool taproot_enabled{true};
+    std::atomic<bool> encrypted{true};
+    std::atomic<bool> locked{true};
+    std::atomic<bool> private_keys_disabled{false};
+    std::atomic<bool> external_signer{false};
+    std::atomic<bool> taproot_enabled{true};
     OutputType default_address_type{OutputType::BECH32};
-    CAmount balance{50'000};
-    int encrypt_calls{0};
-    int change_passphrase_calls{0};
-    int backup_calls{0};
+    std::atomic<CAmount> balance{50'000};
+    std::atomic<int> encrypt_calls{0};
+    std::atomic<int> change_passphrase_calls{0};
+    std::atomic<int> backup_calls{0};
     std::string last_backup_path;
     std::vector<std::pair<std::string, std::string>> changed_passphrases;
-    int unlock_calls{0};
-    int lock_calls{0};
-    int commit_calls{0};
-    int create_bump_calls{0};
-    int sign_bump_calls{0};
-    int commit_bump_calls{0};
-    int get_new_destination_calls{0};
-    int set_address_receive_request_calls{0};
+    std::atomic<int> unlock_calls{0};
+    std::atomic<int> lock_calls{0};
+    std::atomic<int> commit_calls{0};
+    std::atomic<int> create_bump_calls{0};
+    std::atomic<int> sign_bump_calls{0};
+    std::atomic<int> commit_bump_calls{0};
+    std::atomic<int> get_new_destination_calls{0};
+    std::atomic<int> set_address_receive_request_calls{0};
     std::vector<std::string> unlock_passphrases;
     std::vector<OutputType> new_destination_types;
     std::vector<std::string> new_destination_labels;
@@ -333,15 +333,15 @@ public:
     std::vector<std::string> receive_request_ids;
     std::vector<bool> create_transaction_sign_args;
     std::vector<bool> fill_psbt_sign_args;
-    bool get_address_result{false};
+    std::atomic<bool> get_address_result{false};
     std::string get_address_label;
     std::string last_set_address_book_label;
-    int set_address_book_calls{0};
-    int sign_message_calls{0};
+    std::atomic<int> set_address_book_calls{0};
+    std::atomic<int> sign_message_calls{0};
     std::string last_signed_message;
-    bool can_bump_transaction{true};
-    bool sign_bump_result{true};
-    bool commit_bump_result{true};
+    std::atomic<bool> can_bump_transaction{true};
+    std::atomic<bool> sign_bump_result{true};
+    std::atomic<bool> commit_bump_result{true};
 
     std::function<util::Result<CTransactionRef>(const std::vector<wallet::CRecipient>&,
                                                 const wallet::CCoinControl&,
@@ -1055,11 +1055,19 @@ void WalletQmlModelTests::availableReceiveAddressTypesHideUnavailableTaproot()
 void WalletQmlModelTests::receiveAddressTypeDefaultPersistsPerWallet()
 {
     MockNode node;
+    std::mutex settings_mutex;
+    std::map<std::string, common::SettingsValue> settings;
     common::SettingsValue preferences{UniValue::VOBJ};
     preferences.pushKV("other-wallet", "legacy");
-    node.SetPersistentSetting("qml_receive_address_types", preferences);
-    node.update_rw_setting_fn = [&node](const auto& key, const auto& value) {
-        node.SetPersistentSetting(key, value);
+    settings["qml_receive_address_types"] = preferences;
+    node.get_persistent_setting_fn = [&](const std::string& key) {
+        std::lock_guard lock(settings_mutex);
+        const auto it = settings.find(key);
+        return it == settings.end() ? common::SettingsValue{} : it->second;
+    };
+    node.update_rw_setting_fn = [&](const std::string& key, const common::SettingsValue& value) {
+        std::lock_guard lock(settings_mutex);
+        settings[key] = value;
     };
     auto [wallet, model] = MakePasswordWalletModel(&node, [](FakePasswordWallet& w) {
         w.default_address_type = OutputType::BECH32;
@@ -1085,7 +1093,10 @@ void WalletQmlModelTests::receiveAddressTypeDefaultPersistsPerWallet()
         w.taproot_enabled = false;
     });
     QCOMPARE(no_taproot_model->defaultReceiveAddressType(), QString("bech32"));
-    node.SetPersistentSetting("qml_receive_address_types", "malformed");
+    {
+        std::lock_guard lock(settings_mutex);
+        settings["qml_receive_address_types"] = common::SettingsValue{"malformed"};
+    }
     auto [malformed_wallet, malformed_model] = MakePasswordWalletModel(&node, [](FakePasswordWallet& w) {
         w.taproot_enabled = false;
     });
@@ -1589,20 +1600,23 @@ void WalletQmlModelTests::sendAmountExhaustsBalance_usesCoinControlAvailableBala
     SetValidRecipient(*model);
 
     const COutPoint selected_outpoint{Txid::FromUint256(uint256::ONE), 1};
-    bool create_transaction_called{false};
+    std::atomic<bool> create_transaction_called{false};
 
     [[maybe_unused]] auto verify_wallet = wallet->VerifyOnExit();
     wallet->ExpectNoCalls(wallet->calls.getBalance);
-    bool selected_coin_control_valid{true};
-    bool unselected_coin_control_valid{true};
+    std::atomic<bool> selected_coin_control_valid{true};
+    std::atomic<bool> unselected_coin_control_valid{true};
     wallet->get_available_balance_fn = [&](const wallet::CCoinControl& coin_control) {
         if (coin_control.HasSelected()) {
-            selected_coin_control_valid &= coin_control.IsSelected(selected_outpoint);
-            selected_coin_control_valid &= !coin_control.m_allow_other_inputs;
+            if (!coin_control.IsSelected(selected_outpoint) || coin_control.m_allow_other_inputs) {
+                selected_coin_control_valid.store(false);
+            }
             return CAmount{20'000};
         }
 
-        unselected_coin_control_valid &= coin_control.m_allow_other_inputs;
+        if (!coin_control.m_allow_other_inputs) {
+            unselected_coin_control_valid.store(false);
+        }
         return CAmount{100'000};
     };
 
@@ -1611,7 +1625,7 @@ void WalletQmlModelTests::sendAmountExhaustsBalance_usesCoinControlAvailableBala
                                         bool,
                                         int& change_pos,
                                         CAmount& fee) -> util::Result<CTransactionRef> {
-        create_transaction_called = true;
+        create_transaction_called.store(true);
         change_pos = -1;
         fee = 200;
         return util::Result<CTransactionRef>{MakeTransactionRef(CMutableTransaction{})};
@@ -1624,7 +1638,7 @@ void WalletQmlModelTests::sendAmountExhaustsBalance_usesCoinControlAvailableBala
     QTRY_VERIFY(model->sendAmountExhaustsBalance());
     QVERIFY(spy.count() >= 1);
     QVERIFY(!PrepareTransactionAndWait(*model));
-    QVERIFY(!create_transaction_called);
+    QVERIFY(!create_transaction_called.load());
     QCOMPARE(model->transactionError(), QStringLiteral("Selected inputs do not cover the amount plus fee"));
 
     const int before_unselect = spy.count();
@@ -1632,7 +1646,7 @@ void WalletQmlModelTests::sendAmountExhaustsBalance_usesCoinControlAvailableBala
     QTRY_VERIFY(!model->sendAmountExhaustsBalance());
     QVERIFY(spy.count() > before_unselect);
     QVERIFY(PrepareTransactionAndWait(*model));
-    QVERIFY(create_transaction_called);
+    QVERIFY(create_transaction_called.load());
 
     const int before_reselect = spy.count();
     model->selectCoin(selected_outpoint);
@@ -1646,8 +1660,8 @@ void WalletQmlModelTests::sendAmountExhaustsBalance_usesCoinControlAvailableBala
     const int after_clear = spy.count();
     model->clearSelectedCoins();
     QCOMPARE(spy.count(), after_clear);
-    QVERIFY(selected_coin_control_valid);
-    QVERIFY(unselected_coin_control_valid);
+    QVERIFY(selected_coin_control_valid.load());
+    QVERIFY(unselected_coin_control_valid.load());
 }
 
 void WalletQmlModelTests::scheduleFeeEstimates_usesDummyPreviewChangeDestination()
@@ -2417,7 +2431,7 @@ void WalletQmlModelTests::openingRequestRemainsResponsiveDuringLargeHistoryScan(
         model.beginShutdown();
         if (drained.empty()) QVERIFY(drained.wait(10000));
     });
-    QTRY_VERIFY(scan_started.load());
+    QTRY_VERIFY(model.receiveRequests()->count() == HISTORY_SIZE && scan_started.load());
     QVERIFY(model.receiveRequestReconciliationPending());
     QElapsedTimer timer;
     timer.start();

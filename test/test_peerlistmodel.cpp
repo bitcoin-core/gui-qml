@@ -190,7 +190,7 @@ void PeerListModelTests::startStopAutoRefresh()
     const auto stats{MakeStats({MakeNodeStats(1, "10.0.0.1:8333", true, ConnectionType::INBOUND, NET_IPV4)})};
 
     MockNode node;
-    int get_nodes_stats_calls{0};
+    std::atomic<int> get_nodes_stats_calls{0};
     node.get_nodes_stats_fn = [&](interfaces::Node::NodesStats& out_stats) {
         ++get_nodes_stats_calls;
         out_stats = stats;
@@ -200,17 +200,17 @@ void PeerListModelTests::startStopAutoRefresh()
     TestNodeSession ts{node};
 
     PeerListModel model{ts.session, nullptr};
-    QTRY_COMPARE(get_nodes_stats_calls, 1);
-    const int calls_after_ctor = get_nodes_stats_calls;
+    QTRY_COMPARE(get_nodes_stats_calls.load(), 1);
+    const int calls_after_ctor = get_nodes_stats_calls.load();
     QCOMPARE(calls_after_ctor, 1);
 
     model.startAutoRefresh();
-    QTRY_VERIFY_WITH_TIMEOUT(get_nodes_stats_calls > calls_after_ctor, AUTO_REFRESH_TRIGGER_TIMEOUT);
+    QTRY_VERIFY_WITH_TIMEOUT(get_nodes_stats_calls.load() > calls_after_ctor, AUTO_REFRESH_TRIGGER_TIMEOUT);
 
     model.stopAutoRefresh();
-    const int calls_after_stop = get_nodes_stats_calls;
+    const int calls_after_stop = get_nodes_stats_calls.load();
     QTest::qWait(AUTO_REFRESH_STOP_WAIT);
-    QCOMPARE(get_nodes_stats_calls, calls_after_stop);
+    QCOMPARE(get_nodes_stats_calls.load(), calls_after_stop);
     QVERIFY(node.calls.getNodesStats.load() >= 2);
 }
 

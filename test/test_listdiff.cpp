@@ -23,7 +23,6 @@ struct Row {
 
 class SampleListModel : public QAbstractListModel
 {
-    Q_OBJECT
     friend struct listdiff::ModelAccess;
 
 public:

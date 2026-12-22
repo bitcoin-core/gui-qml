@@ -127,8 +127,8 @@ private Q_SLOTS:
         model.initializeResult(true, {});
         QTRY_VERIFY(node.calls.getMempoolSize.load() > 0);
         QTRY_VERIFY(node.calls.getNodeCount.load() > 0);
-        QVERIFY(node.calls.getNodesStats.load() >= 1);
-        QCOMPARE(node.calls.getBanned.load(), 1);
+        QTRY_VERIFY(node.calls.getNodesStats.load() >= 1);
+        QTRY_COMPARE(node.calls.getBanned.load(), 1);
         QVERIFY(peers.findChild<QTimer*>()->isActive());
         QSignalSpy drained(&model, &NodeModel::workDrained);
         model.beginShutdown();
@@ -224,20 +224,28 @@ private Q_SLOTS:
     {
         SelectParams(ChainType::REGTEST);
         MockNode node;
+        std::mutex question_mutex;
         interfaces::Node::QuestionFn question;
         node.handle_question_fn = [&](interfaces::Node::QuestionFn callback) {
+            std::lock_guard lock(question_mutex);
             question = std::move(callback);
             return interfaces::MakeCleanupHandler([] {});
         };
         TestNodeSession ts{node};
         NodeModel model(ts.session);
-        QTRY_VERIFY(static_cast<bool>(question));
+        interfaces::Node::QuestionFn question_cb;
+        QTRY_VERIFY([&] {
+            std::lock_guard lock(question_mutex);
+            if (!question) return false;
+            question_cb = question;
+            return true;
+        }());
         QSignalSpy requested(&model, &NodeModel::requestedShutdown);
         QTimer::singleShot(0, &model, &NodeModel::requestShutdown);
-        QVERIFY(!question(Untranslated("Continue?"), "Continue?", CClientUIInterface::BTN_OK | CClientUIInterface::BTN_CANCEL));
+        QVERIFY(!question_cb(Untranslated("Continue?"), "Continue?", CClientUIInterface::BTN_OK | CClientUIInterface::BTN_CANCEL));
         QCOMPARE(requested.size(), 1);
         QVERIFY(!model.runtimeDialogVisible());
-        QVERIFY(!question(Untranslated("Late question"), "Late question", CClientUIInterface::BTN_OK));
+        QVERIFY(!question_cb(Untranslated("Late question"), "Late question", CClientUIInterface::BTN_OK));
         QVERIFY(!model.runtimeDialogVisible());
         model.beginShutdown();
         QTRY_VERIFY(model.isDrained());

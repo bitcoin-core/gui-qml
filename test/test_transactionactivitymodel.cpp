@@ -91,15 +91,15 @@ public:
     std::optional<interfaces::WalletTx> send_draft;
     CTransactionRef previous_tx;
     std::map<Txid, CTransactionRef> flow_parents;
-    int parent_reads{0};
-    int bump_reads{0};
+    std::atomic_int parent_reads{0};
+    std::atomic_int bump_reads{0};
     std::atomic_bool blocking_read_on_gui{false};
-    bool fail_history{false};
+    std::atomic_bool fail_history{false};
     std::shared_ptr<ReadGate> history_gate, parent_gate, bump_gate;
     void blockingRead() { if (QThread::currentThread() == qApp->thread()) blocking_read_on_gui = true; }
     bool external_signer{false};
-    int address_writes{0};
-    int commits{0};
+    std::atomic_int address_writes{0};
+    std::atomic_int commits{0};
     bool busy{false};
     bool snapshot_on_worker{false};
     uint256 tip{1};
