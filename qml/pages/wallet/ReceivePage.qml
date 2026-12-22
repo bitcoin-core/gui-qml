@@ -19,6 +19,7 @@ Page {
     property bool pendingNextAddress: false
     property string pendingAddressType: ""
     property string addressErrorText: ""
+    readonly property bool newAddressesPaused: !!wallet && wallet.newAddressesPaused === true
     readonly property real pageSidePadding: SizeClass.isCompact(width) ? Theme.space.pageCompact : Theme.space.pageRegular
     readonly property real headerContentWidth: Math.max(0, Math.min(660, width - pageSidePadding * 2))
     readonly property alias requestModal: requestModal
@@ -29,7 +30,7 @@ Page {
     padding: 0
 
     function ensureReceivingAddress(next, type) {
-        if (!wallet) return
+        if (!wallet || newAddressesPaused) return
         pendingNextAddress = !!next
         pendingAddressType = type || ""
         if (wallet.ensureReceivingAddress(pendingNextAddress, pendingAddressType)) root.addressErrorText = ""
@@ -113,7 +114,7 @@ Page {
                             subtitleRole: "description"
                             objectNameRole: "objectName"
                             subtitleObjectNameRole: "subtitleObjectName"
-                            model: root.wallet ? root.wallet.availableReceiveAddressTypes().map(function(type) {
+                            model: root.wallet ? root.wallet.availableReceiveAddressTypes.map(function(type) {
                                 return {
                                     id: type.id,
                                     label: type.label,
@@ -124,7 +125,7 @@ Page {
                             }) : []
                             currentValue: root.wallet && root.wallet.receivingAddress
                                 ? root.wallet.receivingAddress.addressType.toLowerCase() : ""
-                            enabled: walletController.initialized
+                            enabled: walletController.initialized && !root.newAddressesPaused
                             onActivated: function(value) {
                                 receiveAddressTypeMenu.close()
                                 root.ensureReceivingAddress(false, value)
@@ -168,6 +169,13 @@ Page {
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignHCenter
                 spacing: 24
+                HistoryRecoveryBanner {
+                    objectName: "receiveHistoryRecoveryBanner"
+                    purpose: HistoryRecoveryBanner.Purpose.Receive
+                    wallet: root.wallet
+                    Layout.fillWidth: true
+                    messageObjectName: "receiveHistoryRecoveryMessage"
+                }
                 PaymentRequestCard {
                     id: card
                     Layout.preferredWidth: 532
@@ -178,7 +186,7 @@ Page {
                     request: root.request
                     addressErrorText: root.addressErrorText
                     clipboard: root.clipboard
-                    enabled: walletController.initialized
+                    enabled: walletController.initialized && !root.newAddressesPaused
                     onRetryAddressRequested: root.ensureReceivingAddress(root.pendingNextAddress, root.pendingAddressType)
                     onCreated: function(requestId) {
                         root.presentedRequest = root.request
@@ -234,6 +242,10 @@ Page {
                 if (root.visible) root.prepareReceivingAddress()
             })
         }
+    }
+    onNewAddressesPausedChanged: {
+        root.addressErrorText = ""
+        if (!newAddressesPaused) Qt.callLater(function() { if (root.visible) root.prepareReceivingAddress() })
     }
     onWalletChanged: {
         root.addressErrorText = ""

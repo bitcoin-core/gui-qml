@@ -892,6 +892,13 @@ PageStack {
                             }
                         }
                     }
+                    HistoryRecoveryBanner {
+                        objectName: "sendHistoryRecoveryBanner"
+                        purpose: HistoryRecoveryBanner.Purpose.Send
+                        wallet: root.wallet
+                        Layout.fillWidth: true
+                        messageObjectName: "sendHistoryRecoveryMessage"
+                    }
                     //: Reminder for wallets that sign on a separate hardware device.
                     CoreText { visible: root.externalSignerWallet; Layout.fillWidth: true; text: qsTr("Have your external signer ready to approve this transaction."); horizontalAlignment: Text.AlignLeft; textStyle: Theme.text.description; color: Theme.color.neutral7 }
                     GridLayout {
@@ -1115,7 +1122,7 @@ PageStack {
                                 objectName: "sendReviewButton"
                                 Layout.fillWidth: true
                                 text: qsTr("Review transaction")
-                                enabled: root.wallet && root.wallet.recipients.allValid && !root.wallet.feeEstimatePending
+                                enabled: root.wallet && !root.wallet.newAddressesPaused && root.wallet.recipients.allValid && !root.wallet.feeEstimatePending
                                     && !root.wallet.sendAmountExhaustsBalance && (!root.wallet.customFeeEnabled || root.wallet.customFeeRateValid)
                                 onClicked: root.confirmTransactionReview()
                             }
