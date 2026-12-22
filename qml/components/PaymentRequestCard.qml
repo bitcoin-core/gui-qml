@@ -27,7 +27,7 @@ Pane {
     property string pendingUpdateId: ""
     readonly property string errorText: amountErrorText || actionErrorText || addressErrorText
     onAmountUnitChanged: {
-        if (amountInput && amountInSatoshis(amountInput.text) >= 0) amountErrorText = ""
+        if (amountInput && displayAmount.parseDisplayToSatoshi(amountInput.text) >= 0) amountErrorText = ""
     }
     readonly property bool saved: !!request && request.id !== ""
     readonly property bool paymentReceived: !!request && request.paymentReceived
@@ -100,12 +100,9 @@ Pane {
     }
     Component.onCompleted: resetFields()
 
-    function amountInSatoshis(text) {
-        return displayAmount.parseDisplayToSatoshi(text)
-    }
     function saveField(name, field) {
         if (!request || saved || !field.modified) return true
-        const value = name === "amount" ? amountInSatoshis(field.text) : field.text
+        const value = name === "amount" ? displayAmount.parseDisplayToSatoshi(field.text) : field.text
         if (name === "amount" && value < 0) {
             amountErrorText = amountUnit === BitcoinAmount.SAT
                 ? qsTr("Enter a whole number of sats, up to 2,100,000,000,000,000.")
@@ -120,7 +117,7 @@ Pane {
     }
     function saveFields() {
         if (saved) {
-            const amount = paymentReceived ? request.amount.satoshi : amountInSatoshis(amountInput.text)
+            const amount = paymentReceived ? request.amount.satoshi : displayAmount.parseDisplayToSatoshi(amountInput.text)
             if (amount < 0) { amountErrorText = qsTr("Enter a valid amount."); return false }
             amountErrorText = ""
             pendingUpdateId = request.id
@@ -530,7 +527,7 @@ Pane {
                         inputMethodHints: Qt.ImhFormattedNumbersOnly
                         maximumLength: 32
                         validator: RegularExpressionValidator { regularExpression: /^0*\d{0,16}([.,]\d{0,8})?$/ }
-                        onTextChanged: if (root.amountInSatoshis(text) >= 0) root.amountErrorText = ""
+                        onTextChanged: if (displayAmount.parseDisplayToSatoshi(text) >= 0) root.amountErrorText = ""
                         onEditingFinished: if (!root.saved) root.saveField("amount", this)
                         unitControl: AmountUnitButton {
                             id: unitButton

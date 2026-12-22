@@ -118,9 +118,6 @@ public:
 
     Q_INVOKABLE bool exportCsv(const QString& path) const;
 
-    // Test hook for deterministic local-midnight rollover verification.
-    void setTodayOverrideForTest(const QDate& date);
-
 Q_SIGNALS:
     void searchTextChanged();
     void dateFilterChanged();
@@ -138,15 +135,15 @@ Q_SIGNALS:
 protected:
     bool filterAcceptsRow(int source_row, const QModelIndex& source_parent) const override;
     bool lessThan(const QModelIndex& left_index, const QModelIndex& right_index) const override;
+    virtual QDate currentDate() const;
+    void refreshRelativeDateFilter();
 
 private:
     bool typeMatches(const QModelIndex& source_index, TypeFilter type) const;
     void updateAvailableMaxAmount();
     void invalidatePendingBalance();
     QString exportTypeLabelForIndex(const QModelIndex& proxy_index) const;
-    QDate currentDate() const;
     void scheduleMidnightRefresh();
-    void refreshRelativeDateFilter();
     bool dateMatches(qint64 timestamp) const;
     QString normalizedExportPath(const QString& path) const;
 
@@ -161,7 +158,6 @@ private:
     QList<QMetaObject::Connection> m_source_connections;
     QDate m_range_start;
     QDate m_range_end;
-    QDate m_today_override;
     QDate m_last_filter_date;
     QTimer m_midnight_timer;
     GroupBy m_group_by{Month};

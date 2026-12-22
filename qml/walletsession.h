@@ -114,8 +114,6 @@ public:
     bool isExternalSignerKeyScheme() const noexcept { return m_is_external_signer_key_scheme; }
     bool initialIsCrypted() const noexcept { return m_initial_is_crypted; }
     bool initialIsLocked() const noexcept { return m_initial_is_locked; }
-    bool canGetAddresses() const noexcept { return m_can_get_addresses; }
-    bool taprootEnabled() const noexcept { return m_taproot_enabled; }
     OutputType defaultAddressType() const noexcept { return m_default_address_type; }
     const std::vector<OutputType>& supportedReceiveAddressTypes() const noexcept { return m_supported_receive_address_types; }
     std::optional<OutputType> configuredAddressType() const noexcept { return m_configured_address_type; }
@@ -152,8 +150,6 @@ private:
     bool m_is_external_signer_key_scheme{false};
     bool m_initial_is_crypted{false};
     bool m_initial_is_locked{false};
-    bool m_can_get_addresses{false};
-    bool m_taproot_enabled{false};
     OutputType m_default_address_type{OutputType::BECH32};
     std::vector<OutputType> m_supported_receive_address_types;
     std::optional<OutputType> m_configured_address_type;

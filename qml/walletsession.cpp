@@ -65,8 +65,8 @@ WalletSession::WalletSession(execution::Executor& pool,
         m_private_keys_disabled = m_wallet->privateKeysDisabled();
         m_initial_is_crypted = m_wallet->isCrypted();
         m_initial_is_locked = m_wallet->isLocked();
-        m_can_get_addresses = m_wallet->canGetAddresses();
-        m_taproot_enabled = m_wallet->taprootEnabled();
+        const bool can_get_addresses = m_wallet->canGetAddresses();
+        const bool taproot_enabled = m_wallet->taprootEnabled();
         m_default_address_type = m_wallet->getDefaultAddressType();
         m_initial_balance = m_wallet->getBalance();
         m_initial_available_balance = m_wallet->getAvailableBalance(wallet::CCoinControl{});
@@ -90,9 +90,9 @@ WalletSession::WalletSession(execution::Executor& pool,
                     m_supported_receive_address_types.push_back(type);
                 }
             }
-        } else if (m_can_get_addresses) {
+        } else if (can_get_addresses) {
             for (const OutputType type : ordered_types) {
-                if (type == OutputType::BECH32M && !m_taproot_enabled) continue;
+                if (type == OutputType::BECH32M && !taproot_enabled) continue;
                 m_supported_receive_address_types.push_back(type);
             }
         }

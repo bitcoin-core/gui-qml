@@ -808,6 +808,15 @@ void ActivityFilterProxyModelTests::searchMatchesSpacedAddresses()
 
 void ActivityFilterProxyModelTests::todayFilterRollsOverPastLocalMidnight()
 {
+    struct ClockProxy final : ActivityFilterProxyModel {
+        QDate today;
+        QDate currentDate() const override { return today; }
+        void advanceTo(const QDate& next) {
+            today = next;
+            refreshRelativeDateFilter();
+        }
+    };
+
     const QDate day1(2026, 6, 10);
     const QDate day2(2026, 6, 11);
     TestActivityModel source;
@@ -815,14 +824,14 @@ void ActivityFilterProxyModelTests::todayFilterRollsOverPastLocalMidnight()
         MakeRow("Day1", Transaction::RecvWithAddress, TimestampForLocalDate(day1)),
         MakeRow("Day2", Transaction::RecvWithAddress, TimestampForLocalDate(day2)),
     });
-    ActivityFilterProxyModel proxy;
+    ClockProxy proxy;
+    proxy.today = day1;
     proxy.setSourceModel(&source);
-    proxy.setTodayOverrideForTest(day1);
     proxy.setDateFilter(ActivityFilterProxyModel::Today);
     QCOMPARE(proxy.rowCount(), 1);
     QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("Day1"));
 
-    proxy.setTodayOverrideForTest(day2);
+    proxy.advanceTo(day2);
     QCOMPARE(proxy.rowCount(), 1);
     QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("Day2"));
 }

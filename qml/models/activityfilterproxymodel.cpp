@@ -509,13 +509,7 @@ QString ActivityFilterProxyModel::exportTypeLabelForIndex(const QModelIndex& pro
 
 QDate ActivityFilterProxyModel::currentDate() const
 {
-    return m_today_override.isValid() ? m_today_override : QDate::currentDate();
-}
-
-void ActivityFilterProxyModel::setTodayOverrideForTest(const QDate& date)
-{
-    m_today_override = date;
-    refreshRelativeDateFilter();
+    return QDate::currentDate();
 }
 
 void ActivityFilterProxyModel::scheduleMidnightRefresh()
