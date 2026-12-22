@@ -60,6 +60,7 @@ private Q_SLOTS:
     void importDescriptorsArrayMarksUndatedEntries();
     void inactiveDescriptorsTakeTheChainFromThePath();
     void changeOnlyImportsAreRejected();
+    void linesCantGiveAPathBothChains();
     void repeatsMustCoverTheEarlierRange();
     void rangesAreBoundedInTotal();
     void malformedJsonIsRejected();
@@ -300,6 +301,19 @@ void ViewOnlyImportTests::changeOnlyImportsAreRejected()
                                            {"desc": "%2", "timestamp": 0, "active": false, "internal": false}])")
                            .arg(Desc("wpkh", "1/*"), Desc("wpkh", "0/*"))};
     QVERIFY(ParseViewOnlyImport(json).error.contains("Only change descriptors are active"));
+}
+
+void ViewOnlyImportTests::linesCantGiveAPathBothChains()
+{
+    // <1;0> makes /1/* receive, so a later /1/* line would make it change and leave no receive path.
+    const ViewOnlyImport swapped{ParseViewOnlyImport(Desc("wpkh", "<1;0>/*") + "\n" + Desc("wpkh", "1/*"))};
+    QVERIFY2(swapped.error.startsWith("Line 2: An earlier line uses this path for receiving"), qPrintable(swapped.error));
+    QCOMPARE(swapped.error_line, 1);
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "<1;0>/*") + "\n" + Desc("wpkh", "0/*")).error.contains("for change"));
+
+    // The same chain again is harmless.
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "<0;1>/*") + "\n" + Desc("wpkh", "1/*")).error.isEmpty());
+    QVERIFY(ParseViewOnlyImport(Desc("wpkh", "0/*") + "\n" + Desc("wpkh", "0/*")).error.isEmpty());
 }
 
 void ViewOnlyImportTests::repeatsMustCoverTheEarlierRange()

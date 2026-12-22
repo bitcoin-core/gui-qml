@@ -325,6 +325,8 @@ ViewOnlyImport ParseLines(const QStringList& lines)
     ViewOnlyImport result;
     result.kind = Kind::Descriptors;
     const qsizetype filled{std::ranges::count_if(lines, [](const QString& line) { return !line.trimmed().isEmpty(); })};
+    // Whether each path is change. A later line for the same path would take it from the other chain.
+    std::map<std::string, bool> path_internal;
     for (qsizetype i = 0; i < lines.size(); ++i) {
         const QString line{lines[i].trimmed()};
         if (line.isEmpty()) continue;
@@ -343,6 +345,17 @@ ViewOnlyImport ParseLines(const QStringList& lines)
         request.active = check.ranged;
         // A multipath descriptor sets receive and change itself.
         if (check.ranged && check.count == 1) request.internal = check.change_chain;
+        for (size_t p = 0; check.ranged && p < check.paths.size(); ++p) {
+            const bool internal{check.count > 1 ? p == 1 : check.change_chain};
+            const auto [it, added]{path_internal.try_emplace(check.paths[p], internal)};
+            if (added || it->second == internal) continue;
+            const QString error{it->second
+                ? QObject::tr("An earlier line uses this path for change, so it can't also be used for receiving.")
+                : QObject::tr("An earlier line uses this path for receiving, so it can't also be used for change.")};
+            ViewOnlyImport failed{Failed(Kind::Descriptors, QObject::tr("Line %1: %2").arg(i + 1).arg(error))};
+            failed.error_line = int(i);
+            return failed;
+        }
         result.undated.push_back(result.requests.size());
         result.requests.push_back(std::move(request));
         result.sources.push_back(check.source);
