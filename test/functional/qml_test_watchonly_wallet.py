@@ -213,7 +213,7 @@ def case_keys_keep_their_address_type(harness):
 
 
 def case_pruned_blocks_are_checked_before_creating(harness):
-    """A date before the pruned blocks is refused before the wallet file exists, so a later date can reuse the name."""
+    """Dates the node has no blocks for are refused before the wallet file exists, so the name can be reused."""
     harness.start_gui(extra_args=["-prune=1", "-fastprune"])
     gui = harness.driver
     port = harness.gui_rpc_port
@@ -221,11 +221,16 @@ def case_pruned_blocks_are_checked_before_creating(harness):
     gui.wait_for_property("walletBadge", "loading", False, timeout_ms=20000)
     rpc_call(port, "createwallet", {"wallet_name": "hot", "load_on_startup": False})
     address = rpc_call(port, "getnewaddress", ["", "bech32"], wallet="hot")
-    rpc_call(port, "setmocktime", [int(time.time()) - 400 * 24 * 60 * 60])
-    rpc_call(port, "generatetoaddress", [700, address])
-    rpc_call(port, "setmocktime", [0])
+    day = 24 * 60 * 60
+    # Three eras, so each prune below moves the oldest stored block into a later one.
+    rpc_call(port, "setmocktime", [int(time.time()) - 400 * day])
+    rpc_call(port, "generatetoaddress", [500, address])
+    rpc_call(port, "setmocktime", [int(time.time()) - 200 * day])
     rpc_call(port, "generatetoaddress", [400, address])
-    assert rpc_call(port, "pruneblockchain", [600]) > 0
+    rpc_call(port, "setmocktime", [0])
+    rpc_call(port, "generatetoaddress", [300, address])
+    last_pruned = rpc_call(port, "pruneblockchain", [300])
+    assert 0 < last_pruned < 500, last_pruned
     listed = rpc_call(port, "listdescriptors", wallet="hot")["descriptors"]
     lines = "\n".join(item["desc"] for item in listed if item["active"] and item["desc"].startswith("wpkh("))
 
@@ -238,18 +243,8 @@ def case_pruned_blocks_are_checked_before_creating(harness):
     gui.wait_for_property("createWalletFormCreateButton", "enabled", True, timeout_ms=5000)
     gui.click("createWalletFormCreateButton")
     gui.wait_for_property("createWalletFormErrorText", "text",
-                          lambda text: "Import them on a node that keeps all blocks" in text, timeout_ms=15000)
+                          lambda text: "Import them on a node that has all blocks" in text, timeout_ms=15000)
     print("  Dated descriptors before the pruned blocks are refused without asking for a date")
-
-    gui.set_text("watchOnlyXpubInput", lines)
-    gui.wait_for_property("watchOnlyBirthDate", "visible", True, timeout_ms=5000)
-    gui.click("watchOnlyBirth_unknown")
-    gui.wait_for_property("createWalletFormCreateButton", "enabled", True, timeout_ms=5000)
-    gui.click("createWalletFormCreateButton")
-    gui.wait_for_property("createWalletFormErrorText", "text", lambda text: "Choose a later date" in text, timeout_ms=15000)
-    names = [entry["name"] for entry in rpc_call(port, "listwalletdir")["wallets"]]
-    assert "watch_pruned" not in names, names
-    print("  Pruned start refused before the wallet was created")
 
     dated = [dict(item, timestamp=0) for item in listed if item["desc"].startswith("wpkh(")]
     undated = [{k: v for k, v in item.items() if k != "timestamp"} for item in listed if not item["desc"].startswith("wpkh(")]
@@ -259,17 +254,33 @@ def case_pruned_blocks_are_checked_before_creating(harness):
     gui.wait_for_property("createWalletFormCreateButton", "enabled", True, timeout_ms=5000)
     gui.click("createWalletFormCreateButton")
     gui.wait_for_property("createWalletFormErrorText", "text",
-                          lambda text: "Import them on a node that keeps all blocks" in text, timeout_ms=15000)
+                          lambda text: "Import them on a node that has all blocks" in text, timeout_ms=15000)
     print("  A later date is not suggested when dated descriptors need the pruned blocks")
 
     gui.set_text("watchOnlyXpubInput", lines)
     gui.wait_for_property("watchOnlyBirthDate", "visible", True, timeout_ms=5000)
-    gui.click("watchOnlyBirth_month")
+    gui.wait_for_property("watchOnlyBirth_kept", "visible", True, timeout_ms=5000)
+    assert gui.get_property("watchOnlyBirth_unknown", "enabled") is False
+    kept_text = gui.get_property("watchOnlyBirth_kept", "text")
+    gui.click("watchOnlyBirth_kept")
+    gui.wait_for_property("createWalletFormCreateButton", "enabled", True, timeout_ms=5000)
+    print("  Only dates with stored blocks can be chosen")
+
+    # The node prunes while the form is open, so the offered date goes stale.
+    last_pruned = rpc_call(port, "pruneblockchain", [850])
+    assert 500 <= last_pruned < 900, last_pruned
+    gui.click("createWalletFormCreateButton")
+    gui.wait_for_property("createWalletFormErrorText", "text", lambda text: "Choose a later date" in text, timeout_ms=15000)
+    names = [entry["name"] for entry in rpc_call(port, "listwalletdir")["wallets"]]
+    assert "watch_pruned" not in names, names
+    gui.wait_for_property("watchOnlyBirth_kept", "text", lambda text: text != kept_text, timeout_ms=5000)
+    print("  A date pruned while the form was open is refused, and the oldest stored date is offered instead")
+
     gui.wait_for_property("createWalletFormCreateButton", "enabled", True, timeout_ms=5000)
     gui.click("createWalletFormCreateButton")
     gui.wait_for_page("walletCreationReadyPage", timeout_ms=30000)
     assert rpc_call(port, "getwalletinfo", wallet="watch_pruned")["private_keys_enabled"] is False
-    print("  A later date reuses the name")
+    print("  The new date reuses the name")
 
 
 def gui_settings_file(harness):

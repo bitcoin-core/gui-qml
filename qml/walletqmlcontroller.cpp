@@ -1029,7 +1029,7 @@ void WalletQmlController::createWatchOnlyWallet(const QString& name, const QStri
         }
         SetPendingImport(path, std::nullopt);
         return QString{};
-    }, [node = &m_node, oldest_dated, chosen_date] {
+    }, [node = &m_node, oldest_dated, chosen_date, guard = QPointer{this}, bridge = m_notification_bridge] {
         // Checked before the wallet file exists, so another date can be tried with the same name.
         wallet::WalletContext* context{node->walletLoader().context()};
         if (!context || !context->chain) return QString{};
@@ -1038,6 +1038,10 @@ void WalletQmlController::createWatchOnlyWallet(const QString& name, const QStri
             return WalletQmlController::tr("This node doesn't have the blocks from when these descriptors were created, so it can't find their older transactions. Import them on a node that has all blocks.");
         }
         if (ScanBlocksMissing(*context->chain, first_stored, chosen_date)) {
+            // The node pruned since the form offered this date, so offer the new oldest one.
+            QMetaObject::invokeMethod(bridge.get(), [guard] {
+                if (guard) guard->refreshImportHistoryStart();
+            }, Qt::QueuedConnection);
             return WalletQmlController::tr("This node doesn't have the blocks from when this wallet was created, so it can't find the older transactions. Choose a later date, or import it on a node that has all blocks.");
         }
         return QString{};
