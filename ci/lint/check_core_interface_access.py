@@ -71,15 +71,15 @@ WALLET_ALLOWED = {
     "qml/models/coinslistmodel.cpp",
     "qml/models/transactionactivitymodel.h",
     "qml/models/transactionactivitymodel.cpp",
-    # Wallet models still being migrated in Phases 5-6:
+    "qml/models/bumptransactionmodel.cpp",
+    "qml/models/signverifymessagemodel.cpp",
+    "qml/models/walletsecuritymodel.cpp",
+    "qml/models/walletbackupmodel.cpp",
+    # Wallet models still being migrated in Phase 6:
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
     "qml/models/walletunlock.h",
     "qml/models/walletunlock.cpp",
-    "qml/models/bumptransactionmodel.h",
-    "qml/models/bumptransactionmodel.cpp",
-    "qml/models/signverifymessagemodel.h",
-    "qml/models/signverifymessagemodel.cpp",
     "qml/models/psbtqmlmodel.h",
     "qml/models/psbtqmlmodel.cpp",
 }

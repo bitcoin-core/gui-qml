@@ -16,7 +16,9 @@
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/signverifymessagemodel.h>
 #include <qml/models/transactionactivitymodel.h>
+#include <qml/models/walletbackupmodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
+#include <qml/models/walletsecuritymodel.h>
 #include <qml/nodesession.h>
 #include <qml/threadpool.h>
 #include <qml/walletsession.h>
@@ -119,6 +121,8 @@ private:
     Q_PROPERTY(bool feeEstimatePending READ feeEstimatePending NOTIFY feeEstimatePendingChanged)
     Q_PROPERTY(int feeEstimateRevision READ feeEstimateRevision NOTIFY feeEstimateRevisionChanged)
     Q_PROPERTY(BumpTransactionModel* bumpModel READ bumpModel CONSTANT)
+    Q_PROPERTY(WalletSecurityModel* security READ security CONSTANT)
+    Q_PROPERTY(WalletBackupModel* backup READ backup CONSTANT)
     Q_PROPERTY(bool isWalletLoaded READ isWalletLoaded NOTIFY walletIsLoadedChanged)
     Q_PROPERTY(int displayUnit READ displayUnit WRITE setDisplayUnit NOTIFY displayUnitChanged)
     Q_PROPERTY(bool isEncrypted READ isEncrypted NOTIFY securityStateChanged)
@@ -161,6 +165,8 @@ public:
     TransactionActivityModel* transactionActivityModel();
     AddressListModel* addressListModel() const { return m_address_list_model; }
     BumpTransactionModel* bumpModel() const { return m_bump_transaction_model; }
+    WalletSecurityModel* security() const { return m_security_model; }
+    WalletBackupModel* backup() const { return m_backup_model; }
     CoinsListModel* coinsListModel() const { return m_coins_list_model; }
     SendRecipientsListModel* sendRecipientList() const { return m_send_recipients; }
     SignVerifyMessageModel* signVerifyMessageModel() const { return m_sign_verify_message_model; }
@@ -277,8 +283,8 @@ public:
     void setWalletLoaded(bool loaded);
     int displayUnit() const { return m_display_unit; }
     void setDisplayUnit(int unit);
-    bool isEncrypted() const { return m_is_encrypted; }
-    bool isLocked() const { return m_is_locked; }
+    bool isEncrypted() const { return m_security_model && m_security_model->isEncrypted(); }
+    bool isLocked() const { return m_security_model && m_security_model->isLocked(); }
     QString keyScheme() const;
     KeyScheme keySchemeKind() const;
     static KeyScheme keySchemeForWallet(interfaces::Wallet& wallet);
@@ -388,6 +394,8 @@ private:
     TransactionActivityModel* m_transaction_activity_model{nullptr};
     AddressListModel* m_address_list_model{nullptr};
     BumpTransactionModel* m_bump_transaction_model{nullptr};
+    WalletSecurityModel* m_security_model{nullptr};
+    WalletBackupModel* m_backup_model{nullptr};
     CoinsListModel* m_coins_list_model{nullptr};
     SendRecipientsListModel* m_send_recipients{nullptr};
     SignVerifyMessageModel* m_sign_verify_message_model{nullptr};
@@ -430,8 +438,6 @@ private:
     bool m_custom_fee_enabled{false};
     bool m_fee_estimate_pending{false};
     bool m_is_wallet_loaded{false};
-    bool m_is_encrypted{false};
-    bool m_is_locked{false};
     QString m_transaction_error;
     bool m_transaction_needs_unlock{false};
     QString m_settings_error;

@@ -846,8 +846,8 @@ void WalletQmlModelTests::encryptWalletUpdatesSecurityState()
     auto model = std::make_unique<WalletQmlModel>(std::move(wallet));
 
     QVERIFY(model->encryptWallet("secret"));
-    QCOMPARE(raw_wallet->encrypt_calls, 1);
-    QVERIFY(model->isEncrypted());
+    QTRY_COMPARE(raw_wallet->encrypt_calls, 1);
+    QTRY_VERIFY(model->isEncrypted());
     QVERIFY(model->isLocked());
     QVERIFY(model->settingsError().isEmpty());
 }
@@ -857,13 +857,13 @@ void WalletQmlModelTests::changeWalletPassphraseForwardsPasswords()
     auto [wallet, model] = MakePasswordWalletModel();
 
     QVERIFY(model->changeWalletPassphrase("secret", "new-secret"));
-    QCOMPARE(wallet->change_passphrase_calls, 1);
+    QTRY_COMPARE(wallet->change_passphrase_calls, 1);
     QCOMPARE(wallet->changed_passphrases.size(), size_t{1});
     QCOMPARE(wallet->changed_passphrases.front().first, std::string("secret"));
     QCOMPARE(wallet->changed_passphrases.front().second, std::string("new-secret"));
 
-    QVERIFY(!model->changeWalletPassphrase("wrong", "new-secret"));
-    QCOMPARE(model->settingsError(), QString("The current wallet password was incorrect."));
+    QVERIFY(model->changeWalletPassphrase("wrong", "new-secret"));
+    QTRY_COMPARE(model->settingsError(), QString("The current wallet password was incorrect."));
 }
 
 void WalletQmlModelTests::backupWalletForwardsPath()
@@ -871,7 +871,7 @@ void WalletQmlModelTests::backupWalletForwardsPath()
     auto [wallet, model] = MakePasswordWalletModel();
 
     QVERIFY(model->backupWallet("/tmp/fake-wallet.bak"));
-    QCOMPARE(wallet->backup_calls, 1);
+    QTRY_COMPARE(wallet->backup_calls, 1);
     QCOMPARE(wallet->last_backup_path, std::string("/tmp/fake-wallet.bak"));
     QVERIFY(model->settingsError().isEmpty());
 }
@@ -3677,11 +3677,11 @@ void WalletQmlModelTests::bumpTransactionOnLockedWalletRequiresPassword()
     auto* bump_model = model->bumpModel();
 
     bump_model->prepareFeeBump(QString::fromStdString(Txid::FromUint256(uint256::ONE).GetHex()), 1);
-    QCOMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
+    QTRY_COMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
 
-    QVERIFY(!bump_model->confirmFeeBump());
+    QVERIFY(bump_model->confirmFeeBump());
+    QTRY_VERIFY(bump_model->needsUnlock());
     QCOMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
-    QVERIFY(bump_model->needsUnlock());
     QCOMPARE(bump_model->errorText(), QString("Enter your wallet password to update this transaction."));
     QCOMPARE(wallet->unlock_calls, 0);
     QCOMPARE(wallet->sign_bump_calls, 0);
@@ -3694,10 +3694,10 @@ void WalletQmlModelTests::bumpTransactionWithPassphraseUnlocksCommitsAndRelocks(
     auto* bump_model = model->bumpModel();
 
     bump_model->prepareFeeBump(QString::fromStdString(Txid::FromUint256(uint256::ONE).GetHex()), 1);
-    QCOMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
+    QTRY_COMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
 
     QVERIFY(bump_model->confirmFeeBumpWithPassphrase(QStringLiteral("secret")));
-    QCOMPARE(bump_model->state(), BumpTransactionModel::Succeeded);
+    QTRY_COMPARE(bump_model->state(), BumpTransactionModel::Succeeded);
     QVERIFY(!bump_model->newTxid().isEmpty());
     QVERIFY(!bump_model->needsUnlock());
     QCOMPARE(wallet->unlock_calls, 1);
@@ -3720,11 +3720,11 @@ void WalletQmlModelTests::bumpTransactionWithWrongPassphraseDoesNotSign()
     auto* bump_model = model->bumpModel();
 
     bump_model->prepareFeeBump(QString::fromStdString(Txid::FromUint256(uint256::ONE).GetHex()), 1);
-    QCOMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
+    QTRY_COMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
 
-    QVERIFY(!bump_model->confirmFeeBumpWithPassphrase(QStringLiteral("wrong")));
+    QVERIFY(bump_model->confirmFeeBumpWithPassphrase(QStringLiteral("wrong")));
+    QTRY_VERIFY(bump_model->needsUnlock());
     QCOMPARE(bump_model->state(), BumpTransactionModel::NeedsConfirmation);
-    QVERIFY(bump_model->needsUnlock());
     QCOMPARE(bump_model->errorText(), QString("The wallet password you entered was incorrect."));
     QCOMPARE(wallet->unlock_calls, 1);
     QCOMPARE(wallet->lock_calls, 0);
@@ -3753,9 +3753,9 @@ void WalletQmlModelTests::signVerifyMessageSignsWithLegacyP2PKHAddress()
 
     QVERIFY(sign_verify->isLegacyP2PKHAddress(VALID_MAINNET_ADDRESS));
     QVERIFY(sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
+    QTRY_COMPARE(sign_verify->signature(), QString("fake-signature"));
     QCOMPARE(wallet->sign_message_calls, 1);
     QCOMPARE(wallet->last_signed_message, std::string("hello"));
-    QCOMPARE(sign_verify->signature(), QString("fake-signature"));
     QVERIFY(sign_verify->signingError().isEmpty());
     QVERIFY(!sign_verify->signingNeedsUnlock());
 }
@@ -3765,15 +3765,15 @@ void WalletQmlModelTests::signVerifyMessageWithPassphraseUnlocksSignsAndRelocks(
     auto [wallet, model] = MakePasswordWalletModel();
     auto* sign_verify = model->signVerifyMessageModel();
 
-    QVERIFY(!sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
-    QVERIFY(sign_verify->signingNeedsUnlock());
+    QVERIFY(sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
+    QTRY_VERIFY(sign_verify->signingNeedsUnlock());
     QCOMPARE(wallet->unlock_calls, 0);
 
     QVERIFY(sign_verify->signMessageWithPassphrase(VALID_MAINNET_ADDRESS, "hello", "secret"));
+    QTRY_COMPARE(sign_verify->signature(), QString("fake-signature"));
     QCOMPARE(wallet->unlock_calls, 1);
     QCOMPARE(wallet->lock_calls, 1);
     QVERIFY(wallet->locked);
-    QCOMPARE(sign_verify->signature(), QString("fake-signature"));
 }
 
 void WalletQmlModelTests::signVerifyMessageSurfacesSigningFailure()
@@ -3786,9 +3786,9 @@ void WalletQmlModelTests::signVerifyMessageSurfacesSigningFailure()
     };
     auto* sign_verify = model->signVerifyMessageModel();
 
-    QVERIFY(!sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
+    QVERIFY(sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
+    QTRY_COMPARE(sign_verify->signingError(), QString("Private key not available"));
     QVERIFY(sign_verify->signature().isEmpty());
-    QCOMPARE(sign_verify->signingError(), QString("Private key not available"));
 }
 
 void WalletQmlModelTests::signVerifyMessageVerifiesValidSignature()
@@ -3817,9 +3817,9 @@ void WalletQmlModelTests::signVerifyMessageSignsEmptyMessage()
     auto* sign_verify = model->signVerifyMessageModel();
 
     QVERIFY(sign_verify->signMessage(VALID_MAINNET_ADDRESS, QString()));
+    QTRY_COMPARE(sign_verify->signature(), QString("fake-signature"));
     QCOMPARE(wallet->sign_message_calls, 1);
     QCOMPARE(wallet->last_signed_message, std::string{});
-    QCOMPARE(sign_verify->signature(), QString("fake-signature"));
     QVERIFY(sign_verify->signingError().isEmpty());
 }
 
@@ -3833,11 +3833,11 @@ void WalletQmlModelTests::signVerifyMessageWrongPassphraseSurfacesErrorAndDoesNo
     };
     auto* sign_verify = model->signVerifyMessageModel();
 
-    QVERIFY(!sign_verify->signMessageWithPassphrase(VALID_MAINNET_ADDRESS, "hello", "wrong"));
+    QVERIFY(sign_verify->signMessageWithPassphrase(VALID_MAINNET_ADDRESS, "hello", "wrong"));
+    QTRY_COMPARE(sign_verify->signingError(), QString("The wallet password you entered was incorrect."));
     QCOMPARE(wallet->unlock_calls, 1);
     QCOMPARE(wallet->lock_calls, 0);
     QCOMPARE(wallet->sign_message_calls, 0);
-    QCOMPARE(sign_verify->signingError(), QString("The wallet password you entered was incorrect."));
     QVERIFY(sign_verify->signature().isEmpty());
 }
 
@@ -3858,7 +3858,7 @@ void WalletQmlModelTests::signVerifyMessageClearResetsState()
     auto* sign_verify = model->signVerifyMessageModel();
 
     QVERIFY(sign_verify->signMessage(VALID_MAINNET_ADDRESS, "hello"));
-    QVERIFY(!sign_verify->signature().isEmpty());
+    QTRY_VERIFY(!sign_verify->signature().isEmpty());
 
     QVERIFY(!sign_verify->signMessage(QString::fromLatin1(NON_P2PKH_ADDRESS), "hello"));
     QVERIFY(!sign_verify->signingError().isEmpty());

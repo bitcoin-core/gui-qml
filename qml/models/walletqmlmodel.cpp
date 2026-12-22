@@ -591,7 +591,16 @@ WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* 
     connect(&m_receive_payment_poll_timer, &QTimer::timeout, this, &WalletQmlModel::pollUnconfirmedReceiveRequestPayments);
     reloadReceiveRequests();
     m_address_list_model = new AddressListModel(this);
-    m_bump_transaction_model = new BumpTransactionModel(m_wallet, this);
+    m_security_model = new WalletSecurityModel(m_session, this);
+    connect(m_security_model, &WalletSecurityModel::securityStateChanged, this, &WalletQmlModel::securityStateChanged);
+    connect(m_security_model, &WalletSecurityModel::errorChanged, this, [this] {
+        if (!m_security_model->error().isEmpty()) setSettingsError(m_security_model->error());
+    });
+    m_backup_model = new WalletBackupModel(m_session, this);
+    connect(m_backup_model, &WalletBackupModel::errorChanged, this, [this] {
+        if (!m_backup_model->error().isEmpty()) setSettingsError(m_backup_model->error());
+    });
+    m_bump_transaction_model = new BumpTransactionModel(m_session, this);
     m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_coins_list_model = new CoinsListModel(this);
     m_send_recipients = new SendRecipientsListModel(this);
@@ -599,7 +608,7 @@ WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* 
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
     connect(m_send_recipients, &SendRecipientsListModel::validationChanged,
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
-    m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet, this);
+    m_sign_verify_message_model = new SignVerifyMessageModel(m_session, this);
     m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
@@ -624,7 +633,16 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
     connect(&m_receive_payment_poll_timer, &QTimer::timeout, this, &WalletQmlModel::pollUnconfirmedReceiveRequestPayments);
     reloadReceiveRequests();
     m_address_list_model = new AddressListModel(this);
-    m_bump_transaction_model = new BumpTransactionModel(m_wallet, this);
+    m_security_model = new WalletSecurityModel(m_session, this);
+    connect(m_security_model, &WalletSecurityModel::securityStateChanged, this, &WalletQmlModel::securityStateChanged);
+    connect(m_security_model, &WalletSecurityModel::errorChanged, this, [this] {
+        if (!m_security_model->error().isEmpty()) setSettingsError(m_security_model->error());
+    });
+    m_backup_model = new WalletBackupModel(m_session, this);
+    connect(m_backup_model, &WalletBackupModel::errorChanged, this, [this] {
+        if (!m_backup_model->error().isEmpty()) setSettingsError(m_backup_model->error());
+    });
+    m_bump_transaction_model = new BumpTransactionModel(m_session, this);
     m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_coins_list_model = new CoinsListModel(this);
     m_send_recipients = new SendRecipientsListModel(this);
@@ -632,7 +650,7 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
     connect(m_send_recipients, &SendRecipientsListModel::validationChanged,
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
-    m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet, this);
+    m_sign_verify_message_model = new SignVerifyMessageModel(m_session, this);
     m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
@@ -649,6 +667,9 @@ WalletQmlModel::WalletQmlModel(interfaces::Node* node, QObject* parent)
     , m_node(node)
 {
     m_address_list_model = new AddressListModel(this);
+    m_security_model = new WalletSecurityModel(nullptr, this);
+    connect(m_security_model, &WalletSecurityModel::securityStateChanged, this, &WalletQmlModel::securityStateChanged);
+    m_backup_model = new WalletBackupModel(nullptr, this);
     m_bump_transaction_model = new BumpTransactionModel(nullptr, this);
     m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_coins_list_model = new CoinsListModel(this);
@@ -787,9 +808,11 @@ void WalletQmlModel::beginShutdown(bool remove_wallet)
         std::move(m_handler_status_changed), std::move(m_handler_address_list_changed),
         std::move(m_handler_transaction_changed), std::move(m_handler_unload));
     if (m_bump_transaction_model) m_bump_transaction_model->detachWallet();
+    if (m_security_model) m_security_model->stop();
+    if (m_backup_model) m_backup_model->stop();
     if (m_imported_psbt_model) m_imported_psbt_model->detachWallet();
     m_wallet = nullptr;
-    m_sign_verify_message_model->setWallet(nullptr);
+    m_sign_verify_message_model->detachWallet();
     m_sign_verify_message_model->setSecurityStateChangedFn({});
     if (m_session) {
         auto session = m_session;
@@ -1105,7 +1128,7 @@ bool WalletQmlModel::canManagePassphrase() const
 bool WalletQmlModel::encryptWallet(const QString& passphrase)
 {
     clearSettingsError();
-    if (!m_wallet) {
+    if (!m_session || !m_security_model) {
         setSettingsError(tr("No wallet is selected."));
         return false;
     }
@@ -1117,23 +1140,13 @@ bool WalletQmlModel::encryptWallet(const QString& passphrase)
         setSettingsError(tr("Enter a new wallet password."));
         return false;
     }
-
-    SecureString secure_passphrase{QmlUtil::SecureStringFromQString(passphrase)};
-    const bool encrypted{m_wallet->encryptWallet(secure_passphrase)};
-    QmlUtil::ClearSecureString(secure_passphrase);
-    if (!encrypted) {
-        setSettingsError(tr("The wallet password could not be set."));
-        return false;
-    }
-
-    refreshSecurityState();
-    return true;
+    return m_security_model->encryptWallet(passphrase);
 }
 
 bool WalletQmlModel::changeWalletPassphrase(const QString& old_passphrase, const QString& new_passphrase)
 {
     clearSettingsError();
-    if (!m_wallet) {
+    if (!m_session || !m_security_model) {
         setSettingsError(tr("No wallet is selected."));
         return false;
     }
@@ -1149,25 +1162,13 @@ bool WalletQmlModel::changeWalletPassphrase(const QString& old_passphrase, const
         setSettingsError(tr("Enter a new wallet password."));
         return false;
     }
-
-    SecureString secure_old_passphrase{QmlUtil::SecureStringFromQString(old_passphrase)};
-    SecureString secure_new_passphrase{QmlUtil::SecureStringFromQString(new_passphrase)};
-    const bool changed{m_wallet->changeWalletPassphrase(secure_old_passphrase, secure_new_passphrase)};
-    QmlUtil::ClearSecureString(secure_old_passphrase);
-    QmlUtil::ClearSecureString(secure_new_passphrase);
-    if (!changed) {
-        setSettingsError(tr("The current wallet password was incorrect."));
-        return false;
-    }
-
-    refreshSecurityState();
-    return true;
+    return m_security_model->changeWalletPassphrase(old_passphrase, new_passphrase);
 }
 
 bool WalletQmlModel::backupWallet(const QString& path)
 {
     clearSettingsError();
-    if (!m_wallet) {
+    if (!m_session || !m_backup_model) {
         setSettingsError(tr("No wallet is selected."));
         return false;
     }
@@ -1179,13 +1180,7 @@ bool WalletQmlModel::backupWallet(const QString& path)
         setSettingsError(tr("Choose a location for the wallet backup."));
         return false;
     }
-
-    if (!m_wallet->backupWallet(path.toStdString())) {
-        setSettingsError(tr("The wallet could not be backed up."));
-        return false;
-    }
-
-    return true;
+    return m_backup_model->backupWallet(path);
 }
 
 void WalletQmlModel::clearSettingsError()
@@ -3376,13 +3371,7 @@ void WalletQmlModel::unsubscribeFromWalletSignals()
 
 void WalletQmlModel::refreshSecurityState()
 {
-    const bool encrypted = m_wallet ? m_wallet->isCrypted() : false;
-    const bool locked = m_wallet ? m_wallet->isLocked() : false;
-    if (m_is_encrypted != encrypted || m_is_locked != locked) {
-        m_is_encrypted = encrypted;
-        m_is_locked = locked;
-        Q_EMIT securityStateChanged();
-    }
+    if (m_security_model) m_security_model->refreshState();
 }
 
 bool WalletQmlModel::unlockForAction(std::optional<SecureString>& passphrase, bool& relock)
