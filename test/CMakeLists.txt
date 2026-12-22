@@ -23,6 +23,7 @@ set_tests_properties(bitcoinqml_bootstrap_tests PROPERTIES TIMEOUT 30)
 add_executable(bitcoinqml_unit_tests
   test_unit_tests_main.cpp
   test_asynctask.cpp
+  test_backupio.cpp
   test_bitcoinaddress.cpp
   test_blockclockdial.cpp
   test_blockclockhistory.cpp
@@ -59,6 +60,7 @@ add_executable(bitcoinqml_unit_tests
   test_walletlistmodel.cpp
   test_bumptransactionmodel.cpp
   test_walletqmlcontroller.cpp
+  test_walletbackupmodel.cpp
   test_walletsession.cpp
   test_display_settings.cpp
   test_addresslistmodel.cpp

@@ -5,6 +5,7 @@
 #include <qml/walletqmlcontroller.h>
 
 #include <qml/guithread.h>
+#include <qml/models/walletbackupmodel.h>
 #include <qml/models/walletqmlmodel.h>
 #include <qml/util.h>
 #include <qml/walletsession.h>
@@ -29,6 +30,7 @@
 #include <utility>
 
 #include <QDir>
+#include <QDirIterator>
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QMetaObject>
@@ -418,6 +420,9 @@ void WalletQmlController::checkShutdownFinished()
 
 void WalletQmlController::registerWalletModel(WalletQmlModel* wallet_model)
 {
+    if (wallet_model && wallet_model->backup()) {
+        wallet_model->backup()->setFileGuard(m_backup_file_guard);
+    }
     connect(wallet_model, &WalletQmlModel::walletUnloaded, this, [this, wallet_model]() {
         removeWalletModel(wallet_model);
     }, Qt::QueuedConnection);
@@ -1166,6 +1171,19 @@ void WalletQmlController::initialize()
             }
         });
     });
+
+    const QString wallet_dir = QString::fromStdString(node.walletLoader().getWalletDir());
+    if (!wallet_dir.isEmpty()) {
+        m_backup_file_guard->wallet_files = [wallet_dir]() {
+            std::vector<std::string> files;
+            QDirIterator it(wallet_dir, {QStringLiteral("wallet.dat")}, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                const auto bytes = it.next().toUtf8();
+                files.emplace_back(bytes.constData(), static_cast<size_t>(bytes.size()));
+            }
+            return files;
+        };
+    }
 
     auto wallets = node.walletLoader().getWallets();
     QStringList loaded_wallet_names;

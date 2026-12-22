@@ -6,6 +6,7 @@
 #define BITCOIN_QML_WALLETQMLCONTROLLER_H
 
 #include <qml/asynctask.h>
+#include <qml/models/backupio.h>
 #include <qml/models/preferencesstore.h>
 #include <qml/models/walletlistmodel.h>
 #include <qml/models/walletqmlmodel.h>
@@ -214,6 +215,7 @@ private:
     std::vector<WalletQmlModel*> m_wallets;
     std::unique_ptr<interfaces::Handler> m_handler_load_wallet;
     std::shared_ptr<WalletLoadNotifications> m_load_notifications;
+    std::shared_ptr<backup::FileGuard> m_backup_file_guard{std::make_shared<backup::FileGuard>()};
     bool m_is_wallet_loaded{false};
     bool m_no_wallets_found{false};
     bool m_wallet_load_in_progress{false};

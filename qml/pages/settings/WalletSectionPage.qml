@@ -57,7 +57,7 @@ SettingsPage {
         root.errorText = ""
         root.wallet.clearSettingsError()
         if (backupAutomationPath.text.length > 0) {
-            const automatedPath = root.resolvedBackupPath(backupAutomationPath.text)
+            const automatedPath = backupAutomationPath.text
             backupAutomationPath.text = ""
             if (!root.wallet.backupWallet(automatedPath)) root.errorText = root.wallet.settingsError
             return
@@ -79,11 +79,33 @@ SettingsPage {
             const wallet = targetWallet
             targetWallet = null
             if (!wallet || wallet !== root.wallet || backupDialog.selectedFile.toString().length === 0) return
-            const normalized = root.resolvedBackupPath(backupDialog.selectedFile.toString())
-            if (!wallet.backupWallet(normalized)) root.errorText = wallet.settingsError
+            if (!wallet.backupWallet(backupDialog.selectedFile.toString())) root.errorText = wallet.settingsError
             else root.errorText = ""
         }
         onRejected: targetWallet = null
+    }
+
+    AlertPopup {
+        id: backupOverwritePopup
+        objectName: "walletBackupOverwritePopup"
+        tone: AlertPopup.Warning
+        title: qsTr("Replace existing file?")
+        message: root.wallet && root.wallet.backup
+            ? qsTr("The backup file %1 already exists. Do you want to replace it?").arg(root.wallet.backup.pendingOverwritePath)
+            : ""
+        visible: root.wallet !== null && root.wallet.backup !== null && root.wallet.backup.overwriteConfirmationPending
+        AlertAction {
+            objectName: "walletBackupOverwriteCancelButton"
+            text: qsTr("Cancel")
+            role: AlertAction.Cancel
+            onTriggered: if (root.wallet && root.wallet.backup) root.wallet.backup.cancelOverwrite()
+        }
+        AlertAction {
+            objectName: "walletBackupOverwriteConfirmButton"
+            text: qsTr("Replace")
+            role: AlertAction.Destructive
+            onTriggered: if (root.wallet && root.wallet.backup) root.wallet.backup.confirmOverwrite()
+        }
     }
 
     TextField {
