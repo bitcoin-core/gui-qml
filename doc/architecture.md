@@ -17,10 +17,10 @@ All Bitcoin Core interface calls (`interfaces::Node`, `interfaces::Chain`, `inte
 
 ## Sole-Owner Gateways
 
-QML models do not own raw `interfaces::Node&`, `interfaces::Chain&`, `interfaces::Wallet*`, or direct `QSettings` handles:
+QML models do not own raw `interfaces::Node&`, `interfaces::Chain&`, `interfaces::Wallet*`, `interfaces::WalletLoader*`, or direct `QSettings` handles:
 
-- **`NodeSession`** (`qml/nodesession.{h,cpp}`): Owns serialized `nodeStrand`, `settingsStrand`, and `rpcStrand` plus direct `postUrgent()` on the elastic pool for shutdown/stop. Disconnects registered Core notification handlers off-GUI during `close()`.
-- **`WalletSession`** (`qml/walletsession.{h,cpp}`): Sole owner of one open `std::unique_ptr<interfaces::Wallet>`. Serializes all Core wallet access on `coreStrand` and disk/file I/O on `ioStrand`. During `close(remove_wallet, on_closed)`, disconnects registered handlers, optionally calls `wallet->remove()`, and destroys `interfaces::Wallet` on `coreStrand` before notifying the GUI thread.
+- **`NodeSession`** (`qml/nodesession.{h,cpp}`): Sole owner of `interfaces::Node&` access for QML models. Owns the serialized `nodeStrand` for node queries/mutations and direct `postUrgent()` on the elastic pool for shutdown/stop. Disconnects registered Core notification handlers off-GUI during `close()`.
+- **`WalletSession`** (`qml/walletsession.{h,cpp}`): Sole owner of one open `std::unique_ptr<interfaces::Wallet>`. Serializes all Core wallet access FIFO on `coreStrand` and caches immutable startup capabilities off-GUI at creation time. During `close(remove_wallet, on_closed)`, disconnects registered handlers, optionally calls `wallet->remove()`, and destroys `interfaces::Wallet` on `coreStrand` before notifying the GUI thread.
 - **`PreferencesStore`** (`qml/models/preferencesstore.{h,cpp}`): Dedicated FIFO `Strand` serializing all `QSettings` reads and writes off the GUI thread.
 
-Static ownership rules are enforced by `ci/lint/check_core_interface_access.py`.
+Static ownership rules (including prohibiting raw Core interface member fields outside gateways and prohibiting transitional bridges) are enforced by `ci/lint/check_core_interface_access.py`.

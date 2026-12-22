@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 QML_DIR = ROOT / "qml"
 
-# Sole owners allowed to hold or invoke interfaces::Node / interfaces::Chain.
+# Files allowed to reference interfaces::Node / interfaces::Chain in strand callbacks or startup helpers.
 NODE_ALLOWED = {
     "qml/bitcoin.cpp",
     "qml/bitcoinqmlapplication.h",
@@ -20,11 +20,7 @@ NODE_ALLOWED = {
     "qml/models/core_settings_model.h",
     "qml/nodesession.h",
     "qml/nodesession.cpp",
-    "qml/initexecutor.cpp",
-    "qml/models/nodemodel.cpp",
     "qml/models/networktraffictower.cpp",
-    "qml/models/peerlistmodel.cpp",
-    "qml/models/banlistmodel.cpp",
     "qml/models/rpcconsolemodel.cpp",
     "qml/models/rpccommandexecutor.h",
     "qml/models/rpccommandexecutor.cpp",
@@ -32,32 +28,24 @@ NODE_ALLOWED = {
     "qml/models/options_model.cpp",
     "qml/models/blockclockhistory.h",
     "qml/models/blockclockhistory.cpp",
-    # Wallet files with transitional Core access:
-    "qml/walletqmlcontroller.h",
-    "qml/walletqmlcontroller.cpp",
-    "qml/models/walletlistmodel.h",
-    "qml/models/walletlistmodel.cpp",
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
     "qml/models/psbtqmlmodel.cpp",
 }
 
-# Sole owners allowed to include <QSettings> or construct QSettings directly.
+# Files allowed to include <QSettings> or construct QSettings directly (startup / migration / PreferencesStore).
 QSETTINGS_ALLOWED = {
     "qml/bitcoin.cpp",
     "qml/datadir.cpp",
     "qml/globalsettings.h",
-    "qml/globalsettings.cpp",
     "qml/guiargs.cpp",
     "qml/legacy_settings_migration.cpp",
     "qml/models/preferencesstore.h",
     "qml/models/preferencesstore.cpp",
     "qml/models/settings_keys.h",
-    "qml/models/options_model.cpp",
-    "qml/models/desktopwindowbehaviormodel.cpp",
 }
 
-# Sole owners allowed to hold or invoke interfaces::Wallet.
+# Files allowed to reference interfaces::Wallet in strand callbacks or core-strand helpers.
 WALLET_ALLOWED = {
     "qml/walletsession.h",
     "qml/walletsession.cpp",
@@ -68,21 +56,31 @@ WALLET_ALLOWED = {
     "qml/models/coinslistmodel.cpp",
     "qml/models/transactionactivitymodel.h",
     "qml/models/transactionactivitymodel.cpp",
-    "qml/models/bumptransactionmodel.cpp",
-    "qml/models/signverifymessagemodel.cpp",
-    "qml/models/walletsecuritymodel.cpp",
-    "qml/models/walletbackupmodel.cpp",
     "qml/models/psbtqmlmodel.cpp",
-    # Transitional Core access in WalletQmlModel:
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
     "qml/models/walletunlock.h",
     "qml/models/walletunlock.cpp",
 }
 
+# Only sole-owner gateways, the startup application bootstrap, and the stack-scoped
+# core-strand relock guard may hold interfaces::Node / Chain / Wallet / WalletLoader members.
+RAW_INTERFACE_MEMBER_ALLOWED = {
+    "qml/bitcoinqmlapplication.h",
+    "qml/nodesession.h",
+    "qml/walletsession.h",
+    "qml/models/walletunlock.h",
+}
+
 NODE_MEMBER_RE = re.compile(r"\binterfaces::(?:Node|Chain)\s*[&*]")
 WALLET_MEMBER_RE = re.compile(r"\binterfaces::Wallet\s*[&*]")
-QSETTINGS_RE = re.compile(r"#include\s*<QSettings>|\bQSettings\s*(?!&)")
+QSETTINGS_RE = re.compile(r"#include\s*<QSettings>|\bQSettings\s*(?!&|::)")
+RAW_INTERFACE_MEMBER_RE = re.compile(
+    r"^\s*(?:std::unique_ptr<\s*interfaces::(?:Wallet|Node|Chain|WalletLoader)\s*>|"
+    r"interfaces::(?:Wallet|Node|Chain|WalletLoader)\s*[*&])\s+m_",
+    re.MULTILINE,
+)
+TRANSITIONAL_WALLET_RE = re.compile(r"\btransitionalWallet\b")
 
 
 def main() -> int:
@@ -98,6 +96,20 @@ def main() -> int:
             errors.append(f"{rel}: direct interfaces::Wallet reference outside WalletSession")
         if rel not in QSETTINGS_ALLOWED and QSETTINGS_RE.search(text):
             errors.append(f"{rel}: direct QSettings usage outside PreferencesStore")
+        if rel not in RAW_INTERFACE_MEMBER_ALLOWED and RAW_INTERFACE_MEMBER_RE.search(text):
+            errors.append(f"{rel}: raw Core interface member field outside sole-owner gateways")
+        if TRANSITIONAL_WALLET_RE.search(text):
+            errors.append(f"{rel}: forbidden transitionalWallet reference")
+
+    test_dir = ROOT / "test"
+    if test_dir.exists():
+        for path in sorted(test_dir.rglob("*")):
+            if path.suffix not in {".h", ".cpp", ".qml"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            if TRANSITIONAL_WALLET_RE.search(text):
+                rel = path.relative_to(ROOT).as_posix()
+                errors.append(f"{rel}: forbidden transitionalWallet reference")
 
     if errors:
         print("Core interface ownership check failed:", file=sys.stderr)
