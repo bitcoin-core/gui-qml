@@ -37,7 +37,7 @@ add_executable(bitcoinqml_unit_tests
   test_peerlistmodel.cpp
   test_peerstatsutil.cpp
   test_psbtqmlmodel.cpp
-  test_sortedlistdiff.cpp
+  test_listdiff.cpp
   test_strand.cpp
   test_threadpool.cpp
   test_walletqmlmodel.cpp

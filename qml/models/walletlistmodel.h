@@ -21,6 +21,8 @@
 #include <optional>
 #include <vector>
 
+namespace listdiff { struct ModelAccess; }
+
 class WalletListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -67,6 +69,7 @@ public Q_SLOTS:
     void refreshDisplayNames();
 
 private:
+    friend struct listdiff::ModelAccess;
     struct Item {
         QString name;
         QString format;

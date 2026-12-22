@@ -19,6 +19,8 @@
 
 class WalletQmlModel;
 
+namespace listdiff { struct ModelAccess; }
+
 class AddressListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -75,6 +77,7 @@ Q_SIGNALS:
     void countChanged();
 
 private:
+    friend struct listdiff::ModelAccess;
     struct AddressEntry {
         QString address;
         QString label;

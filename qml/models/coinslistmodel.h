@@ -20,6 +20,8 @@
 
 class WalletQmlModel;
 
+namespace listdiff { struct ModelAccess; }
+
 class CoinsListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -93,6 +95,7 @@ Q_SIGNALS:
     void coinCountChanged();
     void viewChanged();
 private:
+    friend struct listdiff::ModelAccess;
     struct Coin {
         COutPoint outpoint;
         QString address;

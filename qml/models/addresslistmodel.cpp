@@ -10,7 +10,7 @@
 #include <qml/bitcoinunits.h>
 #include <qml/guithread.h>
 #include <qml/models/bitcoinaddress.h>
-#include <qml/models/sortedlistdiff.h>
+#include <qml/models/listdiff.h>
 #include <qml/models/walletqmlmodel.h>
 #include <script/solver.h>
 #include <wallet/types.h>
@@ -259,43 +259,10 @@ void AddressListModel::rebuildVisible()
     }
 
     const int previous_count = static_cast<int>(m_entries.size());
-    struct Hooks {
-        AddressListModel* self;
-        bool exists() const { return true; }
-        bool alive() const { return true; }
-        void beginInsert(int first, int last) { self->beginInsertRows({}, first, last); }
-        void endInsert() { self->endInsertRows(); }
-        void beginRemove(int first, int last) { self->beginRemoveRows({}, first, last); }
-        void endRemove() { self->endRemoveRows(); }
-        void emitChanged(int first, int last)
-        {
-            Q_EMIT self->dataChanged(self->index(first, 0), self->index(last, 0));
-        }
-        bool reorder(const std::function<void()>& apply, const std::vector<int>& old_to_new)
-        {
-            Q_EMIT self->layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
-            const auto persistent = self->persistentIndexList();
-            QModelIndexList updated;
-            updated.reserve(persistent.size());
-            for (const auto& idx : persistent) {
-                const int old_row = idx.row();
-                const int new_row = (old_row >= 0 && static_cast<size_t>(old_row) < old_to_new.size())
-                    ? old_to_new[static_cast<size_t>(old_row)]
-                    : -1;
-                updated.push_back(new_row >= 0 ? self->index(new_row, idx.column()) : QModelIndex{});
-            }
-            apply();
-            self->changePersistentIndexList(persistent, updated);
-            Q_EMIT self->layoutChanged({}, QAbstractItemModel::VerticalSortHint);
-            return true;
-        }
-    };
-
-    listdiff::ApplyKeyed(
-        m_entries, std::move(next),
+    listdiff::SyncRows(
+        *this, m_entries, std::move(next),
         [](const AddressEntry& entry) -> const QString& { return entry.address; },
-        [](const AddressEntry& a, const AddressEntry& b) { return a == b; },
-        Hooks{this});
+        [](const AddressEntry& a, const AddressEntry& b) { return a == b; });
     if (previous_count != static_cast<int>(m_entries.size())) {
         Q_EMIT countChanged();
     }

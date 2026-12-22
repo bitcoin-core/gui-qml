@@ -13,7 +13,7 @@ All Bitcoin Core interface calls (`interfaces::Node`, `interfaces::Chain`, `inte
   - `SingleFlightPolicy::Coalesce`: Backend notification refreshes (node status, peers, bans, balance, addresses, coins, wallet list).
   Discarded results from `cancel()` or `stop()` are destroyed on the worker thread so heavy or Core-owning values never tear down on the GUI thread.
 - **`guithread::PostToGui`** (`qml/guithread.h`): Single shared `QCoreApplication::instance()` bridge (no per-task `QObject` allocations) plus `DropOffGui(Executor&, T)` for off-GUI destruction.
-- **`listdiff::ApplyKeyed`** (`qml/models/sortedlistdiff.h`): Incremental `QAbstractItemModel` diffing (`beginInsertRows`/`beginRemoveRows`/`layoutChanged` + `changePersistentIndexList`) replacing full `beginResetModel()` resets.
+- **`listdiff::SyncRows`** (`qml/models/listdiff.h`): Incremental `QAbstractListModel` diffing (`beginInsertRows`/`beginRemoveRows`/`layoutChanged` + `changePersistentIndexList`/`dataChanged`) replacing full `beginResetModel()` resets.
 
 ## Sole-Owner Gateways
 

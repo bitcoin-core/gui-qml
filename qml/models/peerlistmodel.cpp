@@ -5,7 +5,7 @@
 #include <qml/models/peerlistmodel.h>
 
 #include <interfaces/node.h>
-#include <qml/models/sortedlistdiff.h>
+#include <qml/models/listdiff.h>
 #include <qml/peerstatsutil.h>
 
 #include <QTimer>
@@ -151,41 +151,9 @@ void PeerListModel::refresh()
 
 void PeerListModel::applyPeers(std::vector<CNodeCombinedStats> next)
 {
-    struct Hooks {
-        PeerListModel* self;
-        bool exists() const { return true; }
-        bool alive() const { return true; }
-        void beginInsert(int first, int last) { self->beginInsertRows({}, first, last); }
-        void endInsert() { self->endInsertRows(); }
-        void beginRemove(int first, int last) { self->beginRemoveRows({}, first, last); }
-        void endRemove() { self->endRemoveRows(); }
-        void emitChanged(int first, int last)
-        {
-            Q_EMIT self->dataChanged(self->index(first, 0), self->index(last, 0));
-        }
-        bool reorder(const std::function<void()>& apply, const std::vector<int>& old_to_new)
-        {
-            Q_EMIT self->layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
-            const auto persistent = self->persistentIndexList();
-            QModelIndexList updated;
-            updated.reserve(persistent.size());
-            for (const auto& idx : persistent) {
-                const int old_row = idx.row();
-                const int new_row = (old_row >= 0 && static_cast<size_t>(old_row) < old_to_new.size())
-                    ? old_to_new[static_cast<size_t>(old_row)]
-                    : -1;
-                updated.push_back(new_row >= 0 ? self->index(new_row, idx.column()) : QModelIndex{});
-            }
-            apply();
-            self->changePersistentIndexList(persistent, updated);
-            Q_EMIT self->layoutChanged({}, QAbstractItemModel::VerticalSortHint);
-            return true;
-        }
-    };
     // Always treat surviving peers as updated so dynamic age/traffic/ping roles refresh.
-    listdiff::ApplyKeyed(
-        m_peers_data, std::move(next),
+    listdiff::SyncRows(
+        *this, m_peers_data, std::move(next),
         [](const CNodeCombinedStats& s) { return s.nodeStats.nodeid; },
-        [](const CNodeCombinedStats&, const CNodeCombinedStats&) { return false; },
-        Hooks{this});
+        [](const CNodeCombinedStats&, const CNodeCombinedStats&) { return false; });
 }

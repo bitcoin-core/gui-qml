@@ -4,7 +4,7 @@
 #include <qml/models/coinslistmodel.h>
 #include <qml/bitcoinamount.h>
 #include <qml/guithread.h>
-#include <qml/models/sortedlistdiff.h>
+#include <qml/models/listdiff.h>
 #include <qml/models/walletqmlmodel.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
@@ -147,43 +147,10 @@ void CoinsListModel::rebuildView()
         return cmp == 0 ? x.outpoint < y.outpoint : m_descending ? cmp > 0 : cmp < 0;
     });
 
-    struct Hooks {
-        CoinsListModel* self;
-        bool exists() const { return true; }
-        bool alive() const { return true; }
-        void beginInsert(int first, int last) { self->beginInsertRows({}, first, last); }
-        void endInsert() { self->endInsertRows(); }
-        void beginRemove(int first, int last) { self->beginRemoveRows({}, first, last); }
-        void endRemove() { self->endRemoveRows(); }
-        void emitChanged(int first, int last)
-        {
-            Q_EMIT self->dataChanged(self->index(first, 0), self->index(last, 0));
-        }
-        bool reorder(const std::function<void()>& apply, const std::vector<int>& old_to_new)
-        {
-            Q_EMIT self->layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
-            const auto persistent = self->persistentIndexList();
-            QModelIndexList updated;
-            updated.reserve(persistent.size());
-            for (const auto& idx : persistent) {
-                const int old_row = idx.row();
-                const int new_row = (old_row >= 0 && static_cast<size_t>(old_row) < old_to_new.size())
-                    ? old_to_new[static_cast<size_t>(old_row)]
-                    : -1;
-                updated.push_back(new_row >= 0 ? self->index(new_row, idx.column()) : QModelIndex{});
-            }
-            apply();
-            self->changePersistentIndexList(persistent, updated);
-            Q_EMIT self->layoutChanged({}, QAbstractItemModel::VerticalSortHint);
-            return true;
-        }
-    };
-
-    listdiff::ApplyKeyed(
-        m_visible, std::move(next),
+    listdiff::SyncRows(
+        *this, m_visible, std::move(next),
         [](const Coin& coin) -> QString { return coin.id(); },
-        [](const Coin& a, const Coin& b) { return a == b; },
-        Hooks{this});
+        [](const Coin& a, const Coin& b) { return a == b; });
     if (!m_visible.empty()) {
         Q_EMIT dataChanged(index(0), index(rowCount() - 1), {GroupRole, GroupFirstRole, GroupLastRole});
     }

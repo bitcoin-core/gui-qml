@@ -28,6 +28,8 @@ struct CNodeCombinedStats {
 };
 Q_DECLARE_METATYPE(const CNodeCombinedStats*)
 
+namespace listdiff { struct ModelAccess; }
+
 class PeerListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -67,6 +69,7 @@ public Q_SLOTS:
     void refresh();
 
 private:
+    friend struct listdiff::ModelAccess;
     void applyPeers(std::vector<CNodeCombinedStats> next);
 
     std::vector<CNodeCombinedStats> m_peers_data{};

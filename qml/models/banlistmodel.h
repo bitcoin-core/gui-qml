@@ -20,6 +20,8 @@ struct BanListEntry
     CBanEntry ban_entry;
 };
 
+namespace listdiff { struct ModelAccess; }
+
 class BanListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -52,6 +54,7 @@ Q_SIGNALS:
     void unbanFinished(bool success);
 
 private:
+    friend struct listdiff::ModelAccess;
     void applyBanList(std::vector<BanListEntry> next);
 
     NodeSession& m_session;
