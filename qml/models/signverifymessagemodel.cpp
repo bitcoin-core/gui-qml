@@ -77,15 +77,16 @@ bool SignVerifyMessageModel::signMessageWithPassphrase(const QString& address, c
 bool SignVerifyMessageModel::signMessageInternal(const QString& address, const QString& message, const std::optional<QString>& passphrase)
 {
     clearSigningStatus();
-    setSignature(QString());
 
     if (!m_session || !m_sign_task) {
+        setSignature(QString());
         setSigningStatus(tr("No wallet is selected."));
         Q_EMIT signingFinished(false);
         return false;
     }
     const auto pkhash{LegacyP2PKHFromAddress(address)};
     if (!pkhash) {
+        setSignature(QString());
         setSigningStatus(tr("Enter a legacy P2PKH bitcoin address."));
         Q_EMIT signingFinished(false);
         return false;

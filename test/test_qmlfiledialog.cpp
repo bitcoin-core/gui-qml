@@ -36,6 +36,8 @@ private Q_SLOTS:
     void onlyDirectoryModeShowsHiddenEntries();
     void propertiesReachTheDialog();
     void acceptedCarriesTheSelectedFile();
+    void chooserAdmissionRejectsOverlapAndReentry();
+    void cancellingChooserReleasesAdmission();
 };
 
 void QmlFileDialogTests::saveModeAsksToSaveNotToOpen()
@@ -150,6 +152,44 @@ void QmlFileDialogTests::acceptedCarriesTheSelectedFile()
     QCOMPARE(selected_on_accept, expected);
     QCOMPARE(chooser.selectedFile(), expected);
     QVERIFY(!chooser.isVisible());
+}
+
+void QmlFileDialogTests::chooserAdmissionRejectsOverlapAndReentry()
+{
+    QmlFileDialog first;
+    QmlFileDialog second;
+    first.setFileMode(QmlFileDialog::OpenFile);
+    second.setFileMode(QmlFileDialog::SaveFile);
+
+    first.open();
+    QVERIFY(first.isVisible());
+
+    // Re-entrant open on the same chooser and overlapping open on a second
+    // chooser must both be rejected while the first chooser is open (#1066).
+    first.open();
+    second.open();
+    QVERIFY(!second.isVisible());
+
+    first.close();
+}
+
+void QmlFileDialogTests::cancellingChooserReleasesAdmission()
+{
+    QmlFileDialog first;
+    QmlFileDialog second;
+    first.setFileMode(QmlFileDialog::OpenFile);
+    second.setFileMode(QmlFileDialog::SaveFile);
+
+    first.open();
+    QVERIFY(first.isVisible());
+    QFileDialog* dialog = VisibleFileDialog();
+    QVERIFY(dialog);
+    dialog->reject();
+    QVERIFY(!first.isVisible());
+
+    second.open();
+    QVERIFY(second.isVisible());
+    second.close();
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN
