@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <QtTest/QtTest>
+#include <test/mocks/testsession.h>
 
 #include <test/mocks/mocknode.h>
 #include <test/qt_test_registry.h>
@@ -194,7 +195,9 @@ void NodeModelTests::refreshMempoolInfoUpdatesProperties()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -218,7 +221,9 @@ void NodeModelTests::activatingMempoolPollingEmitsSignalsAndRefreshesImmediately
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -263,7 +268,9 @@ void NodeModelTests::peerCountsInitializeAndRefreshFromDirectionalNodeCounts()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(connections_changed_fn);
@@ -307,7 +314,9 @@ void NodeModelTests::disconnectPeerReturnsNodeResult()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -319,8 +328,10 @@ void NodeModelTests::disconnectPeerReturnsNodeResult()
     };
     node.ExpectExactly(node.calls.disconnectById, 2);
     QVERIFY(model.disconnectPeer(7));
+    QTRY_COMPARE_WITH_TIMEOUT(node.calls.disconnectById.load(), 1, ASYNC_TIMEOUT_MS);
 
-    QVERIFY(!model.disconnectPeer(8));
+    QVERIFY(model.disconnectPeer(8));
+    QTRY_COMPARE_WITH_TIMEOUT(node.calls.disconnectById.load(), 2, ASYNC_TIMEOUT_MS);
     QCOMPARE(disconnected_ids, std::vector<NodeId>({7, 8}));
 }
 
@@ -331,7 +342,9 @@ void NodeModelTests::banPeerRejectsInvalidInputs()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -351,7 +364,9 @@ void NodeModelTests::banPeerReturnsFalseWithoutDisconnectWhenBackendFails()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -364,7 +379,8 @@ void NodeModelTests::banPeerReturnsFalseWithoutDisconnectWhenBackendFails()
     node.ExpectExactly(node.calls.ban, 1);
     node.ExpectNoCalls(node.calls.disconnectByAddress);
 
-    QVERIFY(!model.banPeer(QStringLiteral("127.0.0.1"), 3600));
+    QVERIFY(model.banPeer(QStringLiteral("127.0.0.1"), 3600));
+    QTRY_COMPARE_WITH_TIMEOUT(node.calls.ban.load(), 1, ASYNC_TIMEOUT_MS);
     QVERIFY(received_expected_ban);
 }
 
@@ -375,7 +391,9 @@ void NodeModelTests::banPeerDisconnectsAddressAfterSuccessfulBan()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -394,6 +412,7 @@ void NodeModelTests::banPeerDisconnectsAddressAfterSuccessfulBan()
     node.ExpectExactly(node.calls.disconnectByAddress, 1);
 
     QVERIFY(model.banPeer(QStringLiteral("127.0.0.1"), 3600));
+    QTRY_COMPARE_WITH_TIMEOUT(node.calls.disconnectByAddress.load(), 1, ASYNC_TIMEOUT_MS);
     QVERIFY(received_expected_ban);
     QVERIFY(received_expected_disconnect);
 }
@@ -416,7 +435,8 @@ void NodeModelTests::networkActionReadyFollowsInitializationAndShutdown()
     MempoolState mempool;
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     QSignalSpy ready{&model, &NodeModel::networkActionReadyChanged};
     QVERIFY(!model.networkActionReady());
@@ -447,7 +467,9 @@ void NodeModelTests::requestShutdownEmitsOnlyOnce()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -466,7 +488,9 @@ void NodeModelTests::initializationFailureRequestsShutdownWhenCoreWasInterrupted
     ConfigureMempoolGetters(node, mempool);
     node.shutdown_requested_fn = [] { return true; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -489,7 +513,9 @@ void NodeModelTests::initializationFailureWithoutCoreInterruptOnlySetsErrorState
     ConfigureMempoolGetters(node, mempool);
     node.shutdown_requested_fn = [] { return false; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -512,7 +538,9 @@ void NodeModelTests::initializationSuccessDuringCoreShutdownSkipsReadyState()
     ConfigureMempoolGetters(node, mempool);
     node.shutdown_requested_fn = [] { return true; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -561,7 +589,8 @@ void NodeModelTests::shutdownUnsubscribesCoreSignalsBeforeDrained()
         return counted_handler();
     };
 
-    auto model{std::make_unique<NodeModel>(node)};
+    TestNodeSession ts{node};
+    auto model{std::make_unique<NodeModel>(ts.session)};
     WaitForInitialMempoolRefresh(mempool);
 
     const int refresh_calls = mempool.max_usage_calls.load();
@@ -601,7 +630,9 @@ void NodeModelTests::nodeNotificationHandlersUpdateModelThroughQueuedSignals()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(block_tip_fn);
@@ -652,7 +683,9 @@ void NodeModelTests::bannedListNotificationFromGuiThreadIsNotDeliveredReentrantl
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(banned_list_changed_fn);
@@ -692,9 +725,10 @@ void NodeModelTests::notificationsDuringAndAfterShutdownAreIgnored()
             return MakeNoopHandler();
         };
 
-        auto model{std::make_unique<NodeModel>(node, false)};
+        TestNodeSession ts{node};
+        auto model{std::make_unique<NodeModel>(ts.session, false)};
         QSignalSpy changed{model.get(), &NodeModel::bannedListChanged};
-        QVERIFY(banned_list_changed);
+        QTRY_VERIFY_WITH_TIMEOUT(banned_list_changed, ASYNC_TIMEOUT_MS);
         banned_list_changed(); // Leave a delivery queued when shutdown starts.
 
         std::atomic_bool stop{false};
@@ -737,7 +771,9 @@ void NodeModelTests::blockTipUpdatesQueuedAcrossThreadsRetainPayloadValues()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(block_tip_fn);
@@ -788,7 +824,9 @@ void NodeModelTests::blockSyncActiveFollowsInitializationAndBlockTipState()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(block_tip_fn);
@@ -832,7 +870,9 @@ void NodeModelTests::initialSyncCompletionIgnoresVerificationEstimateForGenesis(
     ConfigureMempoolGetters(node, mempool);
     node.is_initial_block_download_fn = [] { return false; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QSignalSpy sync_complete_spy{&model, &NodeModel::initialSyncCompleteChanged};
@@ -871,7 +911,9 @@ void NodeModelTests::initialSyncCompletionWaitsForStartupCatchUpAndLatches()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(block_tip_fn);
@@ -954,7 +996,9 @@ void NodeModelTests::syncCompletionResetsForLargeHeaderGap()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(block_tip_fn);
@@ -1012,9 +1056,10 @@ void NodeModelTests::coalescedTipsDoNotLatchCompletionFromIntermediateHeights()
         header_tip = std::move(callback);
         return MakeNoopHandler();
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
-    QVERIFY(block_tip);
+    QTRY_VERIFY_WITH_TIMEOUT(block_tip, ASYNC_TIMEOUT_MS);
     QVERIFY(header_tip);
     const auto now = GetTime();
     model.initializeResult(true, interfaces::BlockAndHeaderTipInfo{
@@ -1059,7 +1104,9 @@ void NodeModelTests::alertNotificationsRefreshWarningList()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(alert_changed_fn);
@@ -1088,7 +1135,9 @@ void NodeModelTests::headerTipNotificationsExposeHeaderSyncProgress()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(header_tip_fn);
@@ -1129,7 +1178,9 @@ void NodeModelTests::startupWarningsAreShownOnceAndDoNotBecomeCurrentWarnings()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     model.addStartupWarnings({QStringLiteral("Translated early startup warning")});
     WaitForInitialMempoolRefresh(mempool);
@@ -1180,7 +1231,9 @@ void NodeModelTests::runtimeMessageHandlerOpensAfterInitialization()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1226,7 +1279,9 @@ void NodeModelTests::runtimeQuestionHandlerBlocksForAnswerAndReturnsResult()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(question_fn);
@@ -1275,7 +1330,9 @@ void NodeModelTests::runtimeStartupQuestionFailureLetsInitializeResultRequestShu
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(question_fn);
@@ -1336,7 +1393,9 @@ void NodeModelTests::runtimeStartupErrorDialogLetsInitializeResultRequestShutdow
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1395,7 +1454,9 @@ void NodeModelTests::runtimeDialogDefaultsToOkWhenNoButtonsAreSpecified()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1436,7 +1497,9 @@ void NodeModelTests::runtimeDialogExposesFullCoreButtonMask()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1481,7 +1544,9 @@ void NodeModelTests::runtimeBlockingDialogsAreQueued()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(question_fn);
@@ -1534,7 +1599,9 @@ void NodeModelTests::runtimeNonBlockingDialogsAreQueued()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1574,7 +1641,9 @@ void NodeModelTests::initializeFailureShowsStartupWarningsWithoutMakingThemCurre
     ConfigureMempoolGetters(node, mempool);
     node.get_warnings_fn = [] { return bilingual_str{"pre-release warning", "Translated pre-release warning"}; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     model.addStartupWarnings({QStringLiteral("Translated startup warning")});
     WaitForInitialMempoolRefresh(mempool);
@@ -1604,7 +1673,9 @@ void NodeModelTests::initializeFailureUsesNodeErrorMessages()
         return MakeNoopHandler();
     };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     QVERIFY(message_box_fn);
@@ -1646,7 +1717,9 @@ void NodeModelTests::runawayExceptionSetsFatalStartupError()
     ConfigureNodeModelDefaults(node);
     ConfigureMempoolGetters(node, mempool);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -1699,8 +1772,9 @@ void NodeModelTests::fatalExceptionExitsWithoutDraining()
     };
 
     const bool backend_ready{false};
-    NodeModel model{node, backend_ready};
-    QmlInitExecutor executor{node};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, backend_ready};
+    QmlInitExecutor executor{ts.session};
     QmlShutdownCoordinator coordinator{executor};
     QmlQuitHandler quit_handler;
     connect(&quit_handler, &QmlQuitHandler::quitRequested, &model, &NodeModel::requestShutdown);
@@ -1709,8 +1783,7 @@ void NodeModelTests::fatalExceptionExitsWithoutDraining()
     connect(&coordinator, &QmlShutdownCoordinator::finished, this, [] { std::_Exit(86); });
 
     QSemaphore entered, release;
-    BackendExecutor stalled;
-    stalled.submit(this, [&] { entered.release(); release.acquire(); }, [] {});
+    ts.pool.post([&] { entered.release(); release.acquire(); });
     if (!entered.tryAcquire(1, 5'000)) std::_Exit(87);
     const auto request_quit = [] {
         QEvent quit{QEvent::Quit};
@@ -1765,7 +1838,9 @@ void NodeModelTests::nodeInformationRowsAvoidChainmanBeforeInitialization()
     node.ExpectNoCalls(node.calls.getNetLocalAddresses);
     node.ExpectNoCalls(node.calls.getNetworkActive);
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -1805,7 +1880,9 @@ void NodeModelTests::nodeInformationRowsExposeDiagnostics()
     node.get_network_active_fn = [] { return true; };
     node.get_net_local_addresses_fn = [] { return std::map<CNetAddr, LocalServiceInfo>{}; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
     model.initializeResult(true, interfaces::BlockAndHeaderTipInfo{
@@ -1828,7 +1905,7 @@ void NodeModelTests::nodeInformationRowsExposeDiagnostics()
         saw_network_active |= value == QStringLiteral("Yes");
         saw_peer_counts |= value == QStringLiteral("3 total (1 inbound, 2 outbound)");
     }
-    QVERIFY(saw_network_active);
+    QTRY_VERIFY_WITH_TIMEOUT(InformationValue(model, QStringLiteral("Network active")) == QStringLiteral("Yes"), ASYNC_TIMEOUT_MS);
     QVERIFY(saw_peer_counts);
 }
 
@@ -1836,7 +1913,8 @@ void NodeModelTests::initEmitsRequestedInitialize()
 {
     MockNode node;
     ConfigureNodeModelDefaults(node);
-    NodeModel model{node};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
 
     QSignalSpy spy{&model, &NodeModel::requestedInitialize};
@@ -1848,7 +1926,8 @@ void NodeModelTests::initGuardBlocksSecondEmission()
 {
     MockNode node;
     ConfigureNodeModelDefaults(node);
-    NodeModel model{node};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
 
     QSignalSpy spy{&model, &NodeModel::requestedInitialize};
@@ -1865,7 +1944,9 @@ void NodeModelTests::shutdownPollingOnlyRequestsLifecycleControl()
     ConfigureMempoolGetters(node, mempool);
     node.shutdown_requested_fn = [] { return true; };
 
-    NodeModel model{node};
+    TestNodeSession ts{node};
+
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     WaitForInitialMempoolRefresh(mempool);
 
@@ -1899,9 +1980,10 @@ void NodeModelTests::latestNotificationsSurviveStaleInitializationAndReorg()
         header = std::move(callback);
         return MakeNoopHandler();
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
-    QVERIFY(block);
+    QTRY_VERIFY_WITH_TIMEOUT(block, ASYNC_TIMEOUT_MS);
     QVERIFY(header);
     const auto now = GetTime();
     block(SynchronizationState::POST_INIT, interfaces::BlockTip{200, now, uint256{1}}, 0.9);
@@ -1945,9 +2027,10 @@ void NodeModelTests::caughtUpInitializationClearsEarlierInitialDownloadNotificat
         block = std::move(callback);
         return MakeNoopHandler();
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
-    QVERIFY(block);
+    QTRY_VERIFY_WITH_TIMEOUT(block, ASYNC_TIMEOUT_MS);
     const auto now = GetTime();
     // LoadChainTip reports INIT_DOWNLOAD even when the existing chain is caught up.
     block(SynchronizationState::INIT_DOWNLOAD, interfaces::BlockTip{200, now, uint256{1}}, 1.0);
@@ -1989,7 +2072,8 @@ void NodeModelTests::networkCommandsCoalesceDesiredStateWithoutBlockingGui()
         }
         active = requested;
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     const auto unblock = qScopeGuard([&] { release.release(); });
     QSignalSpy status_ready{&model, &NodeModel::nodeInformationChanged};
@@ -2050,7 +2134,8 @@ void NodeModelTests::newerNetworkNotificationSupersedesBlockedCommandResult()
         }
         return captured;
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     const auto unblock = qScopeGuard([&] { release.release(); });
     QSignalSpy status_ready{&model, &NodeModel::nodeInformationChanged};
@@ -2110,7 +2195,8 @@ void NodeModelTests::statusNotificationBurstUsesOneFollowupSnapshot()
         if (QThread::currentThread() == gui_thread) off_gui = false;
         return Untranslated(version.load() == 0 ? "Old warning" : "Latest warning");
     };
-    NodeModel model{node};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     const auto unblock = qScopeGuard([&] { release.release(); });
     QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, ASYNC_TIMEOUT_MS);
@@ -2170,7 +2256,8 @@ void NodeModelTests::overlappingStatusNotificationsPublishEachCompletedSnapshot(
     node.get_warnings_fn = [&] {
         return Untranslated(QStringLiteral("Status %1").arg(snapshots.load()).toStdString());
     };
-    NodeModel model{node};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     const auto unblock = qScopeGuard([&] { release.release(5); });
     QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, ASYNC_TIMEOUT_MS);
@@ -2220,7 +2307,8 @@ void NodeModelTests::networkNotificationSupersedesBlockedStatusSnapshot()
         }
         return result;
     };
-    NodeModel model{node, false};
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
     const auto unblock = qScopeGuard([&] { release.release(); });
     model.initializeResult(true, {}, false, false);

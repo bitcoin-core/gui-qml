@@ -6,7 +6,8 @@
 #define BITCOIN_QML_INITEXECUTOR_H
 
 #include <interfaces/node.h>
-#include <qml/backendexecutor.h>
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
 
 #include <exception>
 #include <functional>
@@ -29,8 +30,8 @@ class QmlInitExecutor : public QObject
 public:
     using SubscriptionFactory = std::function<std::unique_ptr<interfaces::Handler>()>;
 
-    explicit QmlInitExecutor(interfaces::Node& node, SubscriptionFactory subscribe = {});
-    ~QmlInitExecutor();
+    explicit QmlInitExecutor(NodeSession& session, SubscriptionFactory subscribe = {});
+    ~QmlInitExecutor() override;
 
 public Q_SLOTS:
     void initialize();
@@ -49,10 +50,12 @@ private:
     void finishShutdown();
 
     struct WorkerState;
-    interfaces::Node& m_node;
+    NodeSession& m_session;
     std::shared_ptr<WorkerState> m_worker_state;
-    BackendExecutor m_init_and_shutdown_executor;
-    BackendExecutor m_interrupt_executor;
+    execution::Strand m_lifecycle_strand;
+    execution::AsyncTask m_init_task;
+    execution::AsyncTask m_shutdown_task;
+    execution::AsyncTask m_interrupt_task;
     bool m_initialize_requested{false};
     bool m_interrupt_requested{false};
     bool m_shutdown_requested{false};

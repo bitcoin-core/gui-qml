@@ -5,6 +5,7 @@
 #include <QtTest/QtTest>
 
 #include <test/mocks/mocknode.h>
+#include <test/mocks/testsession.h>
 #include <test/qt_test_registry.h>
 
 #include <qml/models/networktraffictower.h>
@@ -36,7 +37,8 @@ void NetworkTrafficTowerTests::samplesOnlyAfterInitializationAndNeverAfterShutdo
     MockNode node;
     std::atomic<int> calls{0};
     node.get_total_bytes_recv_fn = [&] { ++calls; return int64_t{100}; };
-    NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+    TestNodeSession ts{node};
+    NetworkTrafficTower tower{ts.session, TEST_SAMPLE_INTERVAL_MS};
     tower.setActive(true);
     tower.updateFilterWindowSize(1);
     QTest::qWait(TEST_SAMPLE_INTERVAL_MS * 3);
@@ -75,7 +77,8 @@ void NetworkTrafficTowerTests::samplesOffGuiThreadWithoutPublishingWhileInactive
     };
 
     {
-        NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+        TestNodeSession ts{node};
+    NetworkTrafficTower tower{ts.session, TEST_SAMPLE_INTERVAL_MS};
         tower.startSampling();
         QSignalSpy received_list_spy{&tower, &NetworkTrafficTower::receivedRateListChanged};
         QSignalSpy sent_list_spy{&tower, &NetworkTrafficTower::sentRateListChanged};
@@ -110,7 +113,8 @@ void NetworkTrafficTowerTests::activeControlsPublishingWithoutDiscardingBackgrou
         return total_sent.load();
     };
 
-    NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+    TestNodeSession ts{node};
+    NetworkTrafficTower tower{ts.session, TEST_SAMPLE_INTERVAL_MS};
     tower.startSampling();
     QSignalSpy received_list_spy{&tower, &NetworkTrafficTower::receivedRateListChanged};
     QSignalSpy sent_list_spy{&tower, &NetworkTrafficTower::sentRateListChanged};
@@ -159,7 +163,8 @@ void NetworkTrafficTowerTests::filterWindowChangesPreserveTotalsAndHistory()
         return int64_t{2'000};
     };
 
-    NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+    TestNodeSession ts{node};
+    NetworkTrafficTower tower{ts.session, TEST_SAMPLE_INTERVAL_MS};
     tower.startSampling();
     tower.setActive(true);
     QTRY_VERIFY_WITH_TIMEOUT(received_calls.load() >= 25, ASYNC_TIMEOUT_MS);
@@ -193,7 +198,8 @@ void NetworkTrafficTowerTests::stopsSamplingWhenDestroyedWhileActive()
     };
 
     {
-        NetworkTrafficTower tower{node, TEST_SAMPLE_INTERVAL_MS};
+        TestNodeSession ts{node};
+    NetworkTrafficTower tower{ts.session, TEST_SAMPLE_INTERVAL_MS};
         tower.startSampling();
         tower.setActive(true);
         QTRY_VERIFY_WITH_TIMEOUT(received_calls.load() >= 3, ASYNC_TIMEOUT_MS);

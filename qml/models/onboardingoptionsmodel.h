@@ -5,11 +5,12 @@
 #ifndef BITCOIN_QML_MODELS_ONBOARDINGOPTIONSMODEL_H
 #define BITCOIN_QML_MODELS_ONBOARDINGOPTIONSMODEL_H
 
+#include <qml/asynctask.h>
 #include <qml/core_settings.h>
-#include <qml/backendexecutor.h>
 #include <qml/models/core_settings_model.h>
 #include <qml/onboarding_settings.h>
 #include <qml/onboarding_storage.h>
+#include <qml/strand.h>
 
 #include <QObject>
 #include <QString>
@@ -17,6 +18,7 @@
 #include <QUrl>
 #include <QVariantMap>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,7 +26,6 @@
 #include <vector>
 
 class ArgsManager;
-class BackendExecutor;
 
 namespace QmlDataDir {
 struct StorageSpaceResult;
@@ -71,7 +72,7 @@ class OnboardingOptionsModel : public QObject
     Q_PROPERTY(bool storageEnoughForFull READ storageEnoughForFull NOTIFY storageStatusChanged)
 
 public:
-    explicit OnboardingOptionsModel(std::vector<std::string> argv, bool can_listen_ipc, QObject* parent = nullptr);
+    explicit OnboardingOptionsModel(execution::Executor& executor, std::vector<std::string> argv, bool can_listen_ipc, QObject* parent = nullptr);
     ~OnboardingOptionsModel() override;
 
     // Keep args and the preparation callback's dependencies alive until nodePrepared.
@@ -178,7 +179,13 @@ private:
     QmlOnboardingStorage::Info storageInfo() const;
     void setPreviewError(const QString& error);
 
-    std::unique_ptr<BackendExecutor> m_executor;
+    execution::Strand m_strand;
+    std::shared_ptr<std::atomic<OnboardingOptionsModel*>> m_drain_target;
+    execution::AsyncTask m_startup_task;
+    execution::AsyncTask m_preview_task;
+    execution::AsyncTask m_storage_task;
+    execution::AsyncTask m_prepare_task;
+    bool m_drained{false};
     bool m_preparing{false};
     bool m_stopping{false};
     bool m_shutdown_requested{false};

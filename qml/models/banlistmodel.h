@@ -7,11 +7,12 @@
 
 #include <net_types.h>
 #include <netaddress.h>
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
 
 #include <QAbstractListModel>
-#include <QList>
 
-namespace interfaces { class Node; }
+#include <vector>
 
 struct BanListEntry
 {
@@ -29,7 +30,8 @@ public:
         BanUntilRole
     };
 
-    explicit BanListModel(interfaces::Node& node, QObject* parent = nullptr, bool backend_ready = true);
+    explicit BanListModel(NodeSession& session, QObject* parent = nullptr, bool backend_ready = true);
+    ~BanListModel() override;
     void backendInitialized();
 
     int rowCount(const QModelIndex& parent = {}) const override;
@@ -37,20 +39,25 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     Q_PROPERTY(int count READ count NOTIFY countChanged)
-    int count() const { return m_ban_list.size(); }
+    int count() const { return static_cast<int>(m_ban_list.size()); }
 
     Q_INVOKABLE bool unbanAt(int row);
-    void beginShutdown() { m_stopping = true; }
+    void beginShutdown();
 
 public Q_SLOTS:
     void refresh();
 
 Q_SIGNALS:
     void countChanged();
+    void unbanFinished(bool success);
 
 private:
-    interfaces::Node& m_node;
-    QList<BanListEntry> m_ban_list;
+    void applyBanList(std::vector<BanListEntry> next);
+
+    NodeSession& m_session;
+    execution::AsyncTask m_refresh_task;
+    execution::AsyncTask m_unban_task;
+    std::vector<BanListEntry> m_ban_list;
     bool m_stopping{false};
     bool m_backend_ready;
 };

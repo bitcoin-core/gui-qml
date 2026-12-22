@@ -3,7 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/nodemodel.h>
-#include <qml/asyncjoin.h>
 
 #include <common/args.h>
 #include <common/system.h>
@@ -13,9 +12,9 @@
 #include <net_processing.h>
 #include <netbase.h>
 #include <node/interface_ui.h>
+#include <qml/guithread.h>
 #include <util/fs.h>
 #include <util/string.h>
-#include <util/threadnames.h>
 #include <util/time.h>
 #include <validation.h>
 
@@ -30,10 +29,7 @@
 
 #include <QDateTime>
 #include <QEventLoop>
-#include <QMetaObject>
 #include <QScopedValueRollback>
-#include <QThread>
-#include <QTimer>
 #include <QTimerEvent>
 #include <QVariantMap>
 
@@ -136,92 +132,96 @@ struct NodeModel::Notifications {
 };
 
 struct NodeModel::StatusSnapshot {
-    int inbound;
-    int outbound;
+    int inbound{0};
+    int outbound{0};
     QString warnings;
     std::optional<bool> network_active;
-    bool mempool_available;
+    bool mempool_available{true};
+    int64_t total_bytes_recv{0};
+    int64_t total_bytes_sent{0};
+    int node_blocks{0};
+    int64_t last_block_time{0};
+    int header_height{0};
+    int64_t header_time{0};
+    QString local_addresses;
 };
 
-NodeModel::NodeModel(interfaces::Node& node, bool backend_ready)
-    : m_notifications{std::make_shared<Notifications>()}, m_backend_queries_ready{backend_ready}, m_node{node}
+NodeModel::NodeModel(NodeSession& session, bool backend_ready)
+    : m_session{session},
+      m_strand{session.pool()},
+      m_drain_target{std::make_shared<std::atomic<NodeModel*>>(this)},
+      m_notifications{std::make_shared<Notifications>()},
+      m_handlers{std::make_shared<std::vector<std::unique_ptr<interfaces::Handler>>>()},
+      m_status_task{m_strand, execution::SingleFlightPolicy::Coalesce},
+      m_mempool_task{m_strand, execution::SingleFlightPolicy::Coalesce},
+      m_network_action_task{m_strand, execution::SingleFlightPolicy::Coalesce},
+      m_peer_action_task{m_strand, execution::SingleFlightPolicy::RejectIfBusy},
+      m_shutdown_poll_task{session.pool(), execution::SingleFlightPolicy::Coalesce},
+      m_backend_queries_ready{backend_ready}
 {
     m_notifications->receiver = this;
     m_sync_progress_clock.start();
-    initializeMempoolInfoPolling();
-    ConnectToBlockTipSignal();
-    ConnectToHeaderTipSignal();
-    ConnectToNumConnectionsChangedSignal();
-    ConnectToNetworkActiveChangedSignal();
-    ConnectToAlertChangedSignal();
-    ConnectToRuntimeDialogSignals();
-    ConnectToBannedListChangedSignal();
-    connect(&m_snapshots, &BackendExecutor::drained, this, &NodeModel::finishDrain);
-    connect(m_commands.get(), &BackendExecutor::drained, this, &NodeModel::finishDrain);
+    m_mempool_info_timer.setInterval(MEMPOOL_INFO_POLLING_INTERVAL_MS);
+    connect(&m_mempool_info_timer, &QTimer::timeout, this, &NodeModel::refreshMempoolInfo);
+
+    registerCoreHandlers();
     refreshStatus();
     refreshMempoolInfo();
 }
 
 NodeModel::~NodeModel()
 {
+    m_drain_target->store(nullptr, std::memory_order_release);
     detachNotifications();
-    m_snapshots.shutdown();
-    m_commands->shutdown();
-    unsubscribeFromCoreSignals();
-    setMempoolInfoPollingActive(false);
-    if (m_mempool_info_thread) {
-        m_mempool_info_thread->quit();
-        m_mempool_info_thread->wait();
-    }
+    resolveAllRuntimeDialogs();
+    stopShutdownPolling();
+    m_mempool_info_timer.stop();
+    m_status_task.stop();
+    m_mempool_task.stop();
+    m_network_action_task.stop();
+    m_peer_action_task.stop();
+    m_shutdown_poll_task.stop();
+    m_strand.post([handlers = m_handlers] {
+        for (const auto& h : *handlers) {
+            if (h) h->disconnect();
+        }
+        handlers->clear();
+    });
+    m_strand.close();
 }
 
 void NodeModel::beginShutdown()
 {
     if (m_workers_stopping) return;
     detachNotifications();
+    resolveAllRuntimeDialogs();
     setMempoolInfoPollingActive(false);
     m_workers_stopping = true;
     Q_EMIT networkActionReadyChanged();
-    m_snapshots.shutdown();
-    m_commands->shutdown();
     setNodeReady(false);
     stopShutdownPolling();
-    if (!m_mempool_info_thread) {
-        finishDrain();
-        return;
-    }
-    auto handlers = std::make_shared<std::vector<std::unique_ptr<interfaces::Handler>>>();
-    handlers->push_back(std::move(m_handler_notify_block_tip));
-    handlers->push_back(std::move(m_handler_notify_header_tip));
-    handlers->push_back(std::move(m_handler_notify_num_peers_changed));
-    handlers->push_back(std::move(m_handler_notify_network_active_changed));
-    handlers->push_back(std::move(m_handler_notify_alert_changed));
-    handlers->push_back(std::move(m_handler_message_box));
-    handlers->push_back(std::move(m_handler_question));
-    handlers->push_back(std::move(m_handler_notify_banned_list_changed));
-    JoinThreadAsync(m_mempool_info_thread, this, [this] {
-        m_mempool_info_thread = nullptr;
-        m_mempool_info_worker = nullptr;
-        m_mempool_info_timer = nullptr;
-        finishDrain();
+    m_status_task.stop();
+    m_mempool_task.stop();
+    m_network_action_task.stop();
+    m_peer_action_task.stop();
+    m_shutdown_poll_task.stop();
+    m_strand.post([handlers = m_handlers] {
+        for (const auto& h : *handlers) {
+            if (h) h->disconnect();
+        }
+        handlers->clear();
     });
-    QMetaObject::invokeMethod(m_mempool_info_worker,
-        [handlers = std::move(handlers), timer = m_mempool_info_timer, thread = m_mempool_info_thread] {
-            timer->stop();
-            for (const auto& handler : *handlers) {
-                if (handler) handler->disconnect();
+    m_strand.close();
+    m_strand.whenDrained([target = m_drain_target] {
+        guithread::PostToGui([target] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                if (!self->m_drained) {
+                    self->m_drained = true;
+                    Q_EMIT self->workDrained();
+                }
             }
-            handlers->clear();
-            QMetaObject::invokeMethod(thread, &QThread::quit, Qt::QueuedConnection);
-        }, Qt::QueuedConnection);
-}
-
-void NodeModel::finishDrain()
-{
-    if (!m_workers_stopping || m_drained || m_mempool_info_thread ||
-        !m_snapshots.isDrained() || !m_commands->isDrained()) return;
-    m_drained = true;
-    Q_EMIT workDrained();
+        });
+    });
 }
 
 void NodeModel::detachNotifications()
@@ -280,61 +280,80 @@ void NodeModel::publishNotifications()
 void NodeModel::refreshStatus()
 {
     if (!m_backend_queries_ready || m_shutdown_requested || m_workers_stopping) return;
-    if (m_status_pending) {
-        m_status_again = true;
-        return;
-    }
-    m_status_pending = true;
-    uint64_t generation;
-    uint64_t network_generation;
+    uint64_t generation{0};
+    uint64_t network_generation{0};
     {
         std::lock_guard lock{m_notifications->mutex};
         generation = m_notifications->status_generation;
         network_generation = m_notifications->network_generation;
     }
-    m_snapshots.submit(this, [node = &m_node, ready = m_node_ready] {
-        return StatusSnapshot{static_cast<int>(node->getNodeCount(ConnectionDirection::In)),
-                              static_cast<int>(node->getNodeCount(ConnectionDirection::Out)),
-                              QString::fromStdString(node->getWarnings().translated),
-                              ready ? std::optional<bool>{node->getNetworkActive()} : std::nullopt,
-                              !gArgs.GetBoolArg("-blocksonly", DEFAULT_BLOCKSONLY)};
-    }, [this, generation, network_generation](StatusSnapshot snapshot) {
-        m_status_pending = false;
-        if (m_shutdown_requested) return;
-        bool current;
-        bool network_current;
-        std::optional<int> total;
-        {
-            std::lock_guard lock{m_notifications->mutex};
-            current = generation == m_notifications->status_generation;
-            network_current = network_generation == m_notifications->network_generation;
-            total = m_notifications->last_peer_total;
-        }
-        // Publish completed reads even when another refresh is needed. Requiring
-        // a quiet notification interval can otherwise starve these properties.
-        m_status_ready = true;
-        setNumInboundPeers(snapshot.inbound);
-        setNumOutboundPeers(snapshot.outbound);
-        setNumPeers(total.value_or(snapshot.inbound + snapshot.outbound));
-        setWarnings(snapshot.warnings);
-        // A newer network notification is already authoritative on the GUI.
-        if (snapshot.network_active && network_current) {
-            m_network_known = true;
-            if (m_pause != !*snapshot.network_active) {
-                m_pause = !*snapshot.network_active;
-                Q_EMIT pauseChanged(m_pause);
+    const bool ready = m_node_ready;
+    m_status_task.run(
+        [node = &m_session.unsafeNodeForStrand(), ready] {
+            StatusSnapshot snapshot;
+            snapshot.inbound = static_cast<int>(node->getNodeCount(ConnectionDirection::In));
+            snapshot.outbound = static_cast<int>(node->getNodeCount(ConnectionDirection::Out));
+            snapshot.warnings = QString::fromStdString(node->getWarnings().translated);
+            snapshot.mempool_available = !gArgs.GetBoolArg("-blocksonly", DEFAULT_BLOCKSONLY);
+            snapshot.total_bytes_recv = node->getTotalBytesRecv();
+            snapshot.total_bytes_sent = node->getTotalBytesSent();
+            if (ready) {
+                snapshot.network_active = node->getNetworkActive();
+                snapshot.node_blocks = node->getNumBlocks();
+                snapshot.last_block_time = node->getLastBlockTime();
+                node->getHeaderTip(snapshot.header_height, snapshot.header_time);
+                QString local_addresses;
+                for (const auto& [addr, info] : node->getNetLocalAddresses()) {
+                    local_addresses += QString::fromStdString(addr.ToStringAddr());
+                    if (!addr.IsI2P()) {
+                        local_addresses += QStringLiteral(":") + QString::number(info.nPort);
+                    }
+                    local_addresses += QStringLiteral(", ");
+                }
+                if (!local_addresses.isEmpty()) local_addresses.chop(2);
+                snapshot.local_addresses = std::move(local_addresses);
             }
-        }
-        if (m_mempool_information_available != snapshot.mempool_available) {
-            m_mempool_information_available = snapshot.mempool_available;
-            Q_EMIT mempoolInfoChanged();
-        }
-        Q_EMIT nodeInformationChanged();
-        if (std::exchange(m_status_again, false) || !current) refreshStatus();
-    }, [this](std::exception_ptr) {
-        m_status_pending = false;
-        if (std::exchange(m_status_again, false)) refreshStatus();
-    });
+            return snapshot;
+        },
+        [this, generation, network_generation](StatusSnapshot snapshot) {
+            if (m_shutdown_requested || m_workers_stopping) return;
+            bool current{false};
+            bool network_current{false};
+            std::optional<int> total;
+            {
+                std::lock_guard lock{m_notifications->mutex};
+                current = generation == m_notifications->status_generation;
+                network_current = network_generation == m_notifications->network_generation;
+                total = m_notifications->last_peer_total;
+            }
+            m_status_ready = true;
+            m_cached_bytes_recv = snapshot.total_bytes_recv;
+            m_cached_bytes_sent = snapshot.total_bytes_sent;
+            if (snapshot.network_active) {
+                m_cached_node_blocks = snapshot.node_blocks;
+                m_cached_last_block_time = snapshot.last_block_time;
+                m_cached_header_height = snapshot.header_height;
+                m_cached_header_time = snapshot.header_time;
+                m_cached_local_addresses = std::move(snapshot.local_addresses);
+            }
+            setNumInboundPeers(snapshot.inbound);
+            setNumOutboundPeers(snapshot.outbound);
+            setNumPeers(total.value_or(snapshot.inbound + snapshot.outbound));
+            setWarnings(snapshot.warnings);
+            if (snapshot.network_active && network_current) {
+                m_network_known = true;
+                if (m_pause != !*snapshot.network_active) {
+                    m_pause = !*snapshot.network_active;
+                    Q_EMIT pauseChanged(m_pause);
+                }
+            }
+            if (m_mempool_information_available != snapshot.mempool_available) {
+                m_mempool_information_available = snapshot.mempool_available;
+                Q_EMIT mempoolInfoChanged();
+            }
+            Q_EMIT nodeInformationChanged();
+            if (!current && !m_status_task.busy()) refreshStatus();
+        });
 }
 
 void NodeModel::setBlockTipHeight(int new_height)
@@ -370,12 +389,6 @@ void NodeModel::setNumInboundPeers(int new_num)
     }
 }
 
-void NodeModel::refreshMempoolInfo()
-{
-    if (!m_backend_queries_ready || m_workers_stopping) return;
-    requestMempoolInfoRefresh();
-}
-
 void NodeModel::setMempoolInfoPollingActive(bool active)
 {
     if (m_workers_stopping) return;
@@ -385,69 +398,32 @@ void NodeModel::setMempoolInfoPollingActive(bool active)
     m_mempool_info_polling_active = active;
     Q_EMIT mempoolInfoPollingActiveChanged(active);
 
-    QTimer* timer = m_mempool_info_timer;
-    if (!timer || !m_backend_queries_ready) {
+    if (!m_backend_queries_ready) {
         return;
     }
-
-    QMetaObject::invokeMethod(timer, [timer, active] {
-        if (active) {
-            timer->start();
-        } else {
-            timer->stop();
-        }
-    }, Qt::QueuedConnection);
 
     if (active) {
+        m_mempool_info_timer.start();
         refreshMempoolInfo();
+    } else {
+        m_mempool_info_timer.stop();
     }
 }
 
-void NodeModel::initializeMempoolInfoPolling()
+void NodeModel::refreshMempoolInfo()
 {
-    m_mempool_info_worker = new QObject;
-    m_mempool_info_thread = new QThread(this);
-    m_mempool_info_thread->setObjectName(QStringLiteral("mempool-info"));
-    m_mempool_info_timer = new QTimer;
-    m_mempool_info_timer->setInterval(MEMPOOL_INFO_POLLING_INTERVAL_MS);
-
-    m_mempool_info_worker->moveToThread(m_mempool_info_thread);
-    m_mempool_info_timer->moveToThread(m_mempool_info_thread);
-
-    connect(m_mempool_info_timer, &QTimer::timeout, m_mempool_info_worker, [this] {
-        fetchMempoolInfo();
-    });
-    connect(m_mempool_info_thread, &QThread::finished, m_mempool_info_timer, &QObject::deleteLater);
-    connect(m_mempool_info_thread, &QThread::finished, m_mempool_info_worker, &QObject::deleteLater);
-
-    m_mempool_info_thread->start();
-    QTimer::singleShot(0, m_mempool_info_worker, [] {
-        util::ThreadRename("qml-mempool");
-    });
-}
-
-void NodeModel::requestMempoolInfoRefresh()
-{
-    if (!m_mempool_info_worker) {
-        return;
-    }
-
-    QTimer::singleShot(0, m_mempool_info_worker, [this] {
-        fetchMempoolInfo();
-    });
-}
-
-void NodeModel::fetchMempoolInfo()
-{
-    const MempoolInfo info{
-        static_cast<int>(m_node.getMempoolSize()),
-        m_node.getMempoolDynamicUsage() / 1'000'000.0,
-        m_node.getMempoolMaxUsage() / 1'000'000.0,
-    };
-
-    QMetaObject::invokeMethod(this, [this, info] {
-        applyMempoolInfo(info);
-    }, Qt::QueuedConnection);
+    if (!m_backend_queries_ready || m_workers_stopping || m_shutdown_requested) return;
+    m_mempool_task.run(
+        [node = &m_session.unsafeNodeForStrand()] {
+            return MempoolInfo{
+                static_cast<int>(node->getMempoolSize()),
+                node->getMempoolDynamicUsage() / 1'000'000.0,
+                node->getMempoolMaxUsage() / 1'000'000.0,
+            };
+        },
+        [this](MempoolInfo info) {
+            applyMempoolInfo(info);
+        });
 }
 
 void NodeModel::applyMempoolInfo(const MempoolInfo& info)
@@ -574,48 +550,49 @@ void NodeModel::submitNetworkAction()
 {
     struct Result { bool paused; uint64_t generation; };
     const bool requested{m_network_desired_pause};
-    m_commands->submit(this, [node = &m_node, state = m_notifications, requested] {
-        node->setNetworkActive(!requested);
-        uint64_t generation;
-        {
-            std::lock_guard lock{state->mutex};
-            generation = state->network_generation;
-        }
-        return Result{!node->getNetworkActive(), generation};
-    }, [this, requested](Result result) {
-        if (m_shutdown_requested) return;
-        bool current;
-        {
-            std::lock_guard lock{m_notifications->mutex};
-            current = result.generation == m_notifications->network_generation;
-        }
-        if (current) {
-            m_network_known = true;
-            if (m_pause != result.paused) {
-                m_pause = result.paused;
-                Q_EMIT pauseChanged(m_pause);
+    m_network_action_task.run(
+        [node = &m_session.unsafeNodeForStrand(), state = m_notifications, requested] {
+            node->setNetworkActive(!requested);
+            uint64_t generation;
+            {
+                std::lock_guard lock{state->mutex};
+                generation = state->network_generation;
             }
-        } else {
-            // An RPC command can supersede this result while it is queued.
-            // Consume its value notification and request a fresh snapshot.
-            publishNotifications();
-            refreshStatus();
-        }
-        if (m_network_desired_pause != requested) {
-            submitNetworkAction();
-            return;
-        }
-        m_network_action_pending = false;
-        if (current && result.paused != requested) m_network_action_error = tr("Unable to change network activity.");
-        Q_EMIT networkActionPendingChanged();
-        Q_EMIT networkActionErrorChanged();
-        Q_EMIT nodeInformationChanged();
-    }, [this](std::exception_ptr) {
-        m_network_action_pending = false;
-        m_network_action_error = tr("Unable to change network activity.");
-        Q_EMIT networkActionPendingChanged();
-        Q_EMIT networkActionErrorChanged();
-    });
+            return Result{!node->getNetworkActive(), generation};
+        },
+        [this, requested](Result result) {
+            if (m_shutdown_requested || m_workers_stopping) return;
+            bool current;
+            {
+                std::lock_guard lock{m_notifications->mutex};
+                current = result.generation == m_notifications->network_generation;
+            }
+            if (current) {
+                m_network_known = true;
+                if (m_pause != result.paused) {
+                    m_pause = result.paused;
+                    Q_EMIT pauseChanged(m_pause);
+                }
+            } else {
+                publishNotifications();
+                refreshStatus();
+            }
+            if (m_network_desired_pause != requested) {
+                submitNetworkAction();
+                return;
+            }
+            m_network_action_pending = false;
+            if (current && result.paused != requested) m_network_action_error = tr("Unable to change network activity.");
+            Q_EMIT networkActionPendingChanged();
+            Q_EMIT networkActionErrorChanged();
+            Q_EMIT nodeInformationChanged();
+        },
+        [this](std::exception_ptr) {
+            m_network_action_pending = false;
+            m_network_action_error = tr("Unable to change network activity.");
+            Q_EMIT networkActionPendingChanged();
+            Q_EMIT networkActionErrorChanged();
+        });
 }
 
 void NodeModel::setErrorState(bool faulted)
@@ -661,7 +638,12 @@ void NodeModel::showStartupWarnings()
     const QString warnings{m_startup_warning_messages.join(QStringLiteral("\n\n"))};
     m_startup_warning_messages.clear();
     // MSG_WARNING is modal; startup notices should be shown once without blocking initialization.
-    showRuntimeDialogOnGuiThread(warnings, CClientUIInterface::ICON_WARNING, /*question=*/false);
+    auto request = std::make_shared<RuntimeDialogRequest>();
+    request->message = warnings;
+    request->style = CClientUIInterface::ICON_WARNING;
+    request->question = false;
+    request->blocking = false;
+    enqueueRuntimeDialogOnGui(request);
 }
 
 void NodeModel::recordStartupErrorMessage(const QString& message)
@@ -735,7 +717,7 @@ void NodeModel::initializeResult(bool success, interfaces::BlockAndHeaderTipInfo
         m_backend_queries_ready = true;
         Q_EMIT networkActionReadyChanged();
         if (m_mempool_info_polling_active) {
-            QMetaObject::invokeMethod(m_mempool_info_timer, [timer = m_mempool_info_timer] { timer->start(); }, Qt::QueuedConnection);
+            m_mempool_info_timer.start();
         }
         m_startup_error_messages.clear();
         m_runtime_dialogs_enabled = true;
@@ -801,89 +783,75 @@ void NodeModel::timerEvent(QTimerEvent* event)
     if (event->timerId() != m_shutdown_polling_timer_id) {
         return;
     }
-    if (m_shutdown_poll_pending || m_workers_stopping) return;
-    m_shutdown_poll_pending = true;
-    QMetaObject::invokeMethod(m_mempool_info_worker, [this] {
-        const bool requested{m_node.shutdownRequested()};
-        QMetaObject::invokeMethod(this, [this, requested] {
-            m_shutdown_poll_pending = false;
-            // A poll already in flight cannot acknowledge a later fatal error.
-            if (requested && !m_fatal_exception) requestShutdown();
-        }, Qt::QueuedConnection);
-    }, Qt::QueuedConnection);
-}
-
-void NodeModel::ConnectToBlockTipSignal()
-{
-    m_handler_notify_block_tip = m_node.handleNotifyBlockTip(
-        [state = m_notifications](SynchronizationState sync, interfaces::BlockTip tip, double progress) {
-            std::lock_guard lock{state->mutex};
-            state->block = Notifications::Block{sync, std::move(tip), progress};
-            state->schedule();
+    if (m_workers_stopping) return;
+    m_shutdown_poll_task.run(
+        [node = &m_session.unsafeNodeForStrand()] {
+            return node->shutdownRequested();
+        },
+        [this](bool requested) {
+            if (requested && !m_fatal_exception && !m_workers_stopping) requestShutdown();
         });
 }
 
-void NodeModel::ConnectToHeaderTipSignal()
+void NodeModel::registerCoreHandlers()
 {
-    m_handler_notify_header_tip = m_node.handleNotifyHeaderTip(
-        [state = m_notifications](SynchronizationState, interfaces::BlockTip tip, bool presync) {
+    m_strand.post([node = &m_session.unsafeNodeForStrand(),
+                   state = m_notifications,
+                   handlers = m_handlers,
+                   target = m_drain_target] {
+        handlers->push_back(node->handleNotifyBlockTip(
+            [state](SynchronizationState sync, interfaces::BlockTip tip, double progress) {
+                std::lock_guard lock{state->mutex};
+                state->block = Notifications::Block{sync, std::move(tip), progress};
+                state->schedule();
+            }));
+        handlers->push_back(node->handleNotifyHeaderTip(
+            [state](SynchronizationState, interfaces::BlockTip tip, bool presync) {
+                std::lock_guard lock{state->mutex};
+                state->header = Notifications::Header{std::move(tip), presync};
+                state->schedule();
+            }));
+        handlers->push_back(node->handleNotifyNumConnectionsChanged(
+            [state](int total) {
+                std::lock_guard lock{state->mutex};
+                state->peers = total;
+                state->last_peer_total = total;
+                ++state->status_generation;
+                state->schedule();
+            }));
+        handlers->push_back(node->handleNotifyNetworkActiveChanged(
+            [state](bool active) {
+                std::lock_guard lock{state->mutex};
+                state->network_active = active;
+                ++state->network_generation;
+                ++state->status_generation;
+                state->schedule();
+            }));
+        handlers->push_back(node->handleNotifyAlertChanged([state] {
             std::lock_guard lock{state->mutex};
-            state->header = Notifications::Header{std::move(tip), presync};
-            state->schedule();
-        });
-}
-
-void NodeModel::ConnectToNumConnectionsChangedSignal()
-{
-    m_handler_notify_num_peers_changed = m_node.handleNotifyNumConnectionsChanged(
-        [state = m_notifications](int total) {
-            std::lock_guard lock{state->mutex};
-            state->peers = total;
-            state->last_peer_total = total;
+            state->warnings = true;
             ++state->status_generation;
             state->schedule();
-        });
-}
-
-void NodeModel::ConnectToNetworkActiveChangedSignal()
-{
-    m_handler_notify_network_active_changed = m_node.handleNotifyNetworkActiveChanged(
-        [state = m_notifications](bool active) {
+        }));
+        handlers->push_back(node->handleMessageBox(
+            [target](const bilingual_str& message, unsigned int style) {
+                if (auto* self = target->load(std::memory_order_acquire)) {
+                    self->showRuntimeMessageBox(QString::fromStdString(message.translated), style);
+                }
+            }));
+        handlers->push_back(node->handleQuestion(
+            [target](const bilingual_str& message, [[maybe_unused]] const std::string& non_interactive_message, unsigned int style) {
+                if (auto* self = target->load(std::memory_order_acquire)) {
+                    return self->showRuntimeQuestion(QString::fromStdString(message.translated), style);
+                }
+                return false;
+            }));
+        handlers->push_back(node->handleBannedListChanged([state] {
             std::lock_guard lock{state->mutex};
-            state->network_active = active;
-            ++state->network_generation;
-            ++state->status_generation;
+            state->bans = true;
             state->schedule();
-        });
-}
-
-void NodeModel::ConnectToAlertChangedSignal()
-{
-    m_handler_notify_alert_changed = m_node.handleNotifyAlertChanged([state = m_notifications] {
-        std::lock_guard lock{state->mutex};
-        state->warnings = true;
-        ++state->status_generation;
-        state->schedule();
+        }));
     });
-}
-
-void NodeModel::ConnectToRuntimeDialogSignals()
-{
-    assert(!m_handler_message_box);
-    assert(!m_handler_question);
-
-    m_handler_message_box = m_node.handleMessageBox(
-        [this](const bilingual_str& message, unsigned int style) {
-            showRuntimeMessageBox(
-                QString::fromStdString(message.translated),
-                style);
-        });
-    m_handler_question = m_node.handleQuestion(
-        [this](const bilingual_str& message, [[maybe_unused]] const std::string& non_interactive_message, unsigned int style) {
-            return showRuntimeQuestion(
-                QString::fromStdString(message.translated),
-                style);
-        });
 }
 
 bool NodeModel::validateProxyAddress(QString address_port)
@@ -891,16 +859,9 @@ bool NodeModel::validateProxyAddress(QString address_port)
     uint16_t port{0};
     std::string addr_port{address_port.toStdString()};
     std::string hostname;
-    // First, attempt to split the input address into hostname and port components.
-    // We call SplitHostPort to validate that a port is provided in addr_port.
-    // If either splitting fails or port is zero (not specified), return false.
     if (!SplitHostPort(addr_port, port, hostname) || !port) return false;
 
-    // Create a service endpoint (CService) from the address and port.
-    // If port is missing in addr_port, DEFAULT_PROXY_PORT is used as the fallback.
     CService serv(LookupNumeric(addr_port, DEFAULT_PROXY_PORT));
-
-    // Construct the Proxy with the service endpoint and return if it's valid
     Proxy addrProxy = Proxy(serv, true);
     return addrProxy.IsValid();
 }
@@ -913,7 +874,11 @@ QString NodeModel::defaultProxyAddress()
 bool NodeModel::disconnectPeer(int nodeId)
 {
     if (!m_backend_queries_ready || m_shutdown_requested || m_workers_stopping) return false;
-    return m_node.disconnectById(nodeId);
+    return m_peer_action_task.run(
+        [node = &m_session.unsafeNodeForStrand(), nodeId] {
+            return node->disconnectById(nodeId);
+        },
+        [](bool) {});
 }
 
 bool NodeModel::banPeer(const QString& rawAddress, int64_t banDuration)
@@ -922,43 +887,28 @@ bool NodeModel::banPeer(const QString& rawAddress, int64_t banDuration)
     if (banDuration <= 0) return false;
     auto addr = LookupHost(rawAddress.toStdString(), /*fAllowLookup=*/false);
     if (!addr) return false;
-    bool result = m_node.ban(*addr, banDuration);
-    if (result) {
-        m_node.disconnectByAddress(*addr);
-    }
-    return result;
+    const CNetAddr target_addr = *addr;
+    return m_peer_action_task.run(
+        [node = &m_session.unsafeNodeForStrand(), target_addr, banDuration] {
+            const bool result = node->ban(target_addr, banDuration);
+            if (result) {
+                node->disconnectByAddress(target_addr);
+            }
+            return result;
+        },
+        [this](bool result) {
+            if (result && !m_workers_stopping) Q_EMIT bannedListChanged();
+        });
 }
-
-
-
 
 QVariantList NodeModel::nodeInformationRows()
 {
     if (!m_backend_queries_ready || m_shutdown_requested || m_workers_stopping) return {};
-    int header_height{m_header_tip_height};
-    int64_t header_time{m_header_tip_time};
-    if (m_node_ready && header_height == 0) {
-        m_node.getHeaderTip(header_height, header_time);
-    }
-
-    QString local_addresses;
-    if (m_node_ready) {
-        for (const auto& [addr, info] : m_node.getNetLocalAddresses()) {
-            local_addresses += QString::fromStdString(addr.ToStringAddr());
-            if (!addr.IsI2P()) {
-                local_addresses += QStringLiteral(":") + QString::number(info.nPort);
-            }
-            local_addresses += QStringLiteral(", ");
-        }
-    }
-    if (!local_addresses.isEmpty()) {
-        local_addresses.chop(2);
-    } else {
-        local_addresses = tr("None");
-    }
-
-    const int block_height{m_node_ready ? std::max(m_block_tip_height, m_node.getNumBlocks()) : m_block_tip_height};
-    const int64_t last_block_time{m_node_ready ? m_node.getLastBlockTime() : 0};
+    const int header_height{m_header_tip_height > 0 ? m_header_tip_height : m_cached_header_height};
+    const int64_t header_time{m_header_tip_height > 0 ? m_header_tip_time : m_cached_header_time};
+    const QString local_addresses{m_cached_local_addresses.isEmpty() ? tr("None") : m_cached_local_addresses};
+    const int block_height{m_node_ready ? std::max(m_block_tip_height, m_cached_node_blocks) : m_block_tip_height};
+    const int64_t last_block_time{m_node_ready ? std::max<int64_t>(m_block_tip_time, m_cached_last_block_time) : 0};
     const QString warning_text{m_warning_list.empty() ? tr("None") : m_warning_list.join(QStringLiteral("\n"))};
 
     QVariantList rows;
@@ -974,7 +924,7 @@ QVariantList NodeModel::nodeInformationRows()
     rows.push_back(InformationRow(tr("Last block time"), last_block_time > 0 ? QDateTime::fromSecsSinceEpoch(last_block_time).toString() : tr("Unknown")));
     rows.push_back(InformationRow(tr("Verification progress"), QStringLiteral("%1%").arg(QString::number(m_verification_progress * 100.0, 'f', 2))));
     rows.push_back(InformationRow(tr("Peers"), tr("%1 total (%2 inbound, %3 outbound)").arg(m_num_peers).arg(m_num_inbound_peers).arg(m_num_outbound_peers)));
-    rows.push_back(InformationRow(tr("Network active"), m_node_ready ? (m_node.getNetworkActive() ? tr("Yes") : tr("No")) : tr("Unknown")));
+    rows.push_back(InformationRow(tr("Network active"), m_network_known ? (!m_pause ? tr("Yes") : tr("No")) : tr("Unknown")));
     rows.push_back(InformationRow(tr("Local addresses"), local_addresses));
     rows.push_back(InformationRow(tr("Warnings"), warning_text));
     return rows;
@@ -982,64 +932,84 @@ QVariantList NodeModel::nodeInformationRows()
 
 void NodeModel::showRuntimeMessageBox(const QString& message, unsigned int style)
 {
-    if (QThread::currentThread() == thread()) {
-        showRuntimeDialogOnGuiThread(message, style, /*question=*/false);
+    auto request = std::make_shared<RuntimeDialogRequest>();
+    request->message = message;
+    request->style = style;
+    request->question = false;
+    request->blocking = (style & CClientUIInterface::MODAL) != 0 && !guithread::IsOnGuiThread();
+
+    if (guithread::IsOnGuiThread()) {
+        enqueueRuntimeDialogOnGui(request);
         return;
     }
 
-    if (!(style & CClientUIInterface::MODAL)) {
-        QMetaObject::invokeMethod(this, [this, message, style] {
-            showRuntimeDialogOnGuiThread(message, style, /*question=*/false);
-        }, Qt::QueuedConnection);
-        return;
+    std::future<bool> future;
+    if (request->blocking) future = request->promise.get_future();
+    guithread::PostToGui([target = m_drain_target, request] {
+        if (auto* self = target->load(std::memory_order_acquire)) {
+            self->enqueueRuntimeDialogOnGui(request);
+        } else {
+            request->resolve(false);
+        }
+    });
+    if (request->blocking) {
+        (void)future.get();
     }
-
-    QMetaObject::invokeMethod(this, [this, message, style] {
-        showRuntimeDialogOnGuiThread(message, style, /*question=*/false);
-    }, Qt::BlockingQueuedConnection);
 }
 
 bool NodeModel::showRuntimeQuestion(const QString& message, unsigned int style)
 {
-    if (QThread::currentThread() == thread()) {
-        return showRuntimeDialogOnGuiThread(message, style, /*question=*/true);
-    }
-
-    bool result{false};
-    QMetaObject::invokeMethod(this, [this, &result, message, style] {
-        result = showRuntimeDialogOnGuiThread(message, style, /*question=*/true);
-    }, Qt::BlockingQueuedConnection);
-    return result;
-}
-
-bool NodeModel::showRuntimeDialogOnGuiThread(const QString& message, unsigned int style, bool question)
-{
-    if (m_shutdown_requested || m_workers_stopping) return false;
-    if (!m_runtime_dialogs_enabled && !question) {
-        if (style & CClientUIInterface::ICON_WARNING) {
-            recordStartupWarningMessage(message);
-            return false;
-        }
-        if (!(style & CClientUIInterface::MODAL)) {
-            if (style & CClientUIInterface::ICON_ERROR) {
-                recordStartupErrorMessage(message);
-            }
-            return false;
-        }
-    }
-
-    const bool blocking{(style & CClientUIInterface::MODAL) || question};
-    auto request{std::make_shared<RuntimeDialogRequest>()};
+    auto request = std::make_shared<RuntimeDialogRequest>();
     request->message = message;
     request->style = style;
-    request->question = question;
-    if (!m_runtime_dialogs_enabled && (question || (style & CClientUIInterface::ICON_ERROR))) {
-        m_startup_failure_dialog_shown = true;
+    request->question = true;
+    request->blocking = !guithread::IsOnGuiThread();
+
+    if (guithread::IsOnGuiThread()) {
+        QEventLoop loop;
+        request->on_gui_resolved = [&loop] { loop.quit(); };
+        enqueueRuntimeDialogOnGui(request);
+        if (!request->resolved.load(std::memory_order_acquire)) {
+            loop.exec();
+        }
+        request->on_gui_resolved = {};
+        return request->answer;
     }
 
-    QEventLoop loop;
-    if (blocking) {
-        request->loop = &loop;
+    auto future = request->promise.get_future();
+    guithread::PostToGui([target = m_drain_target, request] {
+        if (auto* self = target->load(std::memory_order_acquire)) {
+            self->enqueueRuntimeDialogOnGui(request);
+        } else {
+            request->resolve(false);
+        }
+    });
+    return future.get();
+}
+
+void NodeModel::enqueueRuntimeDialogOnGui(const std::shared_ptr<RuntimeDialogRequest>& request)
+{
+    if (m_shutdown_requested || m_workers_stopping) {
+        request->resolve(false);
+        return;
+    }
+    if (!m_runtime_dialogs_enabled && !request->question) {
+        if (request->style & CClientUIInterface::ICON_WARNING) {
+            recordStartupWarningMessage(request->message);
+            request->resolve(false);
+            return;
+        }
+        if (!(request->style & CClientUIInterface::MODAL)) {
+            if (request->style & CClientUIInterface::ICON_ERROR) {
+                recordStartupErrorMessage(request->message);
+            }
+            request->resolve(false);
+            return;
+        }
+    }
+
+    if (!m_runtime_dialogs_enabled && (request->question || (request->style & CClientUIInterface::ICON_ERROR))) {
+        m_startup_failure_dialog_shown = true;
     }
 
     if (m_runtime_dialog_active) {
@@ -1047,17 +1017,18 @@ bool NodeModel::showRuntimeDialogOnGuiThread(const QString& message, unsigned in
     } else {
         showRuntimeDialogRequest(request);
     }
+}
 
-    if (!blocking) {
-        return false;
+void NodeModel::resolveAllRuntimeDialogs()
+{
+    if (m_runtime_dialog_active) {
+        m_runtime_dialog_active->resolve(false);
+        m_runtime_dialog_active.reset();
     }
-
-    if (!request->answered) {
-        loop.exec();
+    while (!m_runtime_dialog_queue.empty()) {
+        m_runtime_dialog_queue.front()->resolve(false);
+        m_runtime_dialog_queue.pop_front();
     }
-    request->loop = nullptr;
-
-    return request->answer;
 }
 
 void NodeModel::showRuntimeDialogRequest(const std::shared_ptr<RuntimeDialogRequest>& request)
@@ -1079,12 +1050,7 @@ void NodeModel::answerRuntimeDialog(unsigned int button)
     }
 
     auto answered_dialog{std::move(m_runtime_dialog_active)};
-    answered_dialog->button = button;
-    answered_dialog->answer = button == CClientUIInterface::BTN_OK;
-    answered_dialog->answered = true;
-    if (answered_dialog->loop) {
-        answered_dialog->loop->quit();
-    }
+    answered_dialog->resolve(button == CClientUIInterface::BTN_OK);
 
     if (!m_runtime_dialog_queue.empty()) {
         auto next_dialog{m_runtime_dialog_queue.front()};
@@ -1104,49 +1070,6 @@ void NodeModel::showRuntimeDialogForTest(const QString& message, unsigned int st
     request->message = message;
     request->style = style;
     request->question = question;
-
-    if (m_runtime_dialog_active) {
-        m_runtime_dialog_queue.push_back(request);
-    } else {
-        showRuntimeDialogRequest(request);
-    }
+    enqueueRuntimeDialogOnGui(request);
 }
 #endif
-
-void NodeModel::ConnectToBannedListChangedSignal()
-{
-    assert(!m_handler_notify_banned_list_changed);
-    m_handler_notify_banned_list_changed = m_node.handleBannedListChanged([state = m_notifications] {
-        std::lock_guard lock{state->mutex};
-        state->bans = true;
-        state->schedule();
-    });
-}
-
-void NodeModel::unsubscribeFromCoreSignals()
-{
-    if (m_handler_notify_block_tip) {
-        m_handler_notify_block_tip->disconnect();
-    }
-    if (m_handler_notify_header_tip) {
-        m_handler_notify_header_tip->disconnect();
-    }
-    if (m_handler_notify_num_peers_changed) {
-        m_handler_notify_num_peers_changed->disconnect();
-    }
-    if (m_handler_notify_network_active_changed) {
-        m_handler_notify_network_active_changed->disconnect();
-    }
-    if (m_handler_notify_alert_changed) {
-        m_handler_notify_alert_changed->disconnect();
-    }
-    if (m_handler_message_box) {
-        m_handler_message_box->disconnect();
-    }
-    if (m_handler_question) {
-        m_handler_question->disconnect();
-    }
-    if (m_handler_notify_banned_list_changed) {
-        m_handler_notify_banned_list_changed->disconnect();
-    }
-}

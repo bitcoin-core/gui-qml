@@ -1,25 +1,25 @@
-// Copyright (c) 2023 The Bitcoin Core developers
+// Copyright (c) 2023-2026 The Bitcoin Core developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #ifndef BITCOIN_QML_MODELS_NETWORKTRAFFICTOWER_H
 #define BITCOIN_QML_MODELS_NETWORKTRAFFICTOWER_H
 
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
+
 #include <QObject>
 #include <QQueue>
+#include <QTimer>
 
-namespace interfaces {
-class Node;
-}
-
-class NetworkTrafficWorker;
-class QThread;
+#include <atomic>
+#include <memory>
 
 class NetworkTrafficTower : public QObject
 {
     Q_OBJECT
-    // Raw samples are always retained by the worker. Active only controls
-    // whether derived history snapshots are copied to the GUI thread.
+    // Raw samples are always retained off-GUI. Active only controls whether
+    // derived history snapshots are published to the GUI thread.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(quint64 totalBytesReceived READ totalBytesReceived NOTIFY totalBytesReceivedChanged)
     Q_PROPERTY(quint64 totalBytesSent READ totalBytesSent NOTIFY totalBytesSentChanged)
@@ -29,7 +29,7 @@ class NetworkTrafficTower : public QObject
     Q_PROPERTY(QQueue<float> sentRateList READ sentRateList NOTIFY sentRateListChanged)
 
 public:
-    explicit NetworkTrafficTower(interfaces::Node& node, int sample_interval_ms = 1000);
+    explicit NetworkTrafficTower(NodeSession& session, int sample_interval_ms = 1000);
     ~NetworkTrafficTower() override;
     void startSampling();
     void beginShutdown();
@@ -58,8 +58,18 @@ Q_SIGNALS:
     void sentRateListChanged();
 
 private:
-    NetworkTrafficWorker* m_worker{nullptr};
-    QThread* m_worker_thread{nullptr};
+    struct SamplerState;
+    struct TrafficSnapshot;
+
+    void scheduleSample();
+    void applySnapshot(TrafficSnapshot snapshot);
+
+    NodeSession& m_session;
+    execution::Strand m_strand;
+    std::shared_ptr<SamplerState> m_state;
+    std::shared_ptr<std::atomic<NetworkTrafficTower*>> m_drain_target;
+    execution::AsyncTask m_sample_task;
+    QTimer m_timer;
     bool m_active{false};
     bool m_stopping{false};
     bool m_sampling_started{false};

@@ -7,16 +7,15 @@
 
 #include <net.h>
 #include <net_processing.h>
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
 
 #include <QAbstractListModel>
-#include <QList>
 #include <QModelIndex>
 #include <QStringList>
 #include <QVariant>
 
-namespace interfaces {
-class Node;
-}
+#include <vector>
 
 QT_BEGIN_NAMESPACE
 class QTimer;
@@ -34,9 +33,9 @@ class PeerListModel : public QAbstractListModel
     Q_OBJECT
 
 public:
-    explicit PeerListModel(interfaces::Node& node, QObject* parent, bool backend_ready = true);
+    explicit PeerListModel(NodeSession& session, QObject* parent, bool backend_ready = true);
     void backendInitialized();
-    ~PeerListModel();
+    ~PeerListModel() override;
 
     Q_INVOKABLE
     void startAutoRefresh();
@@ -68,8 +67,11 @@ public Q_SLOTS:
     void refresh();
 
 private:
-    QList<CNodeCombinedStats> m_peers_data{};
-    interfaces::Node& m_node;
+    void applyPeers(std::vector<CNodeCombinedStats> next);
+
+    std::vector<CNodeCombinedStats> m_peers_data{};
+    NodeSession& m_session;
+    execution::AsyncTask m_refresh_task;
     QTimer* m_timer{nullptr};
     bool m_stopping{false};
     bool m_backend_ready;

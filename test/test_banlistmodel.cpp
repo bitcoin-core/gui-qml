@@ -5,9 +5,12 @@
 #include <QtTest/QtTest>
 
 #include <QSet>
+#include <QSignalSpy>
 
-#include <test/mocks/mocknode.h>
 #include <qml/models/banlistmodel.h>
+#include <test/mocks/mocknode.h>
+#include <test/mocks/testsession.h>
+#include <test/qt_test_registry.h>
 #include <util/translation.h>
 
 #include <netbase.h>
@@ -17,6 +20,8 @@
 #include <utility>
 
 namespace {
+constexpr int ASYNC_TIMEOUT_MS{2'000};
+
 CSubNet ParseSubnet(const std::string& subnet)
 {
     CSubNet parsed = LookupSubNet(subnet);
@@ -41,7 +46,7 @@ class BanListModelTests : public QObject
 private Q_SLOTS:
     void refreshPopulatesRolesAndRows();
     void unbanAtTargetsSelectedSubnet();
-    void unbanAtReturnsFalseWhenNodeRejectsSubnet();
+    void unbanAtReportsFalseWhenNodeRejectsSubnet();
     void unbanAtIgnoresInvalidRows();
 };
 
@@ -59,13 +64,14 @@ void BanListModelTests::refreshPopulatesRolesAndRows()
         return true;
     };
 
-    BanListModel model{node, nullptr};
+    TestNodeSession ts{node};
+    BanListModel model{ts.session, nullptr};
     QSignalSpy count_spy(&model, &BanListModel::countChanged);
 
     model.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 2, ASYNC_TIMEOUT_MS);
 
     QCOMPARE(node.calls.getBanned.load(), 1);
-    QCOMPARE(model.count(), 2);
     QCOMPARE(model.rowCount(), 2);
     QCOMPARE(model.rowCount(model.index(0, 0)), 0);
     QCOMPARE(count_spy.count(), 1);
@@ -103,21 +109,25 @@ void BanListModelTests::unbanAtTargetsSelectedSubnet()
         return true;
     };
 
-    BanListModel model{node, nullptr};
+    TestNodeSession ts{node};
+    BanListModel model{ts.session, nullptr};
     model.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, ASYNC_TIMEOUT_MS);
 
-    bool received_expected_subnet{false};
+    std::atomic<bool> received_expected_subnet{false};
     node.unban_fn = [&](const CSubNet& value) {
         received_expected_subnet = value.ToString() == subnet.ToString();
         return true;
     };
+    QSignalSpy unban_spy(&model, &BanListModel::unbanFinished);
     QVERIFY(model.unbanAt(0));
-    QCOMPARE(node.calls.getBanned.load(), 1);
+    QTRY_COMPARE_WITH_TIMEOUT(unban_spy.count(), 1, ASYNC_TIMEOUT_MS);
+    QCOMPARE(unban_spy.at(0).at(0).toBool(), true);
     QCOMPARE(node.calls.unban.load(), 1);
-    QVERIFY(received_expected_subnet);
+    QVERIFY(received_expected_subnet.load());
 }
 
-void BanListModelTests::unbanAtReturnsFalseWhenNodeRejectsSubnet()
+void BanListModelTests::unbanAtReportsFalseWhenNodeRejectsSubnet()
 {
     banmap_t banned;
     banned.emplace(ParseSubnet("10.0.0.0/8"), MakeBanEntry(1'900'000'000));
@@ -128,12 +138,16 @@ void BanListModelTests::unbanAtReturnsFalseWhenNodeRejectsSubnet()
         return true;
     };
 
-    BanListModel model{node, nullptr};
+    TestNodeSession ts{node};
+    BanListModel model{ts.session, nullptr};
     model.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, ASYNC_TIMEOUT_MS);
 
     node.unban_fn = [](const CSubNet&) { return false; };
-    QVERIFY(!model.unbanAt(0));
-    QCOMPARE(node.calls.getBanned.load(), 1);
+    QSignalSpy unban_spy(&model, &BanListModel::unbanFinished);
+    QVERIFY(model.unbanAt(0));
+    QTRY_COMPARE_WITH_TIMEOUT(unban_spy.count(), 1, ASYNC_TIMEOUT_MS);
+    QCOMPARE(unban_spy.at(0).at(0).toBool(), false);
     QCOMPARE(node.calls.unban.load(), 1);
 }
 
@@ -148,19 +162,16 @@ void BanListModelTests::unbanAtIgnoresInvalidRows()
         return true;
     };
 
-    BanListModel model{node, nullptr};
+    TestNodeSession ts{node};
+    BanListModel model{ts.session, nullptr};
     model.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, ASYNC_TIMEOUT_MS);
 
     QVERIFY(!model.unbanAt(-1));
-    QVERIFY(!model.unbanAt(42));
-    QCOMPARE(node.calls.getBanned.load(), 1);
+    QVERIFY(!model.unbanAt(1));
     QCOMPARE(node.calls.unban.load(), 0);
 }
 
-#ifdef BITCOINQML_NO_TEST_MAIN
-#include <test/qt_test_registry.h>
 BITCOINQML_REGISTER_QT_TEST(BanListModelTests)
-#else
-QTEST_MAIN(BanListModelTests)
-#endif
+
 #include "test_banlistmodel.moc"

@@ -8,31 +8,29 @@
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
 #include <clientversion.h>
+#include <qml/asynctask.h>
 #include <qml/models/syncprogresstracker.h>
-#include <qml/backendexecutor.h>
+#include <qml/nodesession.h>
 
+#include <atomic>
 #include <deque>
+#include <future>
 #include <memory>
+#include <vector>
 
 #include <QObject>
 #include <QElapsedTimer>
 #include <QStringList>
 #include <QString>
+#include <QTimer>
 #include <QVariantList>
 
 inline constexpr char DEFAULT_PROXY_HOST[]{"127.0.0.1"};
 inline constexpr uint16_t DEFAULT_PROXY_PORT{9050};
 
 QT_BEGIN_NAMESPACE
-class QThread;
-class QTimer;
 class QTimerEvent;
-class QEventLoop;
 QT_END_NAMESPACE
-
-namespace interfaces {
-class Node;
-}
 
 /** Model for Bitcoin network client. */
 class NodeModel : public QObject
@@ -78,8 +76,8 @@ class NodeModel : public QObject
 
 public:
     // Pass false while appInitMain can still install backend services.
-    // Node must outlive workDrained(); shutdown never waits for its queries on GUI.
-    explicit NodeModel(interfaces::Node& node, bool backend_ready = true);
+    // NodeSession must outlive workDrained(); shutdown never waits for its queries on GUI.
+    explicit NodeModel(NodeSession& session, bool backend_ready = true);
     ~NodeModel() override;
     void beginShutdown();
     bool isDrained() const { return m_drained; }
@@ -130,8 +128,8 @@ public:
     unsigned int runtimeDialogButtons() const { return m_runtime_dialog_buttons; }
     bool runtimeDialogQuestion() const { return m_runtime_dialog_question; }
 
-    Q_INVOKABLE float getTotalBytesReceived() const { return (float)m_node.getTotalBytesRecv(); }
-    Q_INVOKABLE float getTotalBytesSent() const { return (float)m_node.getTotalBytesSent(); }
+    Q_INVOKABLE float getTotalBytesReceived() const { return static_cast<float>(m_cached_bytes_recv); }
+    Q_INVOKABLE float getTotalBytesSent() const { return static_cast<float>(m_cached_bytes_sent); }
     Q_INVOKABLE void refreshMempoolInfo();
 
     Q_INVOKABLE void startNodeInitializionThread();
@@ -193,25 +191,35 @@ protected:
 private:
     struct Notifications;
     struct StatusSnapshot;
+    NodeSession& m_session;
+    execution::Strand m_strand;
+    std::shared_ptr<std::atomic<NodeModel*>> m_drain_target;
     std::shared_ptr<Notifications> m_notifications;
-    BackendExecutor m_snapshots;
-    std::shared_ptr<BackendExecutor> m_commands{std::make_shared<BackendExecutor>()};
+    std::shared_ptr<std::vector<std::unique_ptr<interfaces::Handler>>> m_handlers;
+    execution::AsyncTask m_status_task;
+    execution::AsyncTask m_mempool_task;
+    execution::AsyncTask m_network_action_task;
+    execution::AsyncTask m_peer_action_task;
+    execution::AsyncTask m_shutdown_poll_task;
     bool m_status_ready{false};
-    bool m_status_pending{false};
-    bool m_status_again{false};
     bool m_network_known{false};
     bool m_network_action_pending{false};
     bool m_network_desired_pause{false};
     QString m_network_action_error;
-    bool m_shutdown_poll_pending{false};
     bool m_drained{false};
     bool m_seen_block_tip{false};
     bool m_seen_header_tip{false};
     qint64 m_block_tip_time{0};
+    int64_t m_cached_bytes_recv{0};
+    int64_t m_cached_bytes_sent{0};
+    int m_cached_node_blocks{0};
+    int64_t m_cached_last_block_time{0};
+    int m_cached_header_height{0};
+    int64_t m_cached_header_time{0};
+    QString m_cached_local_addresses;
     void detachNotifications();
     void publishNotifications();
     void refreshStatus();
-    void finishDrain();
     void submitNetworkAction();
 
     struct MempoolInfo {
@@ -224,10 +232,20 @@ private:
         QString message;
         unsigned int style{0};
         bool question{false};
+        bool blocking{false};
         bool answer{false};
-        bool answered{false};
-        unsigned int button{0};
-        QEventLoop* loop{nullptr};
+        std::atomic_bool resolved{false};
+        std::promise<bool> promise;
+        std::function<void()> on_gui_resolved;
+
+        void resolve(bool value)
+        {
+            if (!resolved.exchange(true, std::memory_order_acq_rel)) {
+                answer = value;
+                if (blocking) promise.set_value(value);
+                if (on_gui_resolved) on_gui_resolved();
+            }
+        }
     };
 
     // Properties that are exposed to QML.
@@ -279,29 +297,9 @@ private:
 
     SyncProgressTracker m_sync_progress_tracker;
     QElapsedTimer m_sync_progress_clock;
+    QTimer m_mempool_info_timer;
 
-    interfaces::Node& m_node;
-    QObject* m_mempool_info_worker{nullptr};
-    QThread* m_mempool_info_thread{nullptr};
-    QTimer* m_mempool_info_timer{nullptr};
-    std::unique_ptr<interfaces::Handler> m_handler_notify_block_tip;
-    std::unique_ptr<interfaces::Handler> m_handler_notify_header_tip;
-    std::unique_ptr<interfaces::Handler> m_handler_notify_num_peers_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_notify_network_active_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_notify_alert_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_message_box;
-    std::unique_ptr<interfaces::Handler> m_handler_question;
-    std::unique_ptr<interfaces::Handler> m_handler_notify_banned_list_changed;
-
-    void ConnectToBlockTipSignal();
-    void ConnectToHeaderTipSignal();
-    void ConnectToNumConnectionsChangedSignal();
-    void ConnectToNetworkActiveChangedSignal();
-    void ConnectToAlertChangedSignal();
-    void ConnectToRuntimeDialogSignals();
-    void ConnectToBannedListChangedSignal();
-    void unsubscribeFromCoreSignals();
-    void initializeMempoolInfoPolling();
+    void registerCoreHandlers();
     void recordStartupErrorMessage(const QString& message);
     void recordStartupWarningMessage(const QString& message);
     void showStartupWarnings();
@@ -312,10 +310,9 @@ private:
     void updateSyncCompletion();
     void showRuntimeMessageBox(const QString& message, unsigned int style);
     bool showRuntimeQuestion(const QString& message, unsigned int style);
-    bool showRuntimeDialogOnGuiThread(const QString& message, unsigned int style, bool question);
+    void enqueueRuntimeDialogOnGui(const std::shared_ptr<RuntimeDialogRequest>& request);
     void showRuntimeDialogRequest(const std::shared_ptr<RuntimeDialogRequest>& request);
-    void requestMempoolInfoRefresh();
-    void fetchMempoolInfo();
+    void resolveAllRuntimeDialogs();
     void applyMempoolInfo(const MempoolInfo& info);
 };
 

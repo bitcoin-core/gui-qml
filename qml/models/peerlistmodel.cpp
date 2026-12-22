@@ -5,21 +5,24 @@
 #include <qml/models/peerlistmodel.h>
 
 #include <interfaces/node.h>
+#include <qml/models/sortedlistdiff.h>
 #include <qml/peerstatsutil.h>
 
-#include <QList>
 #include <QTimer>
 
-#include <cassert>
 #include <chrono>
+#include <optional>
 #include <utility>
 
 namespace {
 constexpr auto MODEL_UPDATE_DELAY{std::chrono::milliseconds{250}};
-}
+} // namespace
 
-PeerListModel::PeerListModel(interfaces::Node& node, QObject* parent, bool backend_ready)
-    : QAbstractListModel(parent), m_node(node), m_backend_ready(backend_ready)
+PeerListModel::PeerListModel(NodeSession& session, QObject* parent, bool backend_ready)
+    : QAbstractListModel(parent),
+      m_session(session),
+      m_refresh_task(session.nodeStrand(), execution::SingleFlightPolicy::Coalesce),
+      m_backend_ready(backend_ready)
 {
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &PeerListModel::refresh);
@@ -28,7 +31,10 @@ PeerListModel::PeerListModel(interfaces::Node& node, QObject* parent, bool backe
     refresh();
 }
 
-PeerListModel::~PeerListModel() = default;
+PeerListModel::~PeerListModel()
+{
+    beginShutdown();
+}
 
 void PeerListModel::startAutoRefresh()
 {
@@ -55,18 +61,19 @@ void PeerListModel::beginShutdown()
 {
     m_stopping = true;
     stopAutoRefresh();
+    m_refresh_task.stop();
 }
 
 int PeerListModel::rowCount(const QModelIndex& parent) const
 {
     if (parent.isValid()) return 0;
-    return m_peers_data.size();
+    return static_cast<int>(m_peers_data.size());
 }
 
 QVariant PeerListModel::data(const QModelIndex& index, int role) const
 {
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_peers_data.size()) return {};
-    const CNodeCombinedStats& rec = m_peers_data.at(index.row());
+    if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return {};
+    const CNodeCombinedStats& rec = m_peers_data.at(static_cast<size_t>(index.row()));
 
     switch (role) {
     case NetNodeId:
@@ -125,39 +132,60 @@ Qt::ItemFlags PeerListModel::flags(const QModelIndex& index) const
 void PeerListModel::refresh()
 {
     if (m_stopping || !m_backend_ready) return;
-    interfaces::Node::NodesStats nodes_stats;
-    if (!m_node.getNodesStats(nodes_stats)) return;
-
-    decltype(m_peers_data) new_peers_data;
-    new_peers_data.reserve(nodes_stats.size());
-    for (const auto& node_stats : nodes_stats) {
-        const CNodeCombinedStats stats{std::get<0>(node_stats), std::get<2>(node_stats), std::get<1>(node_stats)};
-        new_peers_data.append(stats);
-    }
-
-    const bool count_changed = m_peers_data.size() != new_peers_data.size();
-    bool order_changed{false};
-    if (!count_changed) {
-        for (int i = 0; i < m_peers_data.size(); ++i) {
-            if (m_peers_data.at(i).nodeStats.nodeid != new_peers_data.at(i).nodeStats.nodeid) {
-                order_changed = true;
-                break;
+    m_refresh_task.run(
+        [node = &m_session.unsafeNodeForStrand()]() -> std::optional<std::vector<CNodeCombinedStats>> {
+            interfaces::Node::NodesStats nodes_stats;
+            if (!node->getNodesStats(nodes_stats)) return std::nullopt;
+            std::vector<CNodeCombinedStats> result;
+            result.reserve(nodes_stats.size());
+            for (const auto& node_stats : nodes_stats) {
+                result.push_back(CNodeCombinedStats{std::get<0>(node_stats), std::get<2>(node_stats), std::get<1>(node_stats)});
             }
+            return result;
+        },
+        [this](std::optional<std::vector<CNodeCombinedStats>> next) {
+            if (m_stopping || !next) return;
+            applyPeers(std::move(*next));
+        });
+}
+
+void PeerListModel::applyPeers(std::vector<CNodeCombinedStats> next)
+{
+    struct Hooks {
+        PeerListModel* self;
+        bool exists() const { return true; }
+        bool alive() const { return true; }
+        void beginInsert(int first, int last) { self->beginInsertRows({}, first, last); }
+        void endInsert() { self->endInsertRows(); }
+        void beginRemove(int first, int last) { self->beginRemoveRows({}, first, last); }
+        void endRemove() { self->endRemoveRows(); }
+        void emitChanged(int first, int last)
+        {
+            Q_EMIT self->dataChanged(self->index(first, 0), self->index(last, 0));
         }
-    }
-
-    if (count_changed || order_changed) {
-        beginResetModel();
-        m_peers_data = std::move(new_peers_data);
-        endResetModel();
-        return;
-    }
-
-    m_peers_data = std::move(new_peers_data);
-
-    if (rowCount() > 0) {
-        const auto top_left = index(0, 0);
-        const auto bottom_right = index(rowCount() - 1, 0);
-        Q_EMIT dataChanged(top_left, bottom_right);
-    }
+        bool reorder(const std::function<void()>& apply, const std::vector<int>& old_to_new)
+        {
+            Q_EMIT self->layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+            const auto persistent = self->persistentIndexList();
+            QModelIndexList updated;
+            updated.reserve(persistent.size());
+            for (const auto& idx : persistent) {
+                const int old_row = idx.row();
+                const int new_row = (old_row >= 0 && static_cast<size_t>(old_row) < old_to_new.size())
+                    ? old_to_new[static_cast<size_t>(old_row)]
+                    : -1;
+                updated.push_back(new_row >= 0 ? self->index(new_row, idx.column()) : QModelIndex{});
+            }
+            apply();
+            self->changePersistentIndexList(persistent, updated);
+            Q_EMIT self->layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+            return true;
+        }
+    };
+    // Always treat surviving peers as updated so dynamic age/traffic/ping roles refresh.
+    listdiff::ApplyKeyed(
+        m_peers_data, std::move(next),
+        [](const CNodeCombinedStats& s) { return s.nodeStats.nodeid; },
+        [](const CNodeCombinedStats&, const CNodeCombinedStats&) { return false; },
+        Hooks{this});
 }

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <QtTest/QtTest>
+#include <test/mocks/testsession.h>
 
 #include <test/mocks/mocknode.h>
 #include <qml/models/peerdetailsmodel.h>
@@ -71,8 +72,10 @@ void PeerListModelTests::mapsRoleData()
         return true;
     };
 
-    PeerListModel model{node, nullptr};
-    QCOMPARE(model.rowCount(), 1);
+    TestNodeSession ts{node};
+
+    PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 1);
     QCOMPARE(model.rowCount(model.index(0, 0)), 0);
 
     const QModelIndex index = model.index(0, 0);
@@ -139,17 +142,19 @@ void PeerListModelTests::refreshUpdatesRows()
         return true;
     };
 
-    PeerListModel model{node, nullptr};
-    QCOMPARE(model.rowCount(), 2);
+    TestNodeSession ts{node};
+
+    PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 2);
     QCOMPARE(model.data(model.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 1LL);
     QCOMPARE(model.data(model.index(1, 0), PeerListModel::NetNodeId).toLongLong(), 2LL);
 
     model.refresh();
-    QCOMPARE(model.rowCount(), 1);
+    QTRY_COMPARE(model.rowCount(), 1);
     QCOMPARE(model.data(model.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 2LL);
 
     model.refresh();
-    QCOMPARE(model.rowCount(), 2);
+    QTRY_COMPARE(model.rowCount(), 2);
     QCOMPARE(model.data(model.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 2LL);
     QCOMPARE(model.data(model.index(1, 0), PeerListModel::NetNodeId).toLongLong(), 3LL);
     QCOMPARE(node.calls.getNodesStats.load(), 3);
@@ -168,14 +173,16 @@ void PeerListModelTests::refreshHandlesGetNodesStatsFailure()
         return false;
     };
 
-    PeerListModel model{node, nullptr};
-    QCOMPARE(model.rowCount(), 1);
+    TestNodeSession ts{node};
+
+    PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 1);
     QCOMPARE(model.data(model.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 1LL);
 
     model.refresh();
-    QCOMPARE(model.rowCount(), 1);
+    QTRY_COMPARE(model.rowCount(), 1);
     QCOMPARE(model.data(model.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 1LL);
-    QCOMPARE(node.calls.getNodesStats.load(), 2);
+    QTRY_COMPARE(node.calls.getNodesStats.load(), 2);
 }
 
 void PeerListModelTests::startStopAutoRefresh()
@@ -190,7 +197,9 @@ void PeerListModelTests::startStopAutoRefresh()
         return true;
     };
 
-    PeerListModel model{node, nullptr};
+    TestNodeSession ts{node};
+
+    PeerListModel model{ts.session, nullptr};
     const int calls_after_ctor = get_nodes_stats_calls;
     QCOMPARE(calls_after_ctor, 1);
 
@@ -241,7 +250,9 @@ void PeerListModelTests::sortProxySortsByRoles()
         return true;
     };
 
-    PeerListModel model{node, nullptr};
+    TestNodeSession ts{node};
+
+    PeerListModel model{ts.session, nullptr};
     PeerListSortProxy proxy{nullptr};
     proxy.setSourceModel(&model);
 

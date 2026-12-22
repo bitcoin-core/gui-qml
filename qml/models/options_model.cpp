@@ -178,13 +178,17 @@ OptionsQmlModel::Snapshot OptionsQmlModel::readSnapshot(interfaces::Node& node, 
     return result;
 }
 
-OptionsQmlModel::OptionsQmlModel(interfaces::Node& node, ArgsManager& args)
-    : m_node{node}, m_args{args}
+OptionsQmlModel::OptionsQmlModel(NodeSession& session, PreferencesStore& preferences, ArgsManager& args)
+    : m_session{session},
+      m_preferences{preferences},
+      m_args{args},
+      m_alive{std::make_shared<std::atomic<OptionsQmlModel*>>(this)},
+      m_signer_task{preferences.strand(), execution::SingleFlightPolicy::CancelPrevious},
+      m_datadir_task{preferences.strand(), execution::SingleFlightPolicy::RejectIfBusy}
 {
     buildAvailableLanguages();
     resetDirtySnapshots();
     refreshCoreSettingStatuses();
-    connect(&m_executor, &BackendExecutor::drained, this, &OptionsQmlModel::shutdownFinished);
     m_core_settings.setBeforeChangeHandler([this](CoreSettingsModel::ChangeOrigin) {
         m_core_change_dirty_snapshot = dirtySnapshot();
     });
@@ -196,21 +200,33 @@ OptionsQmlModel::OptionsQmlModel(interfaces::Node& node, ArgsManager& args)
 
 OptionsQmlModel::~OptionsQmlModel()
 {
-    // Normal application shutdown enrolls this worker before interrupting Core.
-    // Early startup failures and isolated model owners must preserve Node/Args
-    // until the accepted work drains too, while continuing GUI event delivery.
-    QEventLoop loop;
-    connect(&m_executor, &BackendExecutor::drained, &loop, &QEventLoop::quit);
-    beginShutdown();
-    while (!m_executor.isDrained()) loop.exec();
+    m_alive->store(nullptr, std::memory_order_release);
+    m_stopping = true;
+    m_signer_task.stop();
+    m_datadir_task.stop();
 }
 
 void OptionsQmlModel::beginShutdown()
 {
     if (m_stopping) return;
     m_stopping = true;
+    m_signer_task.stop();
+    m_datadir_task.stop();
     refreshCoreSettingStatuses();
-    m_executor.shutdown();
+    const bool posted = m_preferences.strand().post([alive = m_alive] {
+        guithread::PostToGui([alive] {
+            if (auto* self = alive->load(std::memory_order_acquire)) {
+                Q_EMIT self->shutdownFinished();
+            }
+        });
+    });
+    if (!posted) {
+        guithread::PostToGui([alive = m_alive] {
+            if (auto* self = alive->load(std::memory_order_acquire)) {
+                Q_EMIT self->shutdownFinished();
+            }
+        });
+    }
 }
 
 void OptionsQmlModel::setError(const QString& error)
@@ -294,19 +310,34 @@ void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsMa
     if (m_pending_commands++ == 0) setError({});
     const quint64 revision = ++m_command_revision;
     setPending(true);
-    m_executor.submit(this, [node = &m_node, args = &m_args, command = std::move(command)] {
-        const QString error = command(*node, *args);
-        return std::make_pair(readSnapshot(*node, *args), error);
-    }, [this, revision](auto result) {
-        if (revision == m_command_revision) applySnapshot(std::move(result.first));
-        if (!result.second.isEmpty()) setError(result.second);
+    const bool posted = m_preferences.strand().post(
+        [alive = m_alive, node = &m_session.unsafeNodeForStrand(), args = &m_args,
+         command = std::move(command), revision] {
+            std::optional<std::pair<Snapshot, QString>> result;
+            std::exception_ptr failure;
+            try {
+                const QString error = command(*node, *args);
+                result.emplace(readSnapshot(*node, *args), error);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            guithread::PostToGui([alive, revision, result = std::move(result), failure]() mutable {
+                auto* self = alive->load(std::memory_order_acquire);
+                if (!self) return;
+                if (failure) {
+                    try { std::rethrow_exception(failure); }
+                    catch (const std::exception& error) { self->setError(QString::fromUtf8(error.what())); }
+                    catch (...) { self->setError(tr("Unable to load or save settings.")); }
+                } else if (result) {
+                    if (revision == self->m_command_revision) self->applySnapshot(std::move(result->first));
+                    if (!result->second.isEmpty()) self->setError(result->second);
+                }
+                if (--self->m_pending_commands == 0) self->setPending(false);
+            });
+        });
+    if (!posted) {
         if (--m_pending_commands == 0) setPending(false);
-    }, [this](std::exception_ptr exception) {
-        try { std::rethrow_exception(exception); }
-        catch (const std::exception& error) { setError(QString::fromUtf8(error.what())); }
-        catch (...) { setError(tr("Unable to load or save settings.")); }
-        if (--m_pending_commands == 0) setPending(false);
-    });
+    }
 }
 
 bool OptionsQmlModel::connectionSettingsDirty() const
@@ -601,33 +632,28 @@ QString OptionsQmlModel::externalSignerPathValidationError(const QString& path) 
 void OptionsQmlModel::requestExternalSignerPathValidation(const QString& path)
 {
     if (m_stopping) return;
-    m_requested_signer_path = NormalizeCommandPath(path);
-    ++m_signer_validation_revision;
+    const QString normalized = NormalizeCommandPath(path);
+    m_requested_signer_path = normalized;
     m_signer_validation_pending = true;
     m_signer_validation_error.clear();
     Q_EMIT signerPathValidationChanged();
-    if (!m_signer_validation_in_flight) startSignerValidation();
-}
-
-void OptionsQmlModel::startSignerValidation()
-{
-    const QString normalized = m_requested_signer_path;
-    const quint64 revision = m_signer_validation_revision;
-    m_signer_validation_in_flight = true;
-    m_executor.submit(this, [normalized] { return SignerPathError(normalized); }, [this, normalized, revision](const QString& error) {
-        m_signer_validation_in_flight = false;
-        if (revision != m_signer_validation_revision) { startSignerValidation(); return; }
-        m_validated_signer_path = normalized;
-        m_signer_validation_error = error;
+    const bool accepted = m_signer_task.run(
+        [normalized] { return SignerPathError(normalized); },
+        [this, normalized](const QString& error) {
+            m_validated_signer_path = normalized;
+            m_signer_validation_error = error;
+            m_signer_validation_pending = false;
+            Q_EMIT signerPathValidationChanged();
+        },
+        [this](std::exception_ptr) {
+            m_signer_validation_error = tr("Unable to validate the signer path.");
+            m_signer_validation_pending = false;
+            Q_EMIT signerPathValidationChanged();
+        });
+    if (!accepted) {
         m_signer_validation_pending = false;
         Q_EMIT signerPathValidationChanged();
-    }, [this, revision](std::exception_ptr) {
-        m_signer_validation_in_flight = false;
-        if (revision != m_signer_validation_revision) { startSignerValidation(); return; }
-        m_signer_validation_error = tr("Unable to validate the signer path.");
-        m_signer_validation_pending = false;
-        Q_EMIT signerPathValidationChanged();
-    });
+    }
 }
 
 QString OptionsQmlModel::getDefaultDataDirString()
@@ -667,29 +693,37 @@ bool OptionsQmlModel::selectCustomDataDir(const QString& path)
     m_validation_pending = true;
     Q_EMIT validationPendingChanged();
     setError({});
-    m_executor.submit(this, [local_path] {
-        QString error;
-        if (!QmlDataDir::PersistGuiDataDirSelection(local_path, &error)) return error;
-        return QString{};
-    }, [this, local_path](const QString& error) {
-        m_validated_data_dir = local_path;
-        m_data_dir_validation_error = error;
-        if (error.isEmpty()) {
-            m_custom_datadir_string = local_path;
-            Q_EMIT customDataDirStringChanged(local_path);
-            setDataDir(local_path);
-        }
-        setError(error);
+    const bool accepted = m_datadir_task.run(
+        [local_path] {
+            QString error;
+            if (!QmlDataDir::PersistGuiDataDirSelection(local_path, &error)) return error;
+            return QString{};
+        },
+        [this, local_path](const QString& error) {
+            m_validated_data_dir = local_path;
+            m_data_dir_validation_error = error;
+            if (error.isEmpty()) {
+                m_custom_datadir_string = local_path;
+                Q_EMIT customDataDirStringChanged(local_path);
+                setDataDir(local_path);
+            }
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
+        },
+        [this](std::exception_ptr) {
+            const QString error = tr("Unable to select the data directory.");
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(false, error);
+        });
+    if (!accepted) {
         m_validation_pending = false;
         Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
-    }, [this](std::exception_ptr) {
-        const QString error = tr("Unable to select the data directory.");
-        setError(error);
-        m_validation_pending = false;
-        Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(false, error);
-    });
+        return false;
+    }
     return true;
 }
 
@@ -698,27 +732,34 @@ void OptionsQmlModel::useDefaultDataDir()
     if (!m_ready || m_stopping || m_pending || m_validation_pending) return;
     m_validation_pending = true;
     Q_EMIT validationPendingChanged();
-    m_executor.submit(this, [] {
-        QString error;
-        if (!QmlDataDir::PersistDefaultDataDirSelection(&error)) return error;
-        return QString{};
-    }, [this](const QString& error) {
-        if (error.isEmpty()) {
-            m_custom_datadir_string.clear();
-            Q_EMIT customDataDirStringChanged({});
-            setDataDir(m_default_data_dir);
-        }
-        setError(error);
+    const bool accepted = m_datadir_task.run(
+        [] {
+            QString error;
+            if (!QmlDataDir::PersistDefaultDataDirSelection(&error)) return error;
+            return QString{};
+        },
+        [this](const QString& error) {
+            if (error.isEmpty()) {
+                m_custom_datadir_string.clear();
+                Q_EMIT customDataDirStringChanged({});
+                setDataDir(m_default_data_dir);
+            }
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
+        },
+        [this](std::exception_ptr) {
+            const QString error = tr("Unable to select the data directory.");
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(false, error);
+        });
+    if (!accepted) {
         m_validation_pending = false;
         Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
-    }, [this](std::exception_ptr) {
-        const QString error = tr("Unable to select the data directory.");
-        setError(error);
-        m_validation_pending = false;
-        Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(false, error);
-    });
+    }
 }
 
 void OptionsQmlModel::setDataDir(QString new_data_dir)
