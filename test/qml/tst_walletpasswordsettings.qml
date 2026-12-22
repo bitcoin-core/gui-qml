@@ -192,4 +192,30 @@ TestCase {
         compare(banner.iconSource.toString(), "image://images/check")
         compare(banner.textColor, Theme.color.successText)
     }
+
+    function test_set_password_explains_older_backup_coverage() {
+        const page = createWalletPasswordSettingsPage(setPasswordComponent)
+        const intro = findChild(page, "walletPasswordIntroTextDescription")
+        verify(intro !== null)
+        verify(intro.text.indexOf("Older backups") !== -1)
+    }
+
+    function test_update_password_drops_pasted_line_endings_only_from_new_passphrase() {
+        const page = createWalletPasswordSettingsPage(updatePasswordComponent)
+        const currentField = findChild(page, "walletPasswordCurrentField")
+        const newField = findChild(page, "walletPasswordNewField")
+        const confirmField = findChild(page, "walletPasswordConfirmField")
+        verify(currentField !== null)
+        verify(newField !== null)
+        verify(confirmField !== null)
+
+        currentField.text = "existing-pass\n"
+        newField.text = "new-pass\r\n"
+        confirmField.text = "new-pass\n"
+
+        compare(currentField.text, "existing-pass\n")
+        compare(newField.text, "new-pass")
+        compare(confirmField.text, "new-pass")
+        pageLoader.sourceComponent = undefined
+    }
 }

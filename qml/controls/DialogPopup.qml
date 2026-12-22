@@ -209,6 +209,9 @@ Popup {
             verticalOffset = Theme.motion.reduced ? 0 : enterOffset
         }
         exiting = false
+        // Focus immediately so keys typed during the fade-in transition (#1134)
+        // reach initialFocusItem rather than being dropped.
+        focusContent()
     }
     onOpened: focusContent()
     onAboutToHide: exiting = true

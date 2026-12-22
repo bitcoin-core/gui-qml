@@ -9,9 +9,20 @@ LabeledTextField {
     id: root
 
     property bool passwordVisible: false
+    property bool stripTrailingLineEndings: false
     property string visibilityToggleObjectName: root.objectName.length > 0
         ? root.objectName + "VisibilityToggle"
         : ""
+
+    onTextChanged: {
+        if (!stripTrailingLineEndings) return
+        const stripped = text.replace(/[\r\n]+$/, "")
+        if (stripped !== text) {
+            const pos = Math.min(field.cursorPosition, stripped.length)
+            text = stripped
+            field.cursorPosition = pos
+        }
+    }
 
     echoMode: passwordVisible ? TextInput.Normal : TextInput.Password
     // Qt never exposes a name for a password field, so the label also goes

@@ -160,4 +160,53 @@ TestCase {
 
         compare(field.text, "")
     }
+
+    function test_reopen_starts_masked_after_reveal() {
+        const popup = createPopup()
+        const field = findObjectByName(popup, "testPassphraseField")
+        verify(field !== null)
+        compare(field.echoMode, TextInput.Password)
+
+        // Reveal password via the visibility toggle, then close and reopen (#1133).
+        let entry = field.parent
+        while (entry && entry.passwordVisible === undefined) entry = entry.parent
+        verify(entry !== null)
+        compare(entry.passwordVisible, false)
+        entry.passwordVisible = true
+        compare(field.echoMode, TextInput.Normal)
+
+        popup.close()
+        tryCompare(popup, "opened", false)
+        popup.open()
+        tryCompare(popup, "opened", true)
+
+        compare(entry.passwordVisible, false)
+        compare(field.echoMode, TextInput.Password)
+    }
+
+    function test_unlock_prompt_keeps_pasted_line_ending() {
+        const popup = createPopup()
+        const field = findObjectByName(popup, "testPassphraseField")
+        verify(field !== null)
+
+        field.text = "pass-with-newline\n"
+        compare(field.text, "pass-with-newline\n")
+    }
+
+    function test_keys_typed_immediately_on_open_reach_passphrase_field() {
+        submittedPassphrase = ""
+        submittedCount = 0
+        const popup = createTemporaryObject(popupComponent, this)
+        verify(popup !== null)
+        const field = findObjectByName(popup, "testPassphraseField")
+        verify(field !== null)
+
+        // Focus must move to the field in onAboutToShow before any enter
+        // fade-in animation finishes (#1134).
+        popup.open()
+        verify(field.activeFocus)
+        keyClick(Qt.Key_A)
+        keyClick(Qt.Key_B)
+        compare(field.text, "ab")
+    }
 }

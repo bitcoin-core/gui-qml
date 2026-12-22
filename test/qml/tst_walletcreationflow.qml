@@ -257,6 +257,11 @@ TestCase {
         create.clicked()
         verify(warning.message.indexOf("won't be able to set a password later") !== -1)
         compare(warning.visibleActions[1].role, 0)
+        // Return key must not confirm the irreversible unencrypted warning (#1139).
+        tryCompare(warning, "opened", true)
+        keyClick(Qt.Key_Return)
+        compare(warning.opened, true)
+        verify(findChild(flow, "walletCreationReadyPage") === null)
         warning.close()
         warning.visibleActions[1].triggered()
         tryVerify(function() { return findChild(flow, "walletCreationReadyPage") !== null })

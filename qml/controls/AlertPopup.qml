@@ -40,8 +40,10 @@ DialogPopup {
     // Answered by Escape; defaults to the first Cancel or Neutral action.
     property AlertAction escapeAction: null
     // Answered by Return outside a button; defaults to the only Normal action,
-    // so Return never confirms a destructive action.
+    // so Return never confirms a destructive action. Set confirmOnReturn: false
+    // on irreversible non-destructive warnings (#1139).
     property AlertAction returnAction: null
+    property bool confirmOnReturn: true
 
     property var visibleActions: [defaultAction]
     readonly property real minimumActionWidth: {
@@ -115,6 +117,7 @@ DialogPopup {
 
     function acceptAction() {
         if (returnAction) return returnAction
+        if (!confirmOnReturn) return null
         let found = null
         for (let i = 0; i < visibleActions.length; ++i) {
             if (visibleActions[i].role !== AlertAction.Normal) continue
