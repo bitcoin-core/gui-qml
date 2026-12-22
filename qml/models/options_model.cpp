@@ -53,7 +53,7 @@ QString FirstCommandToken(const QString& command)
         return {};
     }
     for (int i = 1; i <= 3; ++i) {
-        const QString captured = match.captured(i);
+        QString captured = match.captured(i);
         if (!captured.isEmpty()) {
             return captured;
         }

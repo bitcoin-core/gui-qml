@@ -887,7 +887,7 @@ bool NodeModel::banPeer(const QString& rawAddress, int64_t banDuration)
     if (banDuration <= 0) return false;
     auto addr = LookupHost(rawAddress.toStdString(), /*fAllowLookup=*/false);
     if (!addr) return false;
-    const CNetAddr target_addr = *addr;
+    const CNetAddr& target_addr = *addr;
     return m_peer_action_task.run(
         [node = &m_session.unsafeNodeForStrand(), target_addr, banDuration] {
             const bool result = node->ban(target_addr, banDuration);

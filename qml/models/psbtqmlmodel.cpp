@@ -276,7 +276,7 @@ QString PsbtQmlModel::loadFromFile(const QString& path)
 {
     CMutableTransaction empty_tx;
     PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
-    const QString error{LoadPsbtFromFile(path, psbt)};
+    QString error{LoadPsbtFromFile(path, psbt)};
     if (!error.isEmpty()) {
         setError(error);
         return error;
@@ -381,11 +381,11 @@ void PsbtQmlModel::copyToClipboard()
 QString PsbtQmlModel::saveToFile(const QString& path)
 {
     if (!m_psbt) {
-        const QString err{tr("No PSBT is loaded.")};
+        QString err{tr("No PSBT is loaded.")};
         refreshState(err);
         return err;
     }
-    const QString err{SavePsbtToFile(*m_psbt, path)};
+    QString err{SavePsbtToFile(*m_psbt, path)};
     if (!err.isEmpty()) {
         refreshState(err);
         return err;
