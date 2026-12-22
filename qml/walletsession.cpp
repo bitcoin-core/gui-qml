@@ -4,11 +4,37 @@
 
 #include <qml/walletsession.h>
 
-#include <interfaces/handler.h>
-#include <interfaces/wallet.h>
+#include <qml/nodesession.h>
 
+#include <interfaces/chain.h>
+#include <interfaces/handler.h>
+#include <interfaces/node.h>
+#include <interfaces/wallet.h>
+#include <univalue.h>
+#include <wallet/coincontrol.h>
+#include <wallet/scriptpubkeyman.h>
+#include <wallet/wallet.h>
+
+#include <algorithm>
 #include <cassert>
+#include <string>
 #include <utility>
+
+namespace {
+bool WalletUsesMultiKeyDescriptor(const wallet::CWallet& wallet)
+{
+    for (const auto* spk_man : wallet.GetActiveScriptPubKeyMans()) {
+        const auto* descriptor_spk_man = dynamic_cast<const wallet::DescriptorScriptPubKeyMan*>(spk_man);
+        if (!descriptor_spk_man) continue;
+        std::string descriptor;
+        if (descriptor_spk_man->GetDescriptorString(descriptor, /*priv=*/false) &&
+            descriptor.find("multi(") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
 
 std::shared_ptr<WalletSession> WalletSession::Create(
     execution::Executor& pool,
@@ -31,9 +57,37 @@ WalletSession::WalletSession(execution::Executor& pool,
       m_wallet(std::move(wallet))
 {
     if (m_wallet) {
-        m_wallet_name = QString::fromStdString(m_wallet->getWalletName());
+        const std::string raw_name = m_wallet->getWalletName();
+        m_wallet_name = QString::fromStdString(raw_name);
         m_has_external_signer = m_wallet->hasExternalSigner();
         m_private_keys_disabled = m_wallet->privateKeysDisabled();
+        m_initial_is_crypted = m_wallet->isCrypted();
+        m_initial_is_locked = m_wallet->isLocked();
+        m_can_get_addresses = m_wallet->canGetAddresses();
+        m_taproot_enabled = m_wallet->taprootEnabled();
+        m_default_address_type = m_wallet->getDefaultAddressType();
+        m_initial_balance = m_wallet->getBalance();
+        m_initial_available_balance = m_wallet->getAvailableBalance(wallet::CCoinControl{});
+        if (const wallet::CWallet* raw_wallet = m_wallet->wallet()) {
+            LOCK(raw_wallet->cs_wallet);
+            m_is_external_signer_key_scheme = raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_EXTERNAL_SIGNER);
+            if (!m_is_external_signer_key_scheme && !raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+                m_is_multi_key = WalletUsesMultiKeyDescriptor(*raw_wallet);
+            }
+            m_minimum_relay_fee_per_kvb = std::max<CAmount>(
+                DEFAULT_MIN_RELAY_TX_FEE, raw_wallet->chain().relayMinFee().GetFeePerK());
+        }
+        if (m_node_session) {
+            auto& node = m_node_session->unsafeNodeForStrand();
+            m_dust_relay_fee = node.getDustRelayFee();
+            const auto preferences_val = node.getPersistentSetting("qml_receive_address_types");
+            if (preferences_val.isObject()) {
+                const auto& value = preferences_val[raw_name];
+                if (value.isStr()) {
+                    m_saved_receive_address_type = QString::fromStdString(value.get_str());
+                }
+            }
+        }
     }
 }
 

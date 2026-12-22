@@ -144,7 +144,6 @@ private:
 public:
     explicit WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent = nullptr);
     WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr, QObject* parent = nullptr);
-    WalletQmlModel(interfaces::Node* node, QObject* parent = nullptr);
     WalletQmlModel(QObject *parent = nullptr);
     ~WalletQmlModel();
 
@@ -224,22 +223,13 @@ public:
     Q_INVOKABLE QString saveCurrentTransactionAsPsbt(const QString& path);
     Q_INVOKABLE void discardCurrentTransaction();
     PsbtQmlModel* importedPsbt() const { return m_imported_psbt_model; }
-    interfaces::Wallet* wallet() const { return m_wallet; }
     std::shared_ptr<WalletSession> walletSession() const { return m_session; }
-    interfaces::Node* node() const { return m_node; }
     NodeSession* nodeSession() const { return m_node_session; }
     // False once the wallet is unloading or closing. Set from the unload
     // notification's own thread, before the GUI hears about it.
     bool available() const { return m_session && !m_unload_requested->load(); }
     void beginShutdown(bool remove_wallet = false);
-    void removeWallet();
 
-    std::set<interfaces::WalletTx> getWalletTxs() const;
-    interfaces::WalletTx getWalletTx(const uint256& hash) const;
-    bool tryGetTxStatus(const uint256& txid,
-                        interfaces::WalletTxStatus& tx_status,
-                        int& num_blocks,
-                        int64_t& block_time) const;
     QString getAddressLabel(const QString& address) const;
     bool setAddressLabel(const QString& address, const QString& label);
     // Write a label to the address book only, without touching any payment
@@ -250,25 +240,7 @@ public:
     // Propagate an edited address book label to any payment request saved for
     // that address (the reverse of the request-save address book sync).
     void syncPaymentRequestNoteToAddress(const QString& address, const QString& label);
-    std::vector<interfaces::WalletAddress> getAddresses() const;
-    std::map<QString, CAmount> addressBalances() const;
-    std::set<QString> usedAddresses() const;
-    std::set<QString> changeAddresses() const;
 
-    using TransactionChangedFn = std::function<void(const uint256& txid, ChangeType status)>;
-    virtual std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn fn);
-    using StatusChangedFn = std::function<void()>;
-    virtual std::unique_ptr<interfaces::Handler> handleStatusChanged(StatusChangedFn fn);
-    using UnloadFn = std::function<void()>;
-    virtual std::unique_ptr<interfaces::Handler> handleUnload(UnloadFn fn);
-
-    bool canBumpTransaction(const uint256& txid) const;
-
-    interfaces::Wallet::CoinsList listCoins() const;
-    bool lockCoin(const COutPoint& output);
-    bool unlockCoin(const COutPoint& output);
-    bool isLockedCoin(const COutPoint& output);
-    void listLockedCoins(std::vector<COutPoint>& outputs);
     void selectCoin(const COutPoint& output);
     void unselectCoin(const COutPoint& output);
     bool isSelectedCoin(const COutPoint& output);
@@ -299,7 +271,6 @@ public:
     bool currentTransactionCanBroadcast() const { return m_current_transaction && m_current_transaction_can_broadcast; }
     QString currentTransactionReviewMessage() const { return m_current_transaction_review_message; }
     QString settingsError() const { return m_settings_error; }
-    void setNode(interfaces::Node* node);
     void setNodeSession(NodeSession* node_session);
 
 Q_SIGNALS:
@@ -355,7 +326,6 @@ private:
     void clearFeeEstimates();
     unsigned int nextPaymentRequestId() const;
     void subscribeToWalletSignals();
-    void unsubscribeFromWalletSignals();
     void refreshSecurityState();
     bool prepareTransactionInternal(std::optional<SecureString> passphrase);
     bool ensurePaymentRequestDestination();
@@ -379,22 +349,24 @@ private:
     void savePersistedReceiveAddress(const QString& address);
     bool tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason);
 
-    // Fallback pool/preferences only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
+    // Fallback pool/preferences/node session only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
     std::unique_ptr<execution::ThreadPool> m_owned_pool;
     std::unique_ptr<PreferencesStore> m_owned_preferences;
+    std::unique_ptr<NodeSession> m_owned_node_session;
     std::shared_ptr<WalletSession> m_session;
     std::unique_ptr<execution::AsyncTask> m_balance_task;
     std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;
     std::unique_ptr<execution::AsyncTask> m_external_signer_task;
     CAmount m_cached_balance{0};
+    CAmount m_cached_available_balance{0};
     CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
+    QString m_saved_receive_address_type;
     QString m_persisted_receive_address;
     bool m_stopping{false};
     // Non-owning transitional pointer into m_session; cleared in beginShutdown().
-    // Removed as remaining submodels move to WalletSession in Phases 4-6.
+    // Removed in Steps 4-5 once Receive/Send/PSBT move to WalletSession.
     interfaces::Wallet* m_wallet{nullptr};
     NodeSession* m_node_session{nullptr};
-    interfaces::Node* m_node{nullptr};
     TransactionActivityModel* m_transaction_activity_model{nullptr};
     AddressListModel* m_address_list_model{nullptr};
     BumpTransactionModel* m_bump_transaction_model{nullptr};
@@ -446,10 +418,6 @@ private:
     bool m_transaction_needs_unlock{false};
     QString m_settings_error;
     QString m_display_name;
-    std::unique_ptr<interfaces::Handler> m_handler_status_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_address_list_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_transaction_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_unload;
     std::shared_ptr<std::atomic<bool>> m_unload_requested{std::make_shared<std::atomic<bool>>(false)};
     int m_display_unit{0};
     PsbtQmlModel* m_imported_psbt_model{nullptr};

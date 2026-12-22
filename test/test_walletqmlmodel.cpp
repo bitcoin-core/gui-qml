@@ -270,7 +270,22 @@ public:
         std::lock_guard lock{m_transaction_mutex};
         m_transaction_statuses[txid].is_abandoned = abandoned;
     }
+    mutable std::mutex handler_mutex;
     TransactionChangedFn transaction_changed_fn;
+    bool hasTransactionChanged() const
+    {
+        std::lock_guard lock(handler_mutex);
+        return bool(transaction_changed_fn);
+    }
+    void notifyTransactionChanged(const Txid& txid, ChangeType status)
+    {
+        TransactionChangedFn fn;
+        {
+            std::lock_guard lock(handler_mutex);
+            fn = transaction_changed_fn;
+        }
+        if (fn) fn(txid, status);
+    }
     interfaces::WalletTx getWalletTx(const Txid& txid) override
     {
         std::lock_guard lock{m_transaction_mutex};
@@ -565,15 +580,19 @@ public:
     std::unique_ptr<interfaces::Handler> handleAddressBookChanged(AddressBookChangedFn) override { return MakeNoopHandler(); }
     std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn fn) override
     {
+        std::lock_guard lock(handler_mutex);
         transaction_changed_fn = std::move(fn);
         return MakeNoopHandler();
     }
     std::unique_ptr<interfaces::Handler> handleCanGetAddressesChanged(CanGetAddressesChangedFn) override { return MakeNoopHandler(); }
 };
 
-WalletModelHarness<FakePasswordWallet> MakePasswordWalletModel(interfaces::Node* node = nullptr)
+WalletModelHarness<FakePasswordWallet> MakePasswordWalletModel(
+    interfaces::Node* node = nullptr,
+    std::function<void(FakePasswordWallet&)> configure = {})
 {
     auto wallet = std::make_unique<FakePasswordWallet>();
+    if (configure) configure(*wallet);
     FakePasswordWallet* const wallet_view{wallet.get()};
     return {wallet_view, std::unique_ptr<WalletQmlModel, DrainWalletModel>{new WalletQmlModel(std::move(wallet), node)}};
 }
@@ -823,20 +842,26 @@ void WalletQmlModelTests::displayNameDefaultsToWalletName()
 
 void WalletQmlModelTests::detailPropertiesReflectWalletCapabilities()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
+    {
+        auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+            w.private_keys_disabled = true;
+            w.external_signer = true;
+        });
+        QCOMPARE(model->keyScheme(), QString("Watch-only"));
+        QCOMPARE(model->privateKeysStatus(), QString("Disabled"));
+        QCOMPARE(model->externalSignerStatus(), QString("Enabled"));
+        QVERIFY(!model->canManagePassphrase());
+    }
 
-    wallet->private_keys_disabled = true;
-    wallet->external_signer = true;
-    QCOMPARE(model->keyScheme(), QString("Watch-only"));
-    QCOMPARE(model->privateKeysStatus(), QString("Disabled"));
-    QCOMPARE(model->externalSignerStatus(), QString("Enabled"));
-    QVERIFY(!model->canManagePassphrase());
-
-    wallet->private_keys_disabled = false;
-
-    QCOMPARE(model->keyScheme(), QString("Single-key"));
-    QCOMPARE(model->privateKeysStatus(), QString("Enabled"));
-    QVERIFY(model->canManagePassphrase());
+    {
+        auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+            w.private_keys_disabled = false;
+            w.external_signer = true;
+        });
+        QCOMPARE(model->keyScheme(), QString("Single-key"));
+        QCOMPARE(model->privateKeysStatus(), QString("Enabled"));
+        QVERIFY(model->canManagePassphrase());
+    }
 }
 
 void WalletQmlModelTests::encryptWalletUpdatesSecurityState()
@@ -883,17 +908,23 @@ void WalletQmlModelTests::backupWalletForwardsPath()
 
 void WalletQmlModelTests::availableReceiveAddressTypesHideUnavailableTaproot()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
+    {
+        auto [wallet, model] = MakePasswordWalletModel();
 
-    QVariantList types = model->availableReceiveAddressTypes();
-    QCOMPARE(types.size(), 4);
-    QCOMPARE(types.front().toMap().value("id").toString(), QString("bech32m"));
+        QVariantList types = model->availableReceiveAddressTypes();
+        QCOMPARE(types.size(), 4);
+        QCOMPARE(types.front().toMap().value("id").toString(), QString("bech32m"));
+    }
 
-    wallet->taproot_enabled = false;
-    types = model->availableReceiveAddressTypes();
-    QCOMPARE(types.size(), 3);
-    for (const QVariant& type : types) {
-        QVERIFY(type.toMap().value("id").toString() != QString("bech32m"));
+    {
+        auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+            w.taproot_enabled = false;
+        });
+        QVariantList types = model->availableReceiveAddressTypes();
+        QCOMPARE(types.size(), 3);
+        for (const QVariant& type : types) {
+            QVERIFY(type.toMap().value("id").toString() != QString("bech32m"));
+        }
     }
 }
 
@@ -906,12 +937,14 @@ void WalletQmlModelTests::receiveAddressTypeDefaultPersistsPerWallet()
     node.update_rw_setting_fn = [&node](const auto& key, const auto& value) {
         node.SetPersistentSetting(key, value);
     };
-    auto [wallet, model] = MakePasswordWalletModel(&node);
-    wallet->default_address_type = OutputType::BECH32;
+    auto [wallet, model] = MakePasswordWalletModel(&node, [](FakePasswordWallet& w) {
+        w.default_address_type = OutputType::BECH32;
+    });
     QCOMPARE(model->defaultReceiveAddressType(), QString("bech32m"));
 
     model->setDefaultReceiveAddressType("p2sh-segwit");
     QCOMPARE(model->defaultReceiveAddressType(), QString("p2sh-segwit"));
+    QTRY_VERIFY(node.getPersistentSetting("qml_receive_address_types")["fake-wallet"].isStr());
     const auto saved = node.getPersistentSetting("qml_receive_address_types");
     QCOMPARE(saved["fake-wallet"].get_str(), std::string("p2sh-segwit"));
     QCOMPARE(saved["other-wallet"].get_str(), std::string("legacy"));
@@ -922,12 +955,19 @@ void WalletQmlModelTests::receiveAddressTypeDefaultPersistsPerWallet()
     QCOMPARE(model->defaultReceiveAddressType(), QString("p2sh-segwit"));
     model->setDefaultReceiveAddressType("bech32m");
     QCOMPARE(model->defaultReceiveAddressType(), QString("bech32m"));
-    wallet->taproot_enabled = false;
-    QCOMPARE(model->defaultReceiveAddressType(), QString("bech32"));
+    QTRY_COMPARE(node.getPersistentSetting("qml_receive_address_types")["fake-wallet"].get_str(), std::string("bech32m"));
+
+    auto [no_taproot_wallet, no_taproot_model] = MakePasswordWalletModel(&node, [](FakePasswordWallet& w) {
+        w.taproot_enabled = false;
+    });
+    QCOMPARE(no_taproot_model->defaultReceiveAddressType(), QString("bech32"));
     node.SetPersistentSetting("qml_receive_address_types", "malformed");
-    QCOMPARE(model->defaultReceiveAddressType(), QString("bech32"));
-    model->setDefaultReceiveAddressType("legacy");
-    QCOMPARE(model->defaultReceiveAddressType(), QString("legacy"));
+    auto [malformed_wallet, malformed_model] = MakePasswordWalletModel(&node, [](FakePasswordWallet& w) {
+        w.taproot_enabled = false;
+    });
+    QCOMPARE(malformed_model->defaultReceiveAddressType(), QString("bech32"));
+    malformed_model->setDefaultReceiveAddressType("legacy");
+    QCOMPARE(malformed_model->defaultReceiveAddressType(), QString("legacy"));
 }
 
 void WalletQmlModelTests::receivingAddressIsStableUntilRotatedOrPaid()
@@ -1864,10 +1904,12 @@ void WalletQmlModelTests::transactionChangedEmitsBalanceChanged()
     auto wallet = std::make_unique<MockWallet>();
     auto* wallet_ptr = wallet.get();
 
-    CAmount balance{50 * COIN};
+    std::atomic<CAmount> balance{50 * COIN};
+    std::mutex tx_cb_mutex;
     interfaces::Wallet::TransactionChangedFn transaction_changed;
-    wallet_ptr->get_balance_fn = [&] { return balance; };
+    wallet_ptr->get_balance_fn = [&] { return balance.load(); };
     wallet_ptr->handle_transaction_changed_fn = [&](interfaces::Wallet::TransactionChangedFn fn) {
+        std::lock_guard lock(tx_cb_mutex);
         transaction_changed = std::move(fn);
         return std::unique_ptr<interfaces::Handler>{};
     };
@@ -1877,10 +1919,17 @@ void WalletQmlModelTests::transactionChangedEmitsBalanceChanged()
 
     QTRY_COMPARE(model.balance(), QStringLiteral("50.00000000"));
     balance_spy.clear();
-    QVERIFY(transaction_changed);
+    QTRY_VERIFY(([&] { std::lock_guard lock(tx_cb_mutex); return bool(transaction_changed); })());
 
     balance = 75 * COIN;
-    transaction_changed(Txid::FromUint256(uint256{}), CT_UPDATED);
+    {
+        interfaces::Wallet::TransactionChangedFn cb;
+        {
+            std::lock_guard lock(tx_cb_mutex);
+            cb = transaction_changed;
+        }
+        cb(Txid::FromUint256(uint256{}), CT_UPDATED);
+    }
 
     QTRY_COMPARE(balance_spy.count(), 1);
     QCOMPARE(model.balance(), QStringLiteral("75.00000000"));
@@ -1954,7 +2003,8 @@ void WalletQmlModelTests::emptyPaymentRequestCanRemoveSavedPrivateNote()
         const auto payment = MakeIncomingPayment(incoming, {true});
         wallet->setWalletTxsFn([payment] { return std::set<interfaces::WalletTx>{payment}; });
         wallet->setTransactionDetails(payment);
-        wallet->transaction_changed_fn(payment.tx->GetHash(), CT_UPDATED);
+        QTRY_VERIFY(wallet->hasTransactionChanged());
+        wallet->notifyTransactionChanged(payment.tx->GetHash(), CT_UPDATED);
         QTRY_VERIFY(model->detailPaymentRequest()->paymentReceived());
     }
     QVERIFY(model->updatePaymentRequest(id, 0, "", "", "Private note"));
@@ -1998,8 +2048,8 @@ void WalletQmlModelTests::paymentArrivalLocksRequestAndPreservesNote()
     const auto payment = MakeIncomingPayment(incoming, {true});
     wallet->setWalletTxsFn([payment] { return std::set<interfaces::WalletTx>{payment}; });
     wallet->setTransactionDetails(payment);
-    QVERIFY(wallet->transaction_changed_fn);
-    wallet->transaction_changed_fn(payment.tx->GetHash(), CT_UPDATED);
+    QTRY_VERIFY(wallet->hasTransactionChanged());
+    wallet->notifyTransactionChanged(payment.tx->GetHash(), CT_UPDATED);
     QVERIFY(!model->updatePaymentRequest(id, 20000, "Changed", "Changed", ""));
     QTRY_VERIFY(model->detailPaymentRequest()->paymentReceived());
     QCOMPARE(model->detailPaymentRequest()->receivedAmountSatoshi(), qint64{1});
@@ -2114,7 +2164,8 @@ void WalletQmlModelTests::replacementNotificationRechecksReceiverOriginal()
     original_raw.vout.emplace_back(100, script);
     const auto original = MakeIncomingPayment(original_raw, {true});
     wallet->setTransactionDetails(original);
-    wallet->transaction_changed_fn(original.tx->GetHash(), CT_NEW);
+    QTRY_VERIFY(wallet->hasTransactionChanged());
+    wallet->notifyTransactionChanged(original.tx->GetHash(), CT_NEW);
     QVERIFY(model->loadPaymentRequestDetail(id));
     QTRY_COMPARE(model->detailPaymentRequest()->receivedAmountSatoshi(), qint64{100});
 
@@ -2127,7 +2178,7 @@ void WalletQmlModelTests::replacementNotificationRechecksReceiverOriginal()
     const auto replacement = MakeIncomingPayment(replacement_raw, {true});
     wallet->setTransactionDetails(replacement);
     QSignalSpy changed{model.get(), &WalletQmlModel::transactionChanged};
-    wallet->transaction_changed_fn(replacement.tx->GetHash(), CT_NEW);
+    wallet->notifyTransactionChanged(replacement.tx->GetHash(), CT_NEW);
     QTRY_COMPARE(changed.size(), 1);
     QCOMPARE(model->detailPaymentRequest()->receivedAmountSatoshi(), qint64{100});
     QVERIFY(model->detailPaymentRequest()->paymentReceived());
@@ -2143,7 +2194,8 @@ void WalletQmlModelTests::cancelledPaymentWithoutNotificationClearsReceivedAmoun
     const auto payment = MakeIncomingPayment(incoming, {true});
     wallet->setTransactionDetails(payment);
     QVERIFY(model->loadPaymentRequestDetail(id));
-    wallet->transaction_changed_fn(payment.tx->GetHash(), CT_NEW);
+    QTRY_VERIFY(wallet->hasTransactionChanged());
+    wallet->notifyTransactionChanged(payment.tx->GetHash(), CT_NEW);
     QTRY_COMPARE(model->detailPaymentRequest()->receivedAmountSatoshi(), qint64{100});
 
     // A conflicting replacement pays elsewhere. The receiver gets no
@@ -2696,9 +2748,10 @@ void WalletQmlModelTests::prepareTransactionOnLockedWalletRequiresPassword()
 
 void WalletQmlModelTests::prepareTransactionWithPrivateKeysDisabledDoesNotRequirePassword()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.private_keys_disabled = true;
+    });
     SetPasswordRecipient(*model, 1'000);
-    wallet->private_keys_disabled = true;
 
     QVERIFY(model->prepareTransaction());
     QVERIFY(model->isEncrypted());
@@ -3143,8 +3196,9 @@ void WalletQmlModelTests::discardCurrentTransaction_clearsReviewState()
 
 void WalletQmlModelTests::importPsbtFromFile_opensWatchOnlyUnsignedPsbtForReviewOnly()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
-    wallet->private_keys_disabled = true;
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.private_keys_disabled = true;
+    });
 
     const PartiallySignedTransaction psbt{MakeReviewPsbt()};
     const COutPoint owned_outpoint{FirstInputPrevout(psbt)};
@@ -3275,9 +3329,10 @@ void WalletQmlModelTests::sendImportedPsbtWithPassphraseSignsOnceAndRelocks()
 
 void WalletQmlModelTests::externalSignerApprovalSignsImportedPsbtOnlyOnce()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
-    wallet->private_keys_disabled = true;
-    wallet->external_signer = true;
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.private_keys_disabled = true;
+        w.external_signer = true;
+    });
 
     const PartiallySignedTransaction psbt{MakeReviewPsbt()};
     const COutPoint owned_outpoint{FirstInputPrevout(psbt)};
@@ -3318,9 +3373,10 @@ void WalletQmlModelTests::externalSignerApprovalSignsImportedPsbtOnlyOnce()
 
 void WalletQmlModelTests::externalSignerApprovalKeepsIncompleteSignedPsbt()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
-    wallet->private_keys_disabled = true;
-    wallet->external_signer = true;
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.private_keys_disabled = true;
+        w.external_signer = true;
+    });
 
     const PartiallySignedTransaction psbt{MakeReviewPsbt()};
     const COutPoint owned_outpoint{FirstInputPrevout(psbt)};
@@ -3886,9 +3942,10 @@ void WalletQmlModelTests::signVerifyMessageVerifyRejectsEmptySignature()
 
 void WalletQmlModelTests::sendTransactionWithPrivateKeysDisabledDoesNotCommit()
 {
-    auto [wallet, model] = MakePasswordWalletModel();
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.private_keys_disabled = true;
+    });
     SetPasswordRecipient(*model, 1'000);
-    wallet->private_keys_disabled = true;
 
     QVERIFY(model->prepareTransaction());
     QVERIFY(wallet->locked);

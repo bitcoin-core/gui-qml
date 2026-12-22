@@ -9,6 +9,11 @@
 #include <qml/guithread.h>
 #include <qml/strand.h>
 
+#include <consensus/amount.h>
+#include <outputtype.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
+
 #include <QString>
 
 #include <atomic>
@@ -58,6 +63,18 @@ public:
     const QString& walletName() const noexcept { return m_wallet_name; }
     bool hasExternalSigner() const noexcept { return m_has_external_signer; }
     bool privateKeysDisabled() const noexcept { return m_private_keys_disabled; }
+    bool isMultiKey() const noexcept { return m_is_multi_key; }
+    bool isExternalSignerKeyScheme() const noexcept { return m_is_external_signer_key_scheme; }
+    bool initialIsCrypted() const noexcept { return m_initial_is_crypted; }
+    bool initialIsLocked() const noexcept { return m_initial_is_locked; }
+    bool canGetAddresses() const noexcept { return m_can_get_addresses; }
+    bool taprootEnabled() const noexcept { return m_taproot_enabled; }
+    OutputType defaultAddressType() const noexcept { return m_default_address_type; }
+    CAmount initialBalance() const noexcept { return m_initial_balance; }
+    CAmount initialAvailableBalance() const noexcept { return m_initial_available_balance; }
+    CAmount minimumRelayFeePerKvB() const noexcept { return m_minimum_relay_fee_per_kvb; }
+    CFeeRate dustRelayFee() const noexcept { return m_dust_relay_fee; }
+    const QString& savedReceiveAddressType() const noexcept { return m_saved_receive_address_type; }
 
     execution::Strand& coreStrand() noexcept { return m_core_strand; }
     execution::Executor& pool() noexcept { return m_pool; }
@@ -88,6 +105,18 @@ private:
     QString m_wallet_name;
     bool m_has_external_signer{false};
     bool m_private_keys_disabled{false};
+    bool m_is_multi_key{false};
+    bool m_is_external_signer_key_scheme{false};
+    bool m_initial_is_crypted{false};
+    bool m_initial_is_locked{false};
+    bool m_can_get_addresses{false};
+    bool m_taproot_enabled{false};
+    OutputType m_default_address_type{OutputType::BECH32};
+    CAmount m_initial_balance{0};
+    CAmount m_initial_available_balance{0};
+    CAmount m_minimum_relay_fee_per_kvb{DEFAULT_MIN_RELAY_TX_FEE};
+    CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
+    QString m_saved_receive_address_type;
     std::atomic_bool m_closing{false};
 };
 

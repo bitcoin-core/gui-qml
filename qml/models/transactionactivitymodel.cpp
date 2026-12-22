@@ -64,7 +64,7 @@ TransactionActivityModel::TransactionActivityModel(WalletQmlModel* wallet_model)
     connect(wallet_model, &WalletQmlModel::walletUnloaded, this, &TransactionActivityModel::stop);
     connect(&m_timer, &QTimer::timeout, this, &TransactionActivityModel::poll);
     reload();
-    if (wallet_model->wallet()) m_timer.start(1000);
+    if (wallet_model->walletSession()) m_timer.start(1000);
 }
 
 int TransactionActivityModel::rowCount(const QModelIndex& parent) const
@@ -234,7 +234,7 @@ void TransactionActivityModel::requestTransactionDetails(const QString& txid)
 
 void TransactionActivityModel::schedule()
 {
-    if (m_stopped || m_pending.empty() || !m_wallet_model->wallet()) return;
+    if (m_stopped || m_pending.empty() || !m_wallet_model->walletSession()) return;
     if (!m_loading || !m_load_error.isEmpty()) {
         m_loading = true;
         if (m_pending.reload || m_pending.details) m_load_error.clear();
