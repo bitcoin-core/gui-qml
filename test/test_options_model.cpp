@@ -3424,7 +3424,10 @@ void OptionsModelTests::availableLanguagesHaveAppTranslations()
     const QStringList languages = model.availableLanguages();
     QVERIFY(languages.size() > 1);
     QCOMPARE(languages.first(), QString());
-    for (const QString& tag : languages.mid(1)) {
+    QStringList translated = languages.mid(1);
+    // English is the source language, so it is listed without a catalog.
+    QVERIFY(translated.removeOne(QStringLiteral("en")));
+    for (const QString& tag : translated) {
         QVERIFY2(QFile::exists(QStringLiteral(":/translations/bitcoin_qml_%1.qm").arg(tag)), qPrintable(tag));
     }
     // Core ships German for the Widgets GUI only.
@@ -3439,7 +3442,7 @@ void OptionsModelTests::availableLanguagesHaveAppTranslations()
     QVERIFY(coverage.isObject());
     QStringList covered = coverage.object().keys();
     covered.sort(Qt::CaseInsensitive);
-    QCOMPARE(covered, languages.mid(1));
+    QCOMPARE(covered, translated);
     for (const QString& tag : covered) {
         const QJsonValue value = coverage.object().value(tag);
         QVERIFY2(value.isDouble(), qPrintable(tag));
@@ -3453,7 +3456,12 @@ void OptionsModelTests::availableLanguagesHaveAppTranslations()
         }
     }
     QVERIFY(model.languageCoverageNote(QString()).isEmpty());
+    QVERIFY(model.languageCoverageNote(QStringLiteral("en")).isEmpty());
+    QVERIFY(model.languageCoverageNote(QStringLiteral("en_GB")).isEmpty());
     QCOMPARE(model.languageCoverageNote(QStringLiteral("de")), QStringLiteral("Partially translated (0%)"));
+    // A regional tag loads its language's catalog.
+    QCOMPARE(model.languageCoverageNote(QStringLiteral("es_ES")), model.languageCoverageNote(QStringLiteral("es")));
+    QCOMPARE(model.languageCoverageNote(QStringLiteral("de_AT")), QStringLiteral("Partially translated (0%)"));
 }
 
 void OptionsModelTests::savedLanguageWithoutAppTranslationStaysListed()

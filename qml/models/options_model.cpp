@@ -18,6 +18,7 @@
 #include <qml/legacy_settings_migration.h>
 #include <univalue.h>
 
+#include <algorithm>
 #include <cassert>
 
 #include <QDebug>
@@ -748,6 +749,8 @@ void OptionsQmlModel::buildAvailableLanguages()
     for (const QString& file : files) {
         tags << file.mid(prefix.size()).chopped(3);
     }
+    // The interface is written in English, so English needs no app catalog.
+    if (!tags.contains(QStringLiteral("en"))) tags << QStringLiteral("en");
     tags.sort(Qt::CaseInsensitive);
     m_available_languages << tags;
 
@@ -777,7 +780,15 @@ QString OptionsQmlModel::languageCoverageNote(const QString& locale_tag) const
     // Leaves room for text kept in English on purpose, like RPC console output.
     constexpr int FULL_TRANSLATION_PERCENT{90};
     if (locale_tag.isEmpty()) return {};
-    const int percent = m_translation_coverage.value(locale_tag, 0);
+    // Falls back like QTranslator::load(), which loads the es catalog for es_ES.
+    QString tag{locale_tag};
+    while (!m_translation_coverage.contains(tag) && tag != QStringLiteral("en")) {
+        const qsizetype cut{std::max(tag.lastIndexOf('_'), tag.lastIndexOf('.'))};
+        if (cut < 0) break;
+        tag.truncate(cut);
+    }
+    if (tag == QStringLiteral("en")) return {};
+    const int percent = m_translation_coverage.value(tag, 0);
     if (percent >= FULL_TRANSLATION_PERCENT) return {};
     //: Shown under a language in the language picker. %1 is the share of translated text.
     return tr("Partially translated (%1%)").arg(percent);
