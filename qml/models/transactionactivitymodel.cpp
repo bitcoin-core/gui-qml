@@ -132,13 +132,26 @@ bool TransactionActivityModel::updateStatus(interfaces::Wallet& wallet, Record& 
     record.depth = status.depth_in_main_chain;
     record.blocks_to_maturity = status.blocks_to_maturity;
     record.block_height = record.depth > 0 ? status.block_height : 0;
+    bool in_mempool{true};
+    if (record.depth == 0 && !status.is_abandoned && record.activity.type != Type::Mined) {
+        interfaces::WalletTxStatus details_status{};
+        std::vector<std::string> messages;
+        std::vector<std::string> payment_requests;
+        int details_blocks{0};
+        bool details_in_mempool{false};
+        const auto details_wtx = wallet.getWalletTxDetails(
+            Txid::FromUint256(txid), details_status, messages, payment_requests, details_in_mempool, details_blocks);
+        if (details_wtx.tx) {
+            in_mempool = details_in_mempool;
+        }
+    }
     if (record.activity.type == Type::Mined) {
         record.status = !status.is_in_main_chain ? Transaction::NotAccepted
             : status.blocks_to_maturity > 0 ? Transaction::Immature : Transaction::Confirmed;
     } else {
         record.status = record.depth < 0 ? Transaction::Conflicted
             : status.is_abandoned ? Transaction::Abandoned
-            : record.depth == 0 ? Transaction::Unconfirmed
+            : record.depth == 0 ? (in_mempool ? Transaction::Unconfirmed : Transaction::NotAccepted)
             : record.depth < 6 ? Transaction::Confirming : Transaction::Confirmed;
     }
     return true;
@@ -372,15 +385,18 @@ TransactionActivityModel::Snapshot TransactionActivityModel::readSnapshot(
         }
     }
     const bool retry = work.poll && !snapshot.retry.isEmpty();
-    if (statuses || retry) {
+    const bool check_unconfirmed = work.poll && std::any_of(snapshot.records.cbegin(), snapshot.records.cend(),
+        [](const Record& r) { return r.status_known && r.depth == 0 && r.status == Transaction::Unconfirmed; });
+    if (statuses || retry || check_unconfirmed) {
         for (auto& record : snapshot.records) {
             if (cancelled.load()) return snapshot;
-            if (!statuses && !snapshot.retry.contains(record.activity.txid)) continue;
+            const bool is_unconfirmed = record.status_known && record.depth == 0 && record.status == Transaction::Unconfirmed;
+            if (!statuses && !snapshot.retry.contains(record.activity.txid) && !(check_unconfirmed && is_unconfirmed)) continue;
             if (updateStatus(wallet, record)) snapshot.retry.remove(record.activity.txid);
             else snapshot.retry.insert(record.activity.txid);
         }
     }
-    snapshot.rows_changed = work.reload || work.labels || statuses || retry || !work.transactions.isEmpty();
+    snapshot.rows_changed = work.reload || work.labels || statuses || retry || check_unconfirmed || !work.transactions.isEmpty();
     snapshot.details_changed = work.details || snapshot.rows_changed;
     if (snapshot.detail_txid.isEmpty() || !snapshot.details_changed || cancelled.load()) return snapshot;
 
@@ -472,9 +488,9 @@ void TransactionActivityModel::rebuildRows()
                 ? requests_by_address.value(action.address) : QVariantList{};
             // A request's public Name is not a private activity note. An
             // associated request owns the note, including an intentionally
-            // empty one; never fall back to its name/address-book label.
+            // empty one; when no request exists, fall back to the address label.
             const QString label = !matches.isEmpty() ? matches.first().toMap().value("noteSelf").toString()
-                : action.direction == Direction::Send ? record.labels.at(i) : QString{};
+                : record.labels.at(i);
             for (const auto& match : matches) {
                 const auto request = match.toMap();
                 const QString id = request.value("requestId").toString();
@@ -638,7 +654,7 @@ QVariantMap TransactionActivityModel::transactionDetails(const QString& txid, bo
                     ? m_wallet_model->receiveRequests()->matchingEntriesForAddress(address) : QVariantList{};
                 entry.insert("paymentRequests", requests);
                 entry.insert("label", !requests.isEmpty() ? requests.first().toMap().value("noteSelf").toString()
-                    : !output || !mine ? m_detail_labels.value(address) : QString{});
+                    : m_detail_labels.value(address));
                 entry.insert("amount", entry.value("amountKnown").toBool()
                     ? formatAmount(entry.value("amountSat").toLongLong(), false) : QString{});
                 entries.append(entry);

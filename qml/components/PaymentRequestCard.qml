@@ -31,6 +31,7 @@ Pane {
     }
     readonly property bool saved: !!request && request.id !== ""
     readonly property bool paymentReceived: !!request && request.paymentReceived
+    readonly property bool hasReceivedCredit: !!request && request.receivedAmountSatoshi > 0
     readonly property bool sharing: visible && saved && !paymentReceived && !!wallet
         && !wallet.receiveRequestReconciliationPending
     readonly property bool hasFields: amountInput.text.trim() !== "" || labelInput.text.trim() !== ""
@@ -401,7 +402,7 @@ Pane {
             spacing: Theme.space.m
             TransactionSummary {
                 objectName: "requestPaymentReceivedSummary"
-                visible: root.paymentReceived
+                visible: root.hasReceivedCredit
                 Layout.fillWidth: true
                 Layout.maximumWidth: Infinity
                 Layout.bottomMargin: Theme.space.xs
@@ -479,8 +480,8 @@ Pane {
                 visible: root.saved
                 Layout.alignment: Qt.AlignHCenter
                 showDot: false
-                text: root.paymentReceived ? qsTr("Payment received") : qsTr("Awaiting payment")
-                accentColor: root.paymentReceived ? Theme.color.success : Theme.color.paymentRequest
+                text: root.hasReceivedCredit ? qsTr("Payment received") : qsTr("Awaiting payment")
+                accentColor: root.hasReceivedCredit ? Theme.color.success : Theme.color.paymentRequest
             }
             AddressLabel {
                 objectName: "requestPaymentAddressText"

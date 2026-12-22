@@ -4212,6 +4212,14 @@ void WalletQmlModelTests::receiveStartsFromConfiguredAddressType()
     QFETCH(QString, configured);
     QFETCH(QString, expected);
 
+    const QString fake_key = QStringLiteral("receiveAddressReservations/w_") + QString::fromLatin1(QByteArray("fake-wallet").toHex());
+    QSettings settings;
+    settings.remove(fake_key);
+    const auto cleanup = qScopeGuard([&] {
+        QSettings s;
+        s.remove(fake_key);
+    });
+
     MockNode node;
     int write_calls{0};
     node.update_rw_setting_fn = [&](const auto&, const auto&) { ++write_calls; };

@@ -216,6 +216,19 @@ public:
         callbacks.push_back(std::move(callback));
         return {};
     }
+    std::map<Txid, bool> in_mempool;
+    interfaces::WalletTx getWalletTxDetails(const Txid& txid, interfaces::WalletTxStatus& tx_status,
+                                            std::vector<std::string>&, std::vector<std::string>&,
+                                            bool& is_in_mempool, int& num_blocks) override
+    {
+        const auto it = transactions.find(txid);
+        if (it == transactions.end()) return {};
+        if (const auto sit = statuses.find(txid); sit != statuses.end()) tx_status = sit->second;
+        const auto mit = in_mempool.find(txid);
+        is_in_mempool = mit == in_mempool.end() ? true : mit->second;
+        num_blocks = 100;
+        return it->second;
+    }
 };
 
 void Wait(Model* model)
@@ -296,6 +309,8 @@ private Q_SLOTS:
     void recognizesSelfSendToPaymentRequest_data();
     void recognizesSelfSendToPaymentRequest();
     void loadsFlowLazilyAndRefreshesOutputAssociations();
+    void incomingPaymentWithoutRequestUsesAddressBookLabel();
+    void evictedUnconfirmedPaymentBecomesInactiveAndRestoresRequest();
 };
 
 void TransactionActivityModelTests::formatsDisplayAmountsForLocale()
@@ -1166,7 +1181,7 @@ void TransactionActivityModelTests::usesPrivateRequestNotesWithoutChangingStored
     Fixture unnamed;
     unnamed.state->put(tx);
     unnamed.state->labels[Address(tx).toStdString()] = "Public address name";
-    QVERIFY(unnamed.model()->transactionDetails(Id(tx)).value("label").toString().isEmpty());
+    QCOMPARE(unnamed.model()->transactionDetails(Id(tx)).value("label").toString(), QStringLiteral("Public address name"));
 }
 
 void TransactionActivityModelTests::restoresRequestsOnConflictAbandonmentReplacementAndDeletion()
@@ -1319,7 +1334,7 @@ void TransactionActivityModelTests::queuesWalletNotificationsAndRetainsStableInd
     f.state->labels[Address(tx).toStdString()] = "Updated label";
     Q_EMIT f.wallet->addressListChanged();
     Wait(f.wallet->transactionActivityModel());
-    QVERIFY(row.data(Model::LabelRole).toString().isEmpty());
+    QCOMPARE(row.data(Model::LabelRole).toString(), QStringLiteral("Updated label"));
     QVERIFY(row.data(Model::SearchTextRole).toString().contains("Updated label"));
     QVERIFY(changes.count() > 0);
     QCOMPARE(row.data(Model::IdRole), id);
@@ -1418,6 +1433,54 @@ void TransactionActivityModelTests::handlesInternalAndMinedTypes()
     Wait(f.model());
     QCOMPARE(proxy.index(0, 0).data(Model::StatusRole).toInt(), int(Transaction::NotAccepted));
     QVERIFY(proxy.index(0, 0).data(Model::IsInactiveRole).toBool());
+}
+
+void TransactionActivityModelTests::incomingPaymentWithoutRequestUsesAddressBookLabel()
+{
+    Fixture f;
+    const auto tx = MakeTx({{50'000, false}}, {{49'000, true}});
+    f.state->put(tx, 1);
+    f.state->labels[Address(tx).toStdString()] = "Rent Alice";
+    auto* source = f.model();
+    QCOMPARE(source->rowCount(), 1);
+    QCOMPARE(source->index(0).data(Model::LabelRole).toString(), QStringLiteral("Rent Alice"));
+    QVERIFY(!source->index(0).data(Model::HasPaymentRequestRole).toBool());
+
+    source->requestTransactionDetails(Id(tx));
+    Wait(source);
+    const auto details = source->transactionDetails(Id(tx), true);
+    QCOMPARE(details.value("label").toString(), QStringLiteral("Rent Alice"));
+    const auto outputs = details.value("flow").toMap().value("outputs").toList();
+    QVERIFY(!outputs.isEmpty());
+    QCOMPARE(outputs[0].toMap().value("label").toString(), QStringLiteral("Rent Alice"));
+}
+
+void TransactionActivityModelTests::evictedUnconfirmedPaymentBecomesInactiveAndRestoresRequest()
+{
+    Fixture f;
+    const auto tx = MakeTx({{50'000, false}}, {{49'000, true}});
+    f.state->put(tx, 0);
+    f.state->in_mempool[tx.tx->GetHash()] = true;
+    f.request(Request(1, Address(tx), "Invoice 1"));
+
+    auto* source = f.model();
+    Proxy proxy;
+    proxy.setSourceModel(source);
+    QCOMPARE(source->requestCount(), 0);
+    QCOMPARE(proxy.pendingBalanceSat(), qint64{49'000});
+    const auto row = Find(*source, Id(tx));
+    QVERIFY(row.isValid());
+    QCOMPARE(row.data(Model::StatusRole).toInt(), int(Transaction::Unconfirmed));
+    QVERIFY(row.data(Model::IsPendingRole).toBool());
+
+    // Evict from mempool without changing chain tip; periodic polling must reconcile it.
+    f.state->in_mempool[tx.tx->GetHash()] = false;
+    QTRY_COMPARE(Find(*source, Id(tx)).data(Model::StatusRole).toInt(), int(Transaction::NotAccepted));
+    const auto updated = Find(*source, Id(tx));
+    QVERIFY(updated.data(Model::IsInactiveRole).toBool());
+    QVERIFY(!updated.data(Model::IsPendingRole).toBool());
+    QCOMPARE(proxy.pendingBalanceSat(), qint64{0});
+    QCOMPARE(source->requestCount(), 1);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN
