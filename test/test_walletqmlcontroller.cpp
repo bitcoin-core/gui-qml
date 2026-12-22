@@ -420,6 +420,7 @@ private Q_SLOTS:
     void createWatchOnlyCleansUpWhenImportThrows();
     void createWatchOnlyReportsFilesItCouldntDelete();
     void createdWalletDropsAStaleImportMarker();
+    void restoredWalletDropsAStaleImportMarker();
     void reopenedWalletRecoversWhileItsCancelledJobWaits();
     void interruptedImportResumesWhenTheWalletLoads();
     void cancelledImportDiscardsItsWallet();
@@ -1077,6 +1078,47 @@ void WalletQmlControllerTests::createdWalletDropsAStaleImportMarker()
     QTRY_COMPARE_WITH_TIMEOUT(create_spy.count(), 1, 5000);
     QCOMPARE(HistoryRecovery(controller), QString{});
     QVERIFY(!PendingImportTime("created_wallet").isValid());
+}
+
+void WalletQmlControllerTests::restoredWalletDropsAStaleImportMarker()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QFile backup(directory.filePath("restored_wallet.bak"));
+    QVERIFY(backup.open(QIODevice::WriteOnly));
+    backup.close();
+    const std::string wallet_dir{directory.filePath("wallets").toStdString()};
+    QVERIFY(QDir{}.mkpath(QString::fromStdString(wallet_dir)));
+    // Left by a wallet of the same name deleted outside the app.
+    const auto cleanup{SeedPendingImport("restored_wallet", 1'600'000'000, /*installed=*/false, wallet_dir)};
+    FakeWallet::State wallet_state;
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    loader.wallet_dir = wallet_dir;
+    ConfigureExpectedControllerInitialization(node, loader);
+
+    DrainingWalletController controller(node);
+    controller.initialize();
+    // Restoring over a wallet that is still there fails, and keeps that wallet's marker.
+    QVERIFY(QDir{}.mkpath(QString::fromStdString(wallet_dir) + "/restored_wallet"));
+    loader.restore_wallet_fn = [] { return util::Error{Untranslated("Database already exists.")}; };
+    controller.importWallet(backup.fileName());
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.walletLoadError().isEmpty(), 5000);
+    QVERIFY(PendingImportTime("restored_wallet", wallet_dir).isValid());
+
+    QVERIFY(QDir{QString::fromStdString(wallet_dir) + "/restored_wallet"}.removeRecursively());
+    bool marker_at_restore{true};
+    loader.restore_wallet_fn = [&]() -> util::Result<std::unique_ptr<interfaces::Wallet>> {
+        marker_at_restore = PendingImportTime("restored_wallet", wallet_dir).isValid();
+        return std::unique_ptr<interfaces::Wallet>{std::make_unique<FakeWallet>("restored_wallet", &wallet_state)};
+    };
+    QSignalSpy import_spy(&controller, &WalletQmlController::walletImportSucceeded);
+    controller.importWallet(backup.fileName());
+    QTRY_COMPARE_WITH_TIMEOUT(import_spy.count(), 1, 5000);
+    // Gone before the restore loads the wallet, which looks for the marker.
+    QVERIFY(!marker_at_restore);
+    QCOMPARE(HistoryRecovery(controller), QString{});
 }
 
 void WalletQmlControllerTests::reopenedWalletRecoversWhileItsCancelledJobWaits()

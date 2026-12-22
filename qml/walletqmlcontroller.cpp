@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -213,8 +214,9 @@ int64_t ChainNow(interfaces::WalletLoader& loader)
     int64_t time{0};
     if (context && context->chain) {
         interfaces::Chain& chain{*context->chain};
+        // One lookup, since getBlockHash() asserts if the chain got shorter in between.
         if (const std::optional<int> height{chain.getHeight()};
-            height && chain.findBlock(chain.getBlockHash(*height), interfaces::FoundBlock().mtpTime(time))) {
+            height && chain.findFirstBlockWithTimeAndHeight(0, *height, interfaces::FoundBlock().mtpTime(time))) {
             return time;
         }
     }
@@ -1450,6 +1452,12 @@ void WalletQmlController::startWalletImport(const QString& path)
 
     m_wallet_command_executor->submit(this, [node = &m_node, normalized_path, restore_wallet_name] {
         WalletCommandResult out;
+        // A marker left by a wallet deleted outside the app isn't the restored one's. Cleared
+        // before the restore loads the wallet, and only when nothing is there, since restoring
+        // over an existing wallet fails and that wallet may still need its marker.
+        const std::string target{WalletPath(node->walletLoader(), restore_wallet_name.toStdString())};
+        std::error_code exists_error;
+        if (!std::filesystem::exists(fs::PathFromString(target), exists_error) && !exists_error) SetPendingImport(target, std::nullopt);
         std::vector<bilingual_str> warnings;
         auto wallet = node->walletLoader().restoreWallet(fs::PathFromString(normalized_path.toStdString()),
             restore_wallet_name.toStdString(), warnings, true);
