@@ -24,7 +24,6 @@ struct Row {
 
 class DiffListModel final : public QAbstractListModel
 {
-    Q_OBJECT
 public:
     explicit DiffListModel(QObject* parent = nullptr) : QAbstractListModel(parent) {}
 
@@ -41,8 +40,6 @@ public:
         if (role == Qt::DisplayRole) return row.value;
         return {};
     }
-
-    const std::vector<Row>& rows() const { return m_rows; }
 
     struct Hooks {
         DiffListModel* self;

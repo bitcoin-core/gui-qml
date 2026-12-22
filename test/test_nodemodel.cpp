@@ -1897,12 +1897,10 @@ void NodeModelTests::nodeInformationRowsExposeDiagnostics()
     const QVariantList rows = model.nodeInformationRows();
     QVERIFY(!rows.empty());
 
-    bool saw_network_active{false};
     bool saw_peer_counts{false};
     for (const QVariant& row : rows) {
         const QVariantMap map{row.toMap()};
         const QString value{map.value(QStringLiteral("value")).toString()};
-        saw_network_active |= value == QStringLiteral("Yes");
         saw_peer_counts |= value == QStringLiteral("3 total (1 inbound, 2 outbound)");
     }
     QTRY_VERIFY_WITH_TIMEOUT(InformationValue(model, QStringLiteral("Network active")) == QStringLiteral("Yes"), ASYNC_TIMEOUT_MS);
