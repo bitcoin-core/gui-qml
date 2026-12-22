@@ -123,7 +123,8 @@ std::optional<int64_t> EarliestScanTime(interfaces::Chain& chain)
 {
     const std::optional<int> first{FirstStoredHeight(chain)};
     int64_t max_time{0};
-    if (!first || !chain.findBlock(chain.getBlockHash(*first - 1), interfaces::FoundBlock().maxTime(max_time))) return std::nullopt;
+    // One lookup, since getBlockHash() asserts if the chain got shorter in between.
+    if (!first || !chain.findFirstBlockWithTimeAndHeight(0, *first - 1, interfaces::FoundBlock().maxTime(max_time))) return std::nullopt;
     // The rescan starts at the first block with a later maximum time than this, less the window.
     return max_time + TIMESTAMP_WINDOW + 1;
 }
