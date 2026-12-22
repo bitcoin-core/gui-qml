@@ -200,6 +200,7 @@ void PeerListModelTests::startStopAutoRefresh()
     TestNodeSession ts{node};
 
     PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(get_nodes_stats_calls, 1);
     const int calls_after_ctor = get_nodes_stats_calls;
     QCOMPARE(calls_after_ctor, 1);
 
@@ -253,6 +254,7 @@ void PeerListModelTests::sortProxySortsByRoles()
     TestNodeSession ts{node};
 
     PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 3);
     PeerListSortProxy proxy{nullptr};
     proxy.setSourceModel(&model);
 

@@ -4,7 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/walletqmlmodel.h>
-#include <qml/backendexecutor.h>
+#include <qml/guithread.h>
 
 #include <common/messages.h>
 #include <qml/bitcoinamount.h>
@@ -580,17 +580,19 @@ QString OutputTypeDescription(OutputType type)
 
 } // namespace
 
-WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node, QObject *parent)
+WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent)
     : QObject(parent)
-    , m_wallet(std::move(wallet))
-    , m_node(node)
+    , m_session(std::move(session))
+    , m_wallet(m_session ? m_session->transitionalWallet() : nullptr)
+    , m_node_session(m_session ? m_session->nodeSession() : nullptr)
+    , m_node(m_node_session ? &m_node_session->unsafeNodeForStrand() : nullptr)
 {
     m_receive_requests = new ReceiveRequestHistoryModel(this);
     m_receive_payment_poll_timer.setInterval(1000);
     connect(&m_receive_payment_poll_timer, &QTimer::timeout, this, &WalletQmlModel::pollUnconfirmedReceiveRequestPayments);
     reloadReceiveRequests();
     m_address_list_model = new AddressListModel(this);
-    m_bump_transaction_model = new BumpTransactionModel(m_wallet.get(), this);
+    m_bump_transaction_model = new BumpTransactionModel(m_wallet, this);
     m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_coins_list_model = new CoinsListModel(this);
     m_send_recipients = new SendRecipientsListModel(this);
@@ -598,12 +600,44 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
     connect(m_send_recipients, &SendRecipientsListModel::validationChanged,
             this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
-    m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet.get(), this);
+    m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet, this);
     m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
-    m_imported_psbt_model = new PsbtQmlModel(m_wallet.get(), m_node, this);
+    m_imported_psbt_model = new PsbtQmlModel(m_wallet, m_node, this);
+    initializeBackend();
+    initializeFeeEstimator();
+    refreshSecurityState();
+    subscribeToWalletSignals();
+}
+
+WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node, QObject *parent)
+    : QObject(parent)
+    , m_owned_pool(std::make_unique<execution::ThreadPool>())
+    , m_session(wallet ? WalletSession::Create(*m_owned_pool, std::move(wallet), nullptr) : nullptr)
+    , m_wallet(m_session ? m_session->transitionalWallet() : nullptr)
+    , m_node(node)
+{
+    m_receive_requests = new ReceiveRequestHistoryModel(this);
+    m_receive_payment_poll_timer.setInterval(1000);
+    connect(&m_receive_payment_poll_timer, &QTimer::timeout, this, &WalletQmlModel::pollUnconfirmedReceiveRequestPayments);
+    reloadReceiveRequests();
+    m_address_list_model = new AddressListModel(this);
+    m_bump_transaction_model = new BumpTransactionModel(m_wallet, this);
+    m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
+    m_coins_list_model = new CoinsListModel(this);
+    m_send_recipients = new SendRecipientsListModel(this);
+    connect(m_send_recipients, &SendRecipientsListModel::totalAmountChanged,
+            this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
+    connect(m_send_recipients, &SendRecipientsListModel::validationChanged,
+            this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
+    m_sign_verify_message_model = new SignVerifyMessageModel(m_wallet, this);
+    m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
+    m_current_payment_request = new PaymentRequest(this);
+    m_receiving_address = new PaymentRequest(this);
+    m_detail_payment_request = new PaymentRequest(this);
+    m_imported_psbt_model = new PsbtQmlModel(m_wallet, m_node, this);
     initializeBackend();
     initializeFeeEstimator();
     refreshSecurityState();
@@ -674,14 +708,38 @@ void WalletQmlModel::setNode(interfaces::Node* node)
     }
 }
 
+void WalletQmlModel::setNodeSession(NodeSession* node_session)
+{
+    m_node_session = node_session;
+    setNode(node_session ? &node_session->unsafeNodeForStrand() : nullptr);
+}
+
 void WalletQmlModel::initializeBackend()
 {
-    m_backend_executor->setObjectName(QStringLiteral("wallet"));
-    m_notification_bridge = std::shared_ptr<QObject>{new QObject, [](QObject* object) {
-        if (QThread::currentThread() == object->thread()) delete object;
-        else object->deleteLater();
-    }};
-    connect(m_backend_executor.get(), &BackendExecutor::drained, this, &WalletQmlModel::shutdownFinished);
+    if (m_session) {
+        if (m_wallet) m_cached_balance = m_wallet->getBalance();
+        m_balance_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::Coalesce);
+    }
+}
+
+void WalletQmlModel::refreshBalance()
+{
+    if (m_stopping || !m_session || !m_balance_task) return;
+    auto session = m_session;
+    m_balance_task->run([session]() -> CAmount {
+        if (auto* wallet = session->unsafeWalletForCoreStrand()) {
+            return wallet->getBalance();
+        }
+        return 0;
+    }, [this](CAmount balance) {
+        if (m_stopping) return;
+        if (m_cached_balance != balance) {
+            m_cached_balance = balance;
+            Q_EMIT balanceChanged();
+            Q_EMIT sendAmountExhaustsBalanceChanged();
+        }
+    });
 }
 
 void WalletQmlModel::beginShutdown(bool remove_wallet)
@@ -694,18 +752,35 @@ void WalletQmlModel::beginShutdown(bool remove_wallet)
     m_receive_payment_poll_timer.stop();
     if (m_transaction_activity_model) m_transaction_activity_model->stop();
     if (m_fee_estimation_timer) m_fee_estimation_timer->stop();
-    auto handlers = std::make_tuple(std::move(m_handler_status_changed), std::move(m_handler_address_list_changed),
-                                   std::move(m_handler_transaction_changed), std::move(m_handler_unload));
+    if (m_balance_task) m_balance_task->stop();
+    auto handlers = std::make_shared<std::tuple<
+        std::unique_ptr<interfaces::Handler>,
+        std::unique_ptr<interfaces::Handler>,
+        std::unique_ptr<interfaces::Handler>,
+        std::unique_ptr<interfaces::Handler>>>(
+        std::move(m_handler_status_changed), std::move(m_handler_address_list_changed),
+        std::move(m_handler_transaction_changed), std::move(m_handler_unload));
     if (m_bump_transaction_model) m_bump_transaction_model->detachWallet();
     if (m_imported_psbt_model) m_imported_psbt_model->detachWallet();
-    auto wallet = std::move(m_wallet);
+    m_wallet = nullptr;
     m_sign_verify_message_model->setWallet(nullptr);
     m_sign_verify_message_model->setSecurityStateChangedFn({});
-    m_backend_executor->submit(this, [wallet = std::move(wallet), handlers = std::move(handlers), remove_wallet]() mutable {
-        std::apply([](auto&... handler) { ((handler ? handler->disconnect() : void()), ...); }, handlers);
-        if (wallet && remove_wallet) wallet->remove();
-    }, [] {});
-    m_backend_executor->shutdown();
+    if (m_session) {
+        auto session = m_session;
+        session->postCore([handlers = std::move(handlers)](interfaces::Wallet&) mutable {
+            std::apply([](auto&... handler) { ((handler ? handler->disconnect() : void()), ...); }, *handlers);
+        });
+        const QPointer<WalletQmlModel> guard{this};
+        session->close(remove_wallet, [guard] {
+            if (guard) Q_EMIT guard->shutdownFinished();
+        });
+    } else {
+        std::apply([](auto&... handler) { ((handler ? handler->disconnect() : void()), ...); }, *handlers);
+        const QPointer<WalletQmlModel> guard{this};
+        guithread::PostToGui([guard] {
+            if (guard) Q_EMIT guard->shutdownFinished();
+        });
+    }
 }
 
 void WalletQmlModel::initializeFeeEstimator()
@@ -718,18 +793,18 @@ void WalletQmlModel::initializeFeeEstimator()
 
 QString WalletQmlModel::balance() const
 {
-    if (!m_wallet) {
+    if (!m_session) {
         return "0";
     }
-    return QmlBitcoinUnits::formatForDisplay(QmlBitcoinUnits::fromDisplayUnit(m_display_unit), m_wallet->getBalance());
+    return QmlBitcoinUnits::formatForDisplay(QmlBitcoinUnits::fromDisplayUnit(m_display_unit), m_cached_balance);
 }
 
 qint64 WalletQmlModel::balanceSatoshi() const
 {
-    if (!m_wallet) {
+    if (!m_session) {
         return 0;
     }
-    return m_wallet->getBalance();
+    return m_cached_balance;
 }
 
 QString WalletQmlModel::estimatedFee() const
@@ -874,12 +949,12 @@ bool WalletQmlModel::sendAmountExhaustsBalance() const
 
 bool WalletQmlModel::customFeeRateValid() const
 {
-    return ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet.get())).has_value();
+    return ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet)).has_value();
 }
 
 double WalletQmlModel::minimumCustomFeeRate() const
 {
-    return static_cast<double>(MinimumCustomFeeRatePerKvB(m_wallet.get())) / FEE_RATE_BASIS_VBYTES;
+    return static_cast<double>(MinimumCustomFeeRatePerKvB(m_wallet)) / FEE_RATE_BASIS_VBYTES;
 }
 
 QString WalletQmlModel::estimatedFeeForTarget(const unsigned int target_blocks) const
@@ -1593,70 +1668,78 @@ void WalletQmlModel::refreshReceiveRequestPayments()
         updateReceivedPaymentRequestAmounts();
         return;
     }
-    const auto wallet = m_wallet;
+    if (!m_session) return;
     const auto addresses = m_receive_request_addresses;
+    const QPointer<WalletQmlModel> guard{this};
     m_receive_reconciliation_pending = true;
-    m_backend_executor->submit(this, [wallet, addresses] {
+    m_session->postCore([addresses, guard](interfaces::Wallet& wallet) {
         ReceiveRequestPaymentScan scan;
-        for (const auto& tx : wallet->getWalletTxs()) {
-            std::set<QString> observed;
-            bool unconfirmed{false};
-            auto received = ScanReceiveRequestTransaction(tx, *wallet, addresses, observed, unconfirmed);
-            scan.observed_addresses.insert(observed.begin(), observed.end());
-            if (!received.empty()) {
-                const Txid txid = tx.tx->GetHash();
-                if (unconfirmed) scan.unconfirmed_txids.insert(txid);
-                for (const auto& [address, amount] : received) {
-                    scan.totals[address] += amount;
-                    scan.txids_by_address[address].insert(txid);
+        bool failed{false};
+        try {
+            for (const auto& tx : wallet.getWalletTxs()) {
+                std::set<QString> observed;
+                bool unconfirmed{false};
+                auto received = ScanReceiveRequestTransaction(tx, wallet, addresses, observed, unconfirmed);
+                scan.observed_addresses.insert(observed.begin(), observed.end());
+                if (!received.empty()) {
+                    const Txid txid = tx.tx->GetHash();
+                    if (unconfirmed) scan.unconfirmed_txids.insert(txid);
+                    for (const auto& [address, amount] : received) {
+                        scan.totals[address] += amount;
+                        scan.txids_by_address[address].insert(txid);
+                    }
+                    scan.payments.emplace(txid, std::move(received));
                 }
-                scan.payments.emplace(txid, std::move(received));
             }
+        } catch (...) {
+            failed = true;
         }
-        return scan;
-        }, [this](ReceiveRequestPaymentScan scan) {
-            m_receive_reconciliation_pending = false;
-            if (m_stopping) return;
-            if (m_receive_reconciliation_requested) {
-                m_receive_reconciliation_requested = false;
-                m_receive_reconciliation_updates.clear();
-                refreshReceiveRequestPayments();
-                if (!receiveRequestReconciliationPending()) Q_EMIT receiveRequestReconciliationPendingChanged();
+        guithread::PostToGui([guard, failed, scan = std::move(scan)]() mutable {
+            if (!guard) return;
+            guard->m_receive_reconciliation_pending = false;
+            if (failed) {
+                Q_EMIT guard->receiveRequestReconciliationPendingChanged();
                 return;
             }
-            m_receive_reconciliation_applying = true;
-            m_receive_request_payments = std::move(scan.payments);
-            m_receive_request_totals = std::move(scan.totals);
-            m_receive_request_txids_by_address = std::move(scan.txids_by_address);
-            m_receive_request_unconfirmed_txids = std::move(scan.unconfirmed_txids);
-            ++m_receive_payment_revision;
-            for (const QString& address : scan.observed_addresses) markReceiveRequestPayment(address);
-            for (const auto& [txid, deleted] : m_receive_reconciliation_updates) {
-                removeReceiveRequestPayment(txid);
-                if (!deleted) {
+            if (guard->m_stopping) return;
+            if (guard->m_receive_reconciliation_requested) {
+                guard->m_receive_reconciliation_requested = false;
+                guard->m_receive_reconciliation_updates.clear();
+                guard->refreshReceiveRequestPayments();
+                if (!guard->receiveRequestReconciliationPending()) Q_EMIT guard->receiveRequestReconciliationPendingChanged();
+                return;
+            }
+            guard->m_receive_reconciliation_applying = true;
+            guard->m_receive_request_payments = std::move(scan.payments);
+            guard->m_receive_request_totals = std::move(scan.totals);
+            guard->m_receive_request_txids_by_address = std::move(scan.txids_by_address);
+            guard->m_receive_request_unconfirmed_txids = std::move(scan.unconfirmed_txids);
+            ++guard->m_receive_payment_revision;
+            for (const QString& address : scan.observed_addresses) guard->markReceiveRequestPayment(address);
+            for (const auto& [txid, deleted] : guard->m_receive_reconciliation_updates) {
+                guard->removeReceiveRequestPayment(txid);
+                if (!deleted && guard->m_wallet) {
                     interfaces::WalletTxStatus status{};
                     std::vector<std::string> messages;
                     std::vector<std::string> payment_requests;
                     bool in_mempool{false};
                     int num_blocks{0};
-                    recordReceiveRequestPayment(m_wallet->getWalletTxDetails(txid,
-                                                                             status,
-                                                                             messages,
-                                                                             payment_requests,
-                                                                             in_mempool,
-                                                                             num_blocks));
-                    recheckReceiveRequestPayments(txid);
+                    guard->recordReceiveRequestPayment(guard->m_wallet->getWalletTxDetails(txid,
+                                                                                            status,
+                                                                                            messages,
+                                                                                            payment_requests,
+                                                                                            in_mempool,
+                                                                                            num_blocks));
+                    guard->recheckReceiveRequestPayments(txid);
                 }
             }
-            m_receive_reconciliation_updates.clear();
-            updateReceivedPaymentRequestAmounts();
-            updateReceivePaymentPollTimer();
-            m_receive_reconciliation_applying = false;
-            Q_EMIT receiveRequestReconciliationPendingChanged();
-        }, [this](std::exception_ptr) {
-            m_receive_reconciliation_pending = false;
-            Q_EMIT receiveRequestReconciliationPendingChanged();
+            guard->m_receive_reconciliation_updates.clear();
+            guard->updateReceivedPaymentRequestAmounts();
+            guard->updateReceivePaymentPollTimer();
+            guard->m_receive_reconciliation_applying = false;
+            Q_EMIT guard->receiveRequestReconciliationPendingChanged();
         });
+    });
     Q_EMIT receiveRequestReconciliationPendingChanged();
 }
 
@@ -1744,37 +1827,43 @@ void WalletQmlModel::updateReceivePaymentPollTimer()
 
 void WalletQmlModel::pollUnconfirmedReceiveRequestPayments()
 {
-    if (m_stopping || !m_wallet || m_receive_payment_poll_pending || receiveRequestReconciliationPending() ||
+    if (m_stopping || !m_session || m_receive_payment_poll_pending || receiveRequestReconciliationPending() ||
         m_receive_request_notifications_pending->load() > 0) return;
-    const auto wallet = m_wallet;
     const auto txids = m_receive_request_unconfirmed_txids;
     const auto revision = m_receive_payment_revision;
+    const QPointer<WalletQmlModel> guard{this};
     m_receive_payment_poll_pending = true;
-    m_backend_executor->submit(this, [wallet, txids] {
+    m_session->postCore([txids, revision, guard](interfaces::Wallet& wallet) {
         UnconfirmedReceiveRequestPaymentCheck check;
-        for (const Txid& txid : txids) {
-            interfaces::WalletTxStatus status{};
-            std::vector<std::string> messages;
-            std::vector<std::string> payment_requests;
-            bool in_mempool{false};
-            int num_blocks{0};
-            const auto tx = wallet->getWalletTxDetails(txid, status, messages, payment_requests, in_mempool, num_blocks);
-            const bool replaced{tx.replaced_by_txid.has_value()};
-            if (!tx.tx || status.depth_in_main_chain < 0 || status.is_abandoned ||
-                (status.depth_in_main_chain == 0 && (!in_mempool || replaced))) check.inactive.insert(txid);
-            else if (status.depth_in_main_chain > 0) check.confirmed.insert(txid);
+        bool failed{false};
+        try {
+            for (const Txid& txid : txids) {
+                interfaces::WalletTxStatus status{};
+                std::vector<std::string> messages;
+                std::vector<std::string> payment_requests;
+                bool in_mempool{false};
+                int num_blocks{0};
+                const auto tx = wallet.getWalletTxDetails(txid, status, messages, payment_requests, in_mempool, num_blocks);
+                const bool replaced{tx.replaced_by_txid.has_value()};
+                if (!tx.tx || status.depth_in_main_chain < 0 || status.is_abandoned ||
+                    (status.depth_in_main_chain == 0 && (!in_mempool || replaced))) check.inactive.insert(txid);
+                else if (status.depth_in_main_chain > 0) check.confirmed.insert(txid);
+            }
+        } catch (...) {
+            failed = true;
         }
-        return check;
-        }, [this, revision](UnconfirmedReceiveRequestPaymentCheck check) {
-            m_receive_payment_poll_pending = false;
-            if (m_stopping) return;
-            if (revision != m_receive_payment_revision || receiveRequestReconciliationPending() ||
-                m_receive_request_notifications_pending->load() > 0) return;
-            for (const Txid& txid : check.inactive) removeReceiveRequestPayment(txid);
-            for (const Txid& txid : check.confirmed) m_receive_request_unconfirmed_txids.erase(txid);
-            updateReceivePaymentPollTimer();
-            if (!check.inactive.empty()) updateReceivedPaymentRequestAmounts();
-        }, [this](std::exception_ptr) { m_receive_payment_poll_pending = false; });
+        guithread::PostToGui([guard, revision, failed, check = std::move(check)]() mutable {
+            if (!guard) return;
+            guard->m_receive_payment_poll_pending = false;
+            if (failed || guard->m_stopping) return;
+            if (revision != guard->m_receive_payment_revision || guard->receiveRequestReconciliationPending() ||
+                guard->m_receive_request_notifications_pending->load() > 0) return;
+            for (const Txid& txid : check.inactive) guard->removeReceiveRequestPayment(txid);
+            for (const Txid& txid : check.confirmed) guard->m_receive_request_unconfirmed_txids.erase(txid);
+            guard->updateReceivePaymentPollTimer();
+            if (!check.inactive.empty()) guard->updateReceivedPaymentRequestAmounts();
+        });
+    });
 }
 
 void WalletQmlModel::recheckReceiveRequestPayments(const Txid& changed_txid)
@@ -2166,8 +2255,8 @@ void WalletQmlModel::requestFeeEstimatesNow()
     const OutputType preview_change_type{base_coin_control.m_change_type.value_or(m_wallet->getDefaultAddressType())};
     const bool custom_fee_enabled{m_custom_fee_enabled};
     const std::optional<CAmount> custom_fee_rate_per_kvb{
-        ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet.get()))};
-    const auto wallet = m_wallet;
+        ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet))};
+    if (!m_session) return;
 
     if (!m_fee_estimate_pending) {
         m_fee_estimate_pending = true;
@@ -2176,35 +2265,39 @@ void WalletQmlModel::requestFeeEstimatesNow()
         Q_EMIT feeEstimateRevisionChanged();
     }
 
-    m_backend_executor->submit(this, [remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb, wallet]() {
+    const QPointer<WalletQmlModel> guard{this};
+    m_session->postCore([remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb, request_id, guard](interfaces::Wallet& wallet) {
         QHash<unsigned int, SendFeePreview> estimates;
         std::optional<SendFeePreview> custom_estimate;
 
-        for (const unsigned int target : STANDARD_FEE_TARGETS) {
-            if (const auto estimate = EstimatePreviewFee(*wallet,
-                                                         recipients,
-                                                         base_coin_control,
-                                                         preview_change_type,
-                                                         target, remainder_index)) {
-                estimates.insert(target, *estimate);
+        try {
+            for (const unsigned int target : STANDARD_FEE_TARGETS) {
+                if (const auto estimate = EstimatePreviewFee(wallet,
+                                                             recipients,
+                                                             base_coin_control,
+                                                             preview_change_type,
+                                                             target, remainder_index)) {
+                    estimates.insert(target, *estimate);
+                }
             }
+
+            if (custom_fee_enabled && custom_fee_rate_per_kvb.has_value()) {
+                if (const auto estimate = EstimateCustomPreviewFee(wallet,
+                                                                   recipients,
+                                                                   base_coin_control,
+                                                                   preview_change_type,
+                                                                   *custom_fee_rate_per_kvb, remainder_index)) {
+                    custom_estimate = *estimate;
+                }
+            }
+        } catch (...) {
+            estimates.clear();
+            custom_estimate.reset();
         }
 
-        if (custom_fee_enabled && custom_fee_rate_per_kvb.has_value()) {
-            if (const auto estimate = EstimateCustomPreviewFee(*wallet,
-                                                               recipients,
-                                                               base_coin_control,
-                                                               preview_change_type,
-                                                               *custom_fee_rate_per_kvb, remainder_index)) {
-                custom_estimate = *estimate;
-            }
-        }
-
-        return std::pair{std::move(estimates), std::move(custom_estimate)};
-    }, [this, request_id](const auto& result) {
-        applyFeeEstimates(result.first, result.second, request_id);
-    }, [this, request_id](std::exception_ptr) {
-        applyFeeEstimates({}, {}, request_id);
+        guithread::PostToGui([guard, estimates = std::move(estimates), custom_estimate = std::move(custom_estimate), request_id]() {
+            if (guard) guard->applyFeeEstimates(estimates, custom_estimate, request_id);
+        });
     });
 }
 
@@ -2356,7 +2449,7 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
     wallet::CCoinControl coin_control{m_coin_control};
     ApplySelectedInputsPolicy(coin_control);
     if (m_custom_fee_enabled) {
-        const auto custom_fee_rate_per_kvb = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet.get()));
+        const auto custom_fee_rate_per_kvb = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet));
         if (!custom_fee_rate_per_kvb.has_value()) {
             return false;
         }
@@ -3149,7 +3242,7 @@ void WalletQmlModel::setCustomFeeRate(const QString& fee_rate)
     m_custom_fee_estimate.reset();
 
     if (m_wallet) {
-        if (const auto requested_rate = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet.get()))) {
+        if (const auto requested_rate = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet))) {
             std::array<CAmount, CUSTOM_FEE_TARGETS.size()> target_rates{};
             for (size_t i = 0; i < CUSTOM_FEE_TARGETS.size(); ++i) {
                 wallet::CCoinControl control{m_coin_control};
@@ -3204,24 +3297,22 @@ void WalletQmlModel::subscribeToWalletSignals()
 {
     if (m_stopping || !m_wallet) return;
     const QPointer<WalletQmlModel> guard{this};
-    const auto bridge = m_notification_bridge;
     const auto pending = m_receive_request_notifications_pending;
-    m_handler_status_changed = handleStatusChanged([guard, bridge] {
-        QMetaObject::invokeMethod(bridge.get(), [guard] {
+    m_handler_status_changed = handleStatusChanged([guard] {
+        guithread::PostToGui([guard] {
             if (!guard || guard->m_stopping) return;
             guard->refreshSecurityState();
-            Q_EMIT guard->balanceChanged();
-            Q_EMIT guard->sendAmountExhaustsBalanceChanged();
-        }, Qt::QueuedConnection);
+            guard->refreshBalance();
+        });
     });
-    m_handler_address_list_changed = m_wallet->handleAddressBookChanged([guard, bridge](const CTxDestination&, const std::string&, bool, wallet::AddressPurpose, ChangeType) {
-        QMetaObject::invokeMethod(bridge.get(), [guard] {
+    m_handler_address_list_changed = m_wallet->handleAddressBookChanged([guard](const CTxDestination&, const std::string&, bool, wallet::AddressPurpose, ChangeType) {
+        guithread::PostToGui([guard] {
             if (guard && !guard->m_stopping) Q_EMIT guard->addressListChanged();
-        }, Qt::QueuedConnection);
+        });
     });
-    m_handler_transaction_changed = handleTransactionChanged([guard, bridge, pending](const uint256& txid, ChangeType change) {
+    m_handler_transaction_changed = handleTransactionChanged([guard, pending](const uint256& txid, ChangeType change) {
         pending->fetch_add(1);
-        QMetaObject::invokeMethod(bridge.get(), [guard, pending, txid, change] {
+        guithread::PostToGui([guard, pending, txid, change] {
             if (guard && !guard->m_stopping) {
                 const Txid id = Txid::FromUint256(txid);
                 if (guard->m_receive_reconciliation_pending) guard->m_receive_reconciliation_updates[id] = change == CT_DELETED;
@@ -3232,20 +3323,19 @@ void WalletQmlModel::subscribeToWalletSignals()
                 }
                 guard->updateReceivedPaymentRequestAmounts();
                 Q_EMIT guard->transactionChanged(QString::fromStdString(txid.ToString()), change);
-                Q_EMIT guard->balanceChanged();
-                Q_EMIT guard->sendAmountExhaustsBalanceChanged();
+                guard->refreshBalance();
             }
             pending->fetch_sub(1);
-        }, Qt::QueuedConnection);
+        });
     });
-    m_handler_unload = handleUnload([guard, bridge, unload_requested = m_unload_requested] {
+    m_handler_unload = handleUnload([guard, unload_requested = m_unload_requested] {
         unload_requested->store(true);
-        QMetaObject::invokeMethod(bridge.get(), [guard] {
+        guithread::PostToGui([guard] {
             if (guard && !guard->m_stopping) {
                 Q_EMIT guard->availableChanged();
                 Q_EMIT guard->walletUnloaded();
             }
-        }, Qt::QueuedConnection);
+        });
     });
 }
 

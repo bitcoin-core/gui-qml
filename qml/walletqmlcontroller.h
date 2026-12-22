@@ -5,21 +5,24 @@
 #ifndef BITCOIN_QML_WALLETQMLCONTROLLER_H
 #define BITCOIN_QML_WALLETQMLCONTROLLER_H
 
+#include <qml/asynctask.h>
+#include <qml/models/preferencesstore.h>
 #include <qml/models/walletlistmodel.h>
 #include <qml/models/walletqmlmodel.h>
-#include <qml/backendexecutor.h>
+#include <qml/nodesession.h>
 
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
 #include <interfaces/wallet.h>
 #include <support/allocators/secure.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 
+#include <QHash>
 #include <QMutex>
 #include <QObject>
-#include <QThread>
 #include <QSet>
 
 struct WalletLoadNotifications;
@@ -52,8 +55,8 @@ class WalletQmlController : public QObject
 public:
     using OpenLocalPathFn = std::function<bool(const QString&)>;
 
-    explicit WalletQmlController(interfaces::Node& node, QObject *parent = nullptr);
-    ~WalletQmlController();
+    explicit WalletQmlController(NodeSession& session, PreferencesStore& preferences, QObject* parent = nullptr);
+    ~WalletQmlController() override;
 
     Q_INVOKABLE void setSelectedWallet(QString path, QString wallet_format = QString());
     Q_INVOKABLE bool isWalletOpen(const QString& path);
@@ -198,16 +201,19 @@ private:
     bool m_shutdown_complete{false};
     QSet<WalletQmlModel*> m_retiring_wallets;
     QSet<QString> m_retiring_wallet_names;
-    interfaces::Node& m_node;
+    NodeSession& m_session;
+    PreferencesStore& m_preferences;
+    execution::Strand m_lifecycle_strand;
+    std::shared_ptr<std::atomic<WalletQmlController*>> m_drain_target;
+    execution::AsyncTask m_command_task;
+    execution::AsyncTask m_signer_task;
+    QHash<QString, QString> m_display_names;
     WalletQmlModel* m_empty_wallet;
     WalletQmlModel* m_selected_wallet;
-    std::shared_ptr<BackendExecutor> m_wallet_command_executor;
-    std::unique_ptr<BackendExecutor> m_notification_cleanup_executor;
     mutable QMutex m_wallets_mutex;
     std::vector<WalletQmlModel*> m_wallets;
     std::unique_ptr<interfaces::Handler> m_handler_load_wallet;
     std::shared_ptr<WalletLoadNotifications> m_load_notifications;
-    std::shared_ptr<QObject> m_notification_bridge;
     bool m_is_wallet_loaded{false};
     bool m_no_wallets_found{false};
     bool m_wallet_load_in_progress{false};

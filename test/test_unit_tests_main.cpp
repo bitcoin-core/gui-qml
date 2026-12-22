@@ -7,7 +7,6 @@
 #include <QStyleFactory>
 
 #include <chainparams.h>
-#include <qml/backendexecutor.h>
 #include <test/qt_test_registry.h>
 #include <util/translation.h>
 
@@ -31,10 +30,6 @@ int main(int argc, char* argv[])
         ran = true;
         status |= test.run(argc, argv);
     }
-    QEventLoop loop;
-    bool drained{false};
-    BackendExecutor::shutdownAll(&loop, [&] { drained = true; loop.quit(); });
-    while (!drained) loop.exec();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     return ran ? status : 1;
 }

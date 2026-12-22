@@ -11,7 +11,8 @@ add_test(NAME bitcoinqml_process_checks
 
 add_executable(bitcoinqml_bootstrap_tests
   test_bootstrap.cpp
-  ../qml/backendexecutor.cpp
+  ../qml/strand.cpp
+  ../qml/threadpool.cpp
   ../qml/quithandler.h
 )
 target_include_directories(bitcoinqml_bootstrap_tests PRIVATE ..)
@@ -22,7 +23,6 @@ set_tests_properties(bitcoinqml_bootstrap_tests PROPERTIES TIMEOUT 30)
 add_executable(bitcoinqml_unit_tests
   test_unit_tests_main.cpp
   test_asynctask.cpp
-  test_backendexecutor.cpp
   test_bitcoinaddress.cpp
   test_blockclockdial.cpp
   test_blockclockhistory.cpp
@@ -59,6 +59,7 @@ add_executable(bitcoinqml_unit_tests
   test_walletlistmodel.cpp
   test_bumptransactionmodel.cpp
   test_walletqmlcontroller.cpp
+  test_walletsession.cpp
   test_display_settings.cpp
   test_addresslistmodel.cpp
   test_receiverequesthistorymodel.cpp
@@ -137,7 +138,6 @@ qt6_add_resources(QMLTESTS_QRC_CPP ${QML_QRC} qml/bitcoin_qmltests.qrc)
 
 add_executable(bitcoinqml_qmltests
   qml/qml_tests_main.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../qml/backendexecutor.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/bitcoinamount.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/bitcoinunits.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/buttonkeyactivation.h

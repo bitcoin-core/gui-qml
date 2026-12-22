@@ -7,7 +7,6 @@
 
 #include <chainparams.h>
 #include <node/interface_ui.h>
-#include <qml/backendexecutor.h>
 #include <qml/models/banlistmodel.h>
 #include <qml/models/blockclockmodel.h>
 #include <qml/models/blockclockhistory.h>
@@ -199,8 +198,9 @@ private Q_SLOTS:
         QSemaphore release;
         std::atomic<bool> gui_call{false};
         MockNode node;
+        QThread* const gui_thread = QThread::currentThread();
         node.handle_notify_alert_changed_fn = [&](interfaces::Node::NotifyAlertChangedFn) {
-            return std::make_unique<Handler>(entered, release, gui_call, QThread::currentThread());
+            return std::make_unique<Handler>(entered, release, gui_call, gui_thread);
         };
         TestNodeSession ts{node};
         NodeModel model(ts.session);
@@ -231,7 +231,7 @@ private Q_SLOTS:
         };
         TestNodeSession ts{node};
         NodeModel model(ts.session);
-        QVERIFY(question);
+        QTRY_VERIFY(static_cast<bool>(question));
         QSignalSpy requested(&model, &NodeModel::requestedShutdown);
         QTimer::singleShot(0, &model, &NodeModel::requestShutdown);
         QVERIFY(!question(Untranslated("Continue?"), "Continue?", CClientUIInterface::BTN_OK | CClientUIInterface::BTN_CANCEL));

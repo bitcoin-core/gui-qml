@@ -14,7 +14,6 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
-#include <qml/backendexecutor.h>
 #include <test/mocks/mocknode.h>
 #include <chainparams.h>
 #include <qml/core_settings.h>
@@ -1982,9 +1981,6 @@ void OptionsModelTests::asynchronousOnboardingPreparation()
     const auto gui_thread = QThread::currentThread();
     const auto drain_before_fixture_destruction = qScopeGuard([&] {
         release.release();
-        bool drained{false};
-        BackendExecutor::shutdownAll(this, [&] { drained = true; });
-        QVERIFY(QTest::qWaitFor([&] { return drained; }, 5000));
     });
     execution::ThreadPool pool_model;
     OnboardingOptionsModel model(pool_model, argv, /*can_listen_ipc=*/false);

@@ -20,7 +20,6 @@
 #include <node/interface_ui.h>
 #include <noui.h>
 #include <qml/appmode.h>
-#include <qml/backendexecutor.h>
 #include <qml/buttonkeyactivation.h>
 #include <qml/models/preferencesstore.h>
 #include <qml/nodesession.h>
@@ -517,14 +516,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
     QmlQuitHandler quit_handler;
     ButtonKeyActivation button_key_activation;
     app.setQuitOnLastWindowClosed(false);
-    const auto drain_workers_before_application_destruction = qScopeGuard([] {
-        QEventLoop worker_drain_loop;
-        bool all_workers_drained{false};
-        BackendExecutor::shutdownAll(&worker_drain_loop, [&] {
-            all_workers_drained = true;
-            worker_drain_loop.quit();
-        });
-        while (!all_workers_drained) worker_drain_loop.exec();
+    const auto drain_deferred_deletes_before_application_destruction = qScopeGuard([] {
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     });
     QQuickStyle::setStyle(QStringLiteral("Basic"));
@@ -760,7 +752,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
 #ifdef ENABLE_WALLET
     std::unique_ptr<WalletQmlController> wallet_controller;
     if (wallet_enabled) {
-        wallet_controller = std::make_unique<WalletQmlController>(*node);
+        wallet_controller = std::make_unique<WalletQmlController>(node_session, preferences_store);
         QObject::connect(
             &init_executor, &QmlInitExecutor::initializeResult, wallet_controller.get(),
             [wallet_controller = wallet_controller.get(), &shutdown_requested](bool success, interfaces::BlockAndHeaderTipInfo, bool, bool backend_shutdown_requested) {
@@ -866,7 +858,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
 #ifdef ENABLE_WALLET
     std::unique_ptr<WalletListModel> wallet_list_model;
     if (wallet_enabled) {
-        wallet_list_model = std::make_unique<WalletListModel>(*node, nullptr);
+        wallet_list_model = std::make_unique<WalletListModel>(node_session, preferences_store, nullptr);
         QObject::connect(wallet_controller.get(), &WalletQmlController::walletLoadStateChanged,
                          wallet_list_model.get(), &WalletListModel::setWalletLoadState);
         QObject::connect(wallet_controller.get(), &WalletQmlController::walletInfoChanged,
@@ -877,11 +869,9 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
                          wallet_controller.get(), [controller = wallet_controller.get()](bool has_wallets) {
                              controller->setNoWalletsFound(!has_wallets);
                          });
-        // listWalletDir() rebuilds m_items from scratch — any per-row info
-        // pushed earlier (e.g. at controller initialize() time, before the
-        // picker was ever opened) has nowhere to land. Re-publish open wallets'
-        // info every time the model resets so newly created rows pick it up.
-        QObject::connect(wallet_list_model.get(), &QAbstractItemModel::modelReset,
+        // Re-publish open wallets' info whenever listWalletDir() updates rows so
+        // newly discovered rows pick up already-open wallet balances/key schemes.
+        QObject::connect(wallet_list_model.get(), &WalletListModel::walletListChanged,
                          wallet_controller.get(), &WalletQmlController::publishOpenWalletsInfo);
         QObject::connect(wallet_controller.get(), &WalletQmlController::initializedChanged,
                          wallet_list_model.get(), [controller = wallet_controller.get(), list_model = wallet_list_model.get()]() {

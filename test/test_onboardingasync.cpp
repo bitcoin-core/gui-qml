@@ -8,7 +8,6 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <init.h>
-#include <qml/backendexecutor.h>
 #include <qml/guiargs.h>
 #include <qml/models/onboardingoptionsmodel.h>
 #include <qml/onboarding_settings.h>
@@ -126,9 +125,6 @@ void OnboardingAsyncTests::shutdownDuringPreparationPreservesCompletion()
     OnboardingOptionsModel model(test_pool, argv, false);
     const auto drain = qScopeGuard([&] {
         release.release();
-        bool drained{false};
-        BackendExecutor::shutdownAll(this, [&] { drained = true; });
-        QVERIFY(QTest::qWaitFor([&] { return drained; }, 5000));
     });
     QSignalSpy prepared(&model, &OnboardingOptionsModel::nodePrepared);
     QSignalSpy shutdown(&model, &OnboardingOptionsModel::shutdownFinished);

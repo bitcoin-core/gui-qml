@@ -58,13 +58,35 @@ QSETTINGS_ALLOWED = {
     "qml/models/settings_keys.h",
     "qml/models/options_model.cpp",
     "qml/models/desktopwindowbehaviormodel.cpp",
-    # Wallet files still being migrated in Phases 3-4:
-    "qml/walletqmlcontroller.cpp",
     "qml/models/walletlistmodel.cpp",
+    "qml/walletqmlcontroller.cpp",
+    # Wallet files still being migrated in Phase 4:
     "qml/models/walletqmlmodel.cpp",
 }
 
+# Sole owners allowed to hold or invoke interfaces::Wallet.
+WALLET_ALLOWED = {
+    "qml/walletsession.h",
+    "qml/walletsession.cpp",
+    "qml/walletqmlcontroller.h",
+    "qml/walletqmlcontroller.cpp",
+    # Wallet models still being migrated in Phases 4-6:
+    "qml/models/walletqmlmodel.h",
+    "qml/models/walletqmlmodel.cpp",
+    "qml/models/walletunlock.h",
+    "qml/models/walletunlock.cpp",
+    "qml/models/transactionactivitymodel.h",
+    "qml/models/transactionactivitymodel.cpp",
+    "qml/models/bumptransactionmodel.h",
+    "qml/models/bumptransactionmodel.cpp",
+    "qml/models/signverifymessagemodel.h",
+    "qml/models/signverifymessagemodel.cpp",
+    "qml/models/psbtqmlmodel.h",
+    "qml/models/psbtqmlmodel.cpp",
+}
+
 NODE_MEMBER_RE = re.compile(r"\binterfaces::(?:Node|Chain)\s*[&*]")
+WALLET_MEMBER_RE = re.compile(r"\binterfaces::Wallet\s*[&*]")
 QSETTINGS_RE = re.compile(r"\bQSettings\b")
 
 
@@ -77,6 +99,8 @@ def main() -> int:
         text = path.read_text(encoding="utf-8", errors="ignore")
         if rel not in NODE_ALLOWED and NODE_MEMBER_RE.search(text):
             errors.append(f"{rel}: direct interfaces::Node/Chain reference outside allowed gateways")
+        if rel not in WALLET_ALLOWED and WALLET_MEMBER_RE.search(text):
+            errors.append(f"{rel}: direct interfaces::Wallet reference outside WalletSession")
         if rel not in QSETTINGS_ALLOWED and QSETTINGS_RE.search(text):
             errors.append(f"{rel}: direct QSettings usage outside PreferencesStore")
 

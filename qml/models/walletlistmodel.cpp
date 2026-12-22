@@ -1,91 +1,136 @@
-// Copyright (c) 2024 The Bitcoin Core developers
+// Copyright (c) 2024-2026 The Bitcoin Core developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/walletlistmodel.h>
 
 #include <interfaces/node.h>
-
 #include <qml/bitcoinunits.h>
+#include <qml/guithread.h>
+#include <qml/models/sortedlistdiff.h>
 
 #include <QSettings>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
-QString WalletDisplayName(const QString& path)
+QHash<QString, QString> ReadWalletDisplayNames(QSettings& settings)
 {
-    const QString trimmed_path = path.trimmed();
-    if (trimmed_path.isEmpty()) {
-        return {};
+    QHash<QString, QString> aliases;
+    settings.beginGroup(QStringLiteral("walletDisplayNames"));
+    for (const QString& key : settings.childKeys()) {
+        const QString val = settings.value(key).toString().trimmed();
+        if (!val.isEmpty()) aliases.insert(key.trimmed(), val);
     }
-
-    QSettings settings;
-    const QString display_name = settings.value(QStringLiteral("walletDisplayNames/%1").arg(trimmed_path)).toString().trimmed();
-    return display_name.isEmpty() ? trimmed_path : display_name;
+    settings.endGroup();
+    return aliases;
 }
 } // namespace
 
-WalletListModel::WalletListModel(interfaces::Node& node, QObject *parent)
-: QAbstractListModel(parent)
-, m_node(node)
+WalletListModel::WalletListModel(NodeSession& session, PreferencesStore& preferences, QObject* parent)
+    : QAbstractListModel(parent),
+      m_session(session),
+      m_preferences(preferences),
+      m_strand(session.pool()),
+      m_alive(std::make_shared<std::atomic<WalletListModel*>>(this)),
+      m_list_task(m_strand, execution::SingleFlightPolicy::Coalesce)
 {
+    refreshDisplayNames();
+}
+
+WalletListModel::~WalletListModel()
+{
+    m_alive->store(nullptr, std::memory_order_release);
+    m_list_task.stop();
+    m_strand.close();
+}
+
+QString WalletListModel::displayNameFor(const QString& path) const
+{
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return {};
+    const auto it = m_display_names.constFind(trimmed);
+    return (it != m_display_names.constEnd() && !it->isEmpty()) ? *it : trimmed;
+}
+
+void WalletListModel::refreshDisplayNames()
+{
+    m_preferences.post([alive = m_alive](QSettings& settings) {
+        auto aliases = ReadWalletDisplayNames(settings);
+        guithread::PostToGui([alive, aliases = std::move(aliases)]() mutable {
+            auto* self = alive->load(std::memory_order_acquire);
+            if (!self) return;
+            if (self->m_display_names == aliases) return;
+            self->m_display_names = std::move(aliases);
+            if (!self->m_items.empty()) {
+                Q_EMIT self->dataChanged(self->index(0, 0), self->index(self->rowCount() - 1, 0),
+                                         {Qt::DisplayRole, DisplayNameRole});
+            }
+        });
+    });
 }
 
 void WalletListModel::listWalletDir()
 {
-    // Preserve per-row info (balance, keyScheme) that was pushed in before the
-    // picker was first opened — it's not derivable from listWalletDir().
-    QHash<QString, Item> previous_items;
-    previous_items.reserve(m_items.size());
-    for (const auto& item : m_items) {
-        previous_items.insert(item.name, item);
-    }
-
-    QList<Item> updated_items;
-    for (const auto& [path, format] : m_node.walletLoader().listWalletDir()) {
-        const QString name = QString::fromStdString(path);
-        Item item{name, QString::fromStdString(format), true, {}, -1};
-        const auto previous = previous_items.constFind(name);
-        if (previous != previous_items.constEnd()) {
-            item.balance = previous->balance;
-            item.keySchemeKind = previous->keySchemeKind;
-        }
-        updated_items.append(std::move(item));
-    }
-
-    for (const QString& wallet_name : m_open_wallet_names) {
-        const bool has_wallet = std::any_of(updated_items.cbegin(), updated_items.cend(), [&](const Item& item) {
-            return item.name == wallet_name;
-        });
-        if (!has_wallet) {
-            Item item{wallet_name, QString(), false, {}, -1};
-            const auto previous = previous_items.constFind(wallet_name);
-            if (previous != previous_items.constEnd()) {
-                item.balance = previous->balance;
-                item.keySchemeKind = previous->keySchemeKind;
+    m_list_task.run(
+        [node = &m_session.unsafeNodeForStrand()] {
+            std::vector<std::pair<QString, QString>> entries;
+            for (const auto& [path, format] : node->walletLoader().listWalletDir()) {
+                entries.emplace_back(QString::fromStdString(path), QString::fromStdString(format));
             }
-            updated_items.append(std::move(item));
-        }
-    }
+            return entries;
+        },
+        [this](std::vector<std::pair<QString, QString>> entries) {
+            QHash<QString, Item> previous_items;
+            previous_items.reserve(static_cast<qsizetype>(m_items.size()));
+            for (const auto& item : m_items) {
+                previous_items.insert(item.name, item);
+            }
 
-    sortItems(updated_items);
-    applyUpdatedItems(std::move(updated_items));
-    const bool wallet_dir_became_loaded{!m_wallet_dir_loaded};
-    if (wallet_dir_became_loaded) {
-        m_wallet_dir_loaded = true;
-    }
-    Q_EMIT walletListChanged(rowCount() > 0);
-    if (wallet_dir_became_loaded) {
-        Q_EMIT walletDirLoadedChanged();
-    }
+            std::vector<Item> updated_items;
+            updated_items.reserve(entries.size() + static_cast<size_t>(m_open_wallet_names.size()));
+            for (const auto& [name, format] : entries) {
+                Item item{name, format, true, {}, -1};
+                const auto previous = previous_items.constFind(name);
+                if (previous != previous_items.constEnd()) {
+                    item.balance = previous->balance;
+                    item.keySchemeKind = previous->keySchemeKind;
+                }
+                updated_items.push_back(std::move(item));
+            }
+
+            for (const QString& wallet_name : m_open_wallet_names) {
+                const bool has_wallet = std::any_of(updated_items.cbegin(), updated_items.cend(), [&](const Item& item) {
+                    return item.name == wallet_name;
+                });
+                if (!has_wallet) {
+                    Item item{wallet_name, QString(), false, {}, -1};
+                    const auto previous = previous_items.constFind(wallet_name);
+                    if (previous != previous_items.constEnd()) {
+                        item.balance = previous->balance;
+                        item.keySchemeKind = previous->keySchemeKind;
+                    }
+                    updated_items.push_back(std::move(item));
+                }
+            }
+
+            sortItems(updated_items);
+            applyUpdatedItems(std::move(updated_items));
+            const bool wallet_dir_became_loaded{!m_wallet_dir_loaded};
+            if (wallet_dir_became_loaded) {
+                m_wallet_dir_loaded = true;
+            }
+            Q_EMIT walletListChanged(rowCount() > 0);
+            if (wallet_dir_became_loaded) {
+                Q_EMIT walletDirLoadedChanged();
+            }
+        });
 }
 
 void WalletListModel::setWalletLoadState(const QString& name, LoadState state, const QString& error)
 {
-    if (name.isEmpty()) {
-        return;
-    }
+    if (name.isEmpty()) return;
 
     switch (state) {
     case LoadState::Loading: {
@@ -98,9 +143,7 @@ void WalletListModel::setWalletLoadState(const QString& name, LoadState state, c
             m_loading_wallet = name;
             changed = true;
         }
-        if (changed) {
-            emitTransientStateChanged();
-        }
+        if (changed) emitTransientStateChanged();
         return;
     }
     case LoadState::LoadError: {
@@ -113,9 +156,7 @@ void WalletListModel::setWalletLoadState(const QString& name, LoadState state, c
             m_load_error = {name, error};
             changed = true;
         }
-        if (changed) {
-            emitTransientStateChanged();
-        }
+        if (changed) emitTransientStateChanged();
         return;
     }
     case LoadState::Open:
@@ -141,13 +182,13 @@ void WalletListModel::setWalletLoadState(const QString& name, LoadState state, c
         transient_changed = true;
     }
 
-    QList<Item> updated_items{m_items};
+    std::vector<Item> updated_items{m_items};
     if (loaded && m_wallet_dir_loaded && rowForName(name) == -1) {
-        updated_items.append({name, QString(), false, {}, -1});
+        updated_items.push_back({name, QString(), false, {}, -1});
     } else if (!loaded) {
-        updated_items.erase(std::remove_if(updated_items.begin(), updated_items.end(), [&](const Item& item) {
+        std::erase_if(updated_items, [&](const Item& item) {
             return item.name == name && !item.from_wallet_dir;
-        }), updated_items.end());
+        });
     }
 
     const bool wallet_count_changed{updated_items.size() != m_items.size()};
@@ -170,21 +211,17 @@ void WalletListModel::setDisplayUnit(int unit)
 {
     if (m_display_unit == unit) return;
     m_display_unit = unit;
-    if (!m_items.isEmpty()) {
+    if (!m_items.empty()) {
         Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0), {BalanceRole});
     }
 }
 
 void WalletListModel::setWalletInfo(const QString& name, qint64 balance, int keySchemeKind)
 {
-    if (name.isEmpty()) {
-        return;
-    }
-    for (int row = 0; row < m_items.size(); ++row) {
+    if (name.isEmpty()) return;
+    for (size_t row = 0; row < m_items.size(); ++row) {
         auto& item = m_items[row];
-        if (item.name != name) {
-            continue;
-        }
+        if (item.name != name) continue;
         bool changed = false;
         if (item.balance != balance) {
             item.balance = balance;
@@ -195,40 +232,34 @@ void WalletListModel::setWalletInfo(const QString& name, qint64 balance, int key
             changed = true;
         }
         if (changed) {
-            const QModelIndex idx = index(row, 0);
+            const QModelIndex idx = index(static_cast<int>(row), 0);
             Q_EMIT dataChanged(idx, idx, {BalanceRole, BalanceSatoshiRole, KeySchemeKindRole});
         }
         return;
     }
 }
 
-int WalletListModel::rowCount(const QModelIndex &parent) const
+int WalletListModel::rowCount(const QModelIndex& parent) const
 {
-    Q_UNUSED(parent);
-    return m_items.size();
+    return parent.isValid() ? 0 : static_cast<int>(m_items.size());
 }
 
-QVariant WalletListModel::data(const QModelIndex &index, int role) const
+QVariant WalletListModel::data(const QModelIndex& index, int role) const
 {
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size())
-        return QVariant();
+    if (!index.isValid() || index.row() < 0 || index.row() >= rowCount()) return {};
 
-    const auto &item = m_items[index.row()];
+    const auto& item = m_items[static_cast<size_t>(index.row())];
     switch (role) {
     case Qt::DisplayRole:
     case DisplayNameRole:
-        return WalletDisplayName(item.name);
+        return displayNameFor(item.name);
     case NameRole:
         return item.name;
     case FormatRole:
         return item.format;
     case LoadStateRole:
-        if (m_load_error.first == item.name) {
-            return static_cast<int>(LoadState::LoadError);
-        }
-        if (m_loading_wallet == item.name) {
-            return static_cast<int>(LoadState::Loading);
-        }
+        if (m_load_error.first == item.name) return static_cast<int>(LoadState::LoadError);
+        if (m_loading_wallet == item.name) return static_cast<int>(LoadState::Loading);
         return m_open_wallet_names.contains(item.name)
             ? static_cast<int>(LoadState::Open)
             : static_cast<int>(LoadState::Closed);
@@ -243,7 +274,7 @@ QVariant WalletListModel::data(const QModelIndex &index, int role) const
     case KeySchemeKindRole:
         return item.keySchemeKind;
     default:
-        return QVariant();
+        return {};
     }
 }
 
@@ -256,91 +287,110 @@ QHash<int, QByteArray> WalletListModel::roleNames() const
     roles[LoadStateRole] = "loadState";
     roles[ErrorMessageRole] = "errorMessage";
     roles[BalanceRole] = "balance";
-    roles[BalanceSatoshiRole] = "balanceSatoshi";
     roles[KeySchemeKindRole] = "keySchemeKind";
     roles[WalletSectionRole] = "walletSection";
+    roles[BalanceSatoshiRole] = "balanceSatoshi";
     return roles;
 }
 
 bool WalletListModel::itemLess(const Item& a, const Item& b) const
 {
-    const bool a_open{m_open_wallet_names.contains(a.name)};
-    const bool b_open{m_open_wallet_names.contains(b.name)};
+    const bool a_open = m_open_wallet_names.contains(a.name);
+    const bool b_open = m_open_wallet_names.contains(b.name);
     if (a_open != b_open) return a_open;
-
-    const int name_compare = QString::compare(a.name, b.name, Qt::CaseInsensitive);
-    if (name_compare != 0) return name_compare < 0;
-
-    const int case_compare = QString::compare(a.name, b.name, Qt::CaseSensitive);
-    if (case_compare != 0) return case_compare < 0;
-
-    const int format_compare = QString::compare(a.format, b.format, Qt::CaseInsensitive);
-    if (format_compare != 0) return format_compare < 0;
-
-    return QString::compare(a.format, b.format, Qt::CaseSensitive) < 0;
+    const int ci = a.name.compare(b.name, Qt::CaseInsensitive);
+    if (ci != 0) return ci < 0;
+    const int cs = a.name.compare(b.name, Qt::CaseSensitive);
+    if (cs != 0) return cs < 0;
+    return a.format < b.format;
 }
 
-void WalletListModel::sortItems(QList<Item>& items) const
+void WalletListModel::sortItems(std::vector<Item>& items) const
 {
     std::stable_sort(items.begin(), items.end(), [this](const Item& a, const Item& b) {
         return itemLess(a, b);
     });
 }
 
-bool WalletListModel::applyUpdatedItems(QList<Item>&& updated_items)
+bool WalletListModel::applyUpdatedItems(std::vector<Item> updated_items)
 {
-    // Compare only structural fields (name/format/from_wallet_dir). Balance and
-    // keyScheme updates go through setWalletInfo() and emit dataChanged in
-    // place, so they don't justify a model reset.
-    bool unchanged{m_items.size() == updated_items.size()};
-    for (qsizetype i = 0; unchanged && i < m_items.size(); ++i) {
-        unchanged = m_items[i].name == updated_items[i].name &&
-            m_items[i].format == updated_items[i].format &&
-            m_items[i].from_wallet_dir == updated_items[i].from_wallet_dir;
+    bool order_or_membership_changed = updated_items.size() != m_items.size();
+    if (!order_or_membership_changed) {
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (m_items[i].name != updated_items[i].name ||
+                m_items[i].format != updated_items[i].format ||
+                m_items[i].from_wallet_dir != updated_items[i].from_wallet_dir) {
+                order_or_membership_changed = true;
+                break;
+            }
+        }
     }
-    if (unchanged) {
-        return false;
-    }
+    if (!order_or_membership_changed) return false;
 
-    beginResetModel();
-    m_items = std::move(updated_items);
-    endResetModel();
+    struct Hooks {
+        WalletListModel* self;
+        bool exists() const { return true; }
+        bool alive() const { return true; }
+        void beginInsert(int first, int last) { self->beginInsertRows({}, first, last); }
+        void endInsert() { self->endInsertRows(); }
+        void beginRemove(int first, int last) { self->beginRemoveRows({}, first, last); }
+        void endRemove() { self->endRemoveRows(); }
+        void emitChanged(int first, int last)
+        {
+            Q_EMIT self->dataChanged(self->index(first, 0), self->index(last, 0));
+        }
+        bool reorder(const std::function<void()>& apply, const std::vector<int>& old_to_new)
+        {
+            Q_EMIT self->layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+            const auto persistent = self->persistentIndexList();
+            QModelIndexList updated;
+            updated.reserve(persistent.size());
+            for (const auto& idx : persistent) {
+                const int old_row = idx.row();
+                const int new_row = (old_row >= 0 && static_cast<size_t>(old_row) < old_to_new.size())
+                    ? old_to_new[static_cast<size_t>(old_row)]
+                    : -1;
+                updated.push_back(new_row >= 0 ? self->index(new_row, idx.column()) : QModelIndex{});
+            }
+            apply();
+            self->changePersistentIndexList(persistent, updated);
+            Q_EMIT self->layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+            return true;
+        }
+    };
+
+    listdiff::ApplyKeyed(
+        m_items, std::move(updated_items),
+        [](const Item& item) -> QString { return item.name + QChar(0) + item.format; },
+        [](const Item& a, const Item& b) {
+            return a.name == b.name && a.format == b.format && a.from_wallet_dir == b.from_wallet_dir
+                && a.balance == b.balance && a.keySchemeKind == b.keySchemeKind;
+        },
+        Hooks{this});
+    updateLoadStateForAllRows();
     return true;
 }
 
 void WalletListModel::updateLoadStateForAllRows()
 {
-    if (m_items.isEmpty()) {
-        return;
+    if (!m_items.empty()) {
+        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0),
+                           {LoadStateRole, ErrorMessageRole, WalletSectionRole});
     }
-
-    const QModelIndex first = index(0, 0);
-    const QModelIndex last = index(rowCount() - 1, 0);
-    Q_EMIT dataChanged(first, last, {LoadStateRole, ErrorMessageRole, WalletSectionRole});
 }
 
 void WalletListModel::emitTransientStateChanged()
 {
-    updateLoadStateForAllRows();
+    if (!m_items.empty()) {
+        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 0),
+                           {LoadStateRole, ErrorMessageRole});
+    }
 }
 
 int WalletListModel::rowForName(const QString& name) const
 {
-    for (int row = 0; row < m_items.size(); ++row) {
-        if (m_items[row].name == name) {
-            return row;
-        }
+    for (size_t i = 0; i < m_items.size(); ++i) {
+        if (m_items[i].name == name) return static_cast<int>(i);
     }
     return -1;
-}
-
-void WalletListModel::refreshDisplayNames()
-{
-    if (m_items.isEmpty()) {
-        return;
-    }
-
-    const QModelIndex first = index(0, 0);
-    const QModelIndex last = index(rowCount() - 1, 0);
-    Q_EMIT dataChanged(first, last, {Qt::DisplayRole, DisplayNameRole});
 }

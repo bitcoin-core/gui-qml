@@ -4,13 +4,12 @@
 
 #include <qml/initexecutor.h>
 #include <qml/shutdowncoordinator.h>
-#include <qml/backendexecutor.h>
 
 QmlShutdownCoordinator::QmlShutdownCoordinator(QmlInitExecutor& executor, QObject* parent)
     : QObject(parent), m_executor(executor)
 {
     connect(&executor, &QmlInitExecutor::shutdownResult, this, [this] {
-        BackendExecutor::shutdownAll(this, [this] { Q_EMIT finished(); });
+        Q_EMIT finished();
     });
     connect(&executor, &QmlInitExecutor::interruptResult, this, &QmlShutdownCoordinator::drainAfterInterrupt);
 }

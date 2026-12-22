@@ -73,7 +73,10 @@ public:
             const bool was_busy = busy();
             if (m_policy == SingleFlightPolicy::CancelPrevious) {
                 m_discarded = true;
-                if (auto active = m_active.lock()) active->cancel.store(true, std::memory_order_release);
+                if (auto active = m_active.lock()) {
+                    active->cancel.store(true, std::memory_order_release);
+                    active->discard_result.store(true, std::memory_order_release);
+                }
             }
             m_next = std::move(item);
             if (was_busy != busy()) notifyBusy();
@@ -90,8 +93,11 @@ public:
         const bool was_busy = busy();
         if (m_running) {
             m_discarded = true;
-            if (m_policy != SingleFlightPolicy::RejectIfBusy) {
-                if (auto active = m_active.lock()) active->cancel.store(true, std::memory_order_release);
+            if (auto active = m_active.lock()) {
+                active->discard_result.store(true, std::memory_order_release);
+                if (m_policy != SingleFlightPolicy::RejectIfBusy) {
+                    active->cancel.store(true, std::memory_order_release);
+                }
             }
         }
         m_next.reset();
@@ -105,8 +111,11 @@ public:
         const bool was_busy = busy();
         m_stopped = true;
         m_discarded = true;
-        if (m_policy != SingleFlightPolicy::RejectIfBusy) {
-            if (auto active = m_active.lock()) active->cancel.store(true, std::memory_order_release);
+        if (auto active = m_active.lock()) {
+            active->discard_result.store(true, std::memory_order_release);
+            if (m_policy != SingleFlightPolicy::RejectIfBusy) {
+                active->cancel.store(true, std::memory_order_release);
+            }
         }
         m_active.reset();
         m_next.reset();
@@ -118,6 +127,7 @@ private:
         bool committed{false};
         bool skipped{false};
         std::atomic_bool cancel{false};
+        std::atomic_bool discard_result{false};
         std::exception_ptr error;
         virtual ~Run() = default;
         virtual void execute() = 0;
@@ -168,6 +178,13 @@ private:
                     error = std::current_exception();
                 }
                 work.reset();
+                // Destroy discarded results on the worker thread so heavy or
+                // Core-owning values (e.g. unique_ptr<interfaces::Wallet>) are
+                // never torn down on the GUI thread during cancel/shutdown.
+                if (discard_result.load(std::memory_order_acquire)) {
+                    value.reset();
+                    error = nullptr;
+                }
             }
 
             void deliver() override

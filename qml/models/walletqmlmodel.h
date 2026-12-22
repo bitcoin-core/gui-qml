@@ -5,8 +5,8 @@
 #ifndef BITCOIN_QML_MODELS_WALLETQMLMODEL_H
 #define BITCOIN_QML_MODELS_WALLETQMLMODEL_H
 
+#include <qml/asynctask.h>
 #include <qml/models/addresslistmodel.h>
-#include <qml/backendexecutor.h>
 #include <qml/models/bumptransactionmodel.h>
 #include <qml/models/coinslistmodel.h>
 #include <qml/models/paymentrequest.h>
@@ -16,6 +16,9 @@
 #include <qml/models/signverifymessagemodel.h>
 #include <qml/models/transactionactivitymodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
+#include <qml/nodesession.h>
+#include <qml/threadpool.h>
+#include <qml/walletsession.h>
 
 #include <consensus/amount.h>
 #include <interfaces/handler.h>
@@ -133,6 +136,7 @@ private:
     Q_PROPERTY(PsbtQmlModel* importedPsbt READ importedPsbt CONSTANT)
 
 public:
+    explicit WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent = nullptr);
     WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr, QObject* parent = nullptr);
     WalletQmlModel(interfaces::Node* node, QObject* parent = nullptr);
     WalletQmlModel(QObject *parent = nullptr);
@@ -143,7 +147,7 @@ public:
     void setDisplayName(const QString& display_name);
     QString balance() const;
     qint64 balanceSatoshi() const;
-    bool hasExternalSigner() const { return m_wallet && m_wallet->hasExternalSigner(); }
+    bool hasExternalSigner() const { return m_session && m_session->hasExternalSigner(); }
     Q_INVOKABLE bool commitPaymentRequest();
     Q_INVOKABLE bool commitPaymentRequestWithPassphrase(const QString& passphrase);
     Q_INVOKABLE void reloadReceiveRequests();
@@ -212,14 +216,13 @@ public:
     Q_INVOKABLE QString saveCurrentTransactionAsPsbt(const QString& path);
     Q_INVOKABLE void discardCurrentTransaction();
     PsbtQmlModel* importedPsbt() const { return m_imported_psbt_model; }
-    interfaces::Wallet* wallet() const { return m_wallet.get(); }
-    // Background readers retain the interface until their current read finishes.
-    std::shared_ptr<interfaces::Wallet> walletHandle() const { return m_wallet; }
+    interfaces::Wallet* wallet() const { return m_wallet; }
+    std::shared_ptr<WalletSession> walletSession() const { return m_session; }
     interfaces::Node* node() const { return m_node; }
-    std::shared_ptr<BackendExecutor> backendExecutor() const { return m_backend_executor; }
+    NodeSession* nodeSession() const { return m_node_session; }
     // False once the wallet is unloading or closing. Set from the unload
     // notification's own thread, before the GUI hears about it.
-    bool available() const { return m_wallet && !m_unload_requested->load(); }
+    bool available() const { return m_session && !m_unload_requested->load(); }
     void beginShutdown(bool remove_wallet = false);
     void removeWallet();
 
@@ -289,6 +292,7 @@ public:
     QString currentTransactionReviewMessage() const { return m_current_transaction_review_message; }
     QString settingsError() const { return m_settings_error; }
     void setNode(interfaces::Node* node);
+    void setNodeSession(NodeSession* node_session);
 
 Q_SIGNALS:
     void shutdownFinished();
@@ -330,6 +334,7 @@ private:
     };
 
     void initializeBackend();
+    void refreshBalance();
     void initializeFeeEstimator();
     void setMaximumRecipient(SendRecipient* recipient);
     void updateMaximumAmount();
@@ -365,10 +370,16 @@ private:
     QString persistedReceiveAddressTypeKey() const;
     bool tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason);
 
-    std::shared_ptr<BackendExecutor> m_backend_executor{std::make_shared<BackendExecutor>()};
-    std::shared_ptr<QObject> m_notification_bridge;
+    // Fallback pool only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
+    std::unique_ptr<execution::ThreadPool> m_owned_pool;
+    std::shared_ptr<WalletSession> m_session;
+    std::unique_ptr<execution::AsyncTask> m_balance_task;
+    CAmount m_cached_balance{0};
     bool m_stopping{false};
-    std::shared_ptr<interfaces::Wallet> m_wallet;
+    // Non-owning transitional pointer into m_session; cleared in beginShutdown().
+    // Removed as remaining submodels move to WalletSession in Phases 4-6.
+    interfaces::Wallet* m_wallet{nullptr};
+    NodeSession* m_node_session{nullptr};
     interfaces::Node* m_node{nullptr};
     TransactionActivityModel* m_transaction_activity_model{nullptr};
     AddressListModel* m_address_list_model{nullptr};

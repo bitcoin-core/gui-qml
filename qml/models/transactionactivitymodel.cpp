@@ -249,8 +249,8 @@ void TransactionActivityModel::startWork()
 {
     m_scheduled = false;
     if (m_stopped || m_work_pending || m_pending.empty()) return;
-    const auto wallet = m_wallet_model->walletHandle();
-    if (!wallet) return;
+    const auto session = m_wallet_model->walletSession();
+    if (!session) return;
     const Work work = std::exchange(m_pending, {});
     const auto generation = m_generation, detail_generation = m_detail_generation;
     Snapshot snapshot;
@@ -266,47 +266,54 @@ void TransactionActivityModel::startWork()
     snapshot.detail_missing = m_detail_missing;
     m_work_pending = true;
     const auto cancelled = m_cancelled;
-    m_wallet_model->backendExecutor()->submit(this,
-        [wallet, snapshot = std::move(snapshot), work, cancelled]() mutable {
-            return readSnapshot(*wallet, std::move(snapshot), work, *cancelled);
-        }, [this, work, generation, detail_generation](Snapshot result) {
-            m_work_pending = false;
-            if (m_stopped) return;
-            if (generation != m_generation) {
-                // A wallet notification or reload superseded this snapshot.
-                m_pending.merge(work);
-            } else {
-                m_transactions = std::move(result.records);
-                m_retry = std::move(result.retry);
-                m_last_tip = result.tip;
-                if (detail_generation == m_detail_generation) {
-                    m_detail_flow = std::move(result.flow);
-                    m_detail_flow_resolved = result.flow_resolved;
-                    m_detail_raw_transaction = std::move(result.raw_transaction);
-                    m_detail_labels = std::move(result.detail_labels);
-                    m_detail_can_bump = result.can_bump;
-                    m_detail_missing = result.detail_missing;
-                    m_details_loading = false;
+    const QPointer<TransactionActivityModel> guard{this};
+    session->postCore(
+        [snapshot = std::move(snapshot), work, cancelled, guard, generation, detail_generation](interfaces::Wallet& wallet) mutable {
+            std::optional<Snapshot> result;
+            try {
+                result = readSnapshot(wallet, std::move(snapshot), work, *cancelled);
+            } catch (...) {
+            }
+            guithread::PostToGui([guard, work, generation, detail_generation, result = std::move(result)]() mutable {
+                if (!guard) return;
+                guard->m_work_pending = false;
+                if (guard->m_stopped) return;
+                if (!result) {
+                    if (generation != guard->m_generation) {
+                        guard->m_pending.merge(work);
+                    } else if (detail_generation == guard->m_detail_generation) {
+                        guard->m_load_error = tr("Wallet activity could not be loaded. Please try again.");
+                        guard->m_details_loading = false;
+                        Q_EMIT guard->transactionDetailsChanged();
+                    }
+                    guard->m_loading = !guard->m_pending.empty();
+                    Q_EMIT guard->loadingChanged();
+                    guard->schedule();
+                    return;
                 }
-                if (result.rows_changed) rebuildRows();
-                else if (result.details_changed) Q_EMIT transactionDetailsChanged();
-            }
-            m_loading = !m_pending.empty();
-            Q_EMIT loadingChanged();
-            schedule();
-        }, [this, work, generation, detail_generation](std::exception_ptr) {
-            m_work_pending = false;
-            if (m_stopped) return;
-            if (generation != m_generation) {
-                m_pending.merge(work);
-            } else if (detail_generation == m_detail_generation) {
-                m_load_error = tr("Wallet activity could not be loaded. Please try again.");
-                m_details_loading = false;
-                Q_EMIT transactionDetailsChanged();
-            }
-            m_loading = !m_pending.empty();
-            Q_EMIT loadingChanged();
-            schedule();
+                if (generation != guard->m_generation) {
+                    // A wallet notification or reload superseded this snapshot.
+                    guard->m_pending.merge(work);
+                } else {
+                    guard->m_transactions = std::move(result->records);
+                    guard->m_retry = std::move(result->retry);
+                    guard->m_last_tip = result->tip;
+                    if (detail_generation == guard->m_detail_generation) {
+                        guard->m_detail_flow = std::move(result->flow);
+                        guard->m_detail_flow_resolved = result->flow_resolved;
+                        guard->m_detail_raw_transaction = std::move(result->raw_transaction);
+                        guard->m_detail_labels = std::move(result->detail_labels);
+                        guard->m_detail_can_bump = result->can_bump;
+                        guard->m_detail_missing = result->detail_missing;
+                        guard->m_details_loading = false;
+                    }
+                    if (result->rows_changed) guard->rebuildRows();
+                    else if (result->details_changed) Q_EMIT guard->transactionDetailsChanged();
+                }
+                guard->m_loading = !guard->m_pending.empty();
+                Q_EMIT guard->loadingChanged();
+                guard->schedule();
+            });
         });
 }
 

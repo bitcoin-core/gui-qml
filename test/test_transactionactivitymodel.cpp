@@ -223,13 +223,16 @@ void Wait(Model* model)
 }
 
 struct Fixture {
+    execution::ThreadPool pool;
     ActivityWallet* state;
     std::unique_ptr<WalletQmlModel> wallet;
     Fixture()
     {
         auto backend = std::make_unique<ActivityWallet>();
         state = backend.get();
-        wallet = std::make_unique<WalletQmlModel>(std::move(backend));
+        auto session = WalletSession::Create(pool, std::move(backend));
+        wallet = std::make_unique<WalletQmlModel>(std::move(session));
+        QTRY_COMPARE(wallet->balanceSatoshi(), 10 * COIN);
         // Scope the thread assertion to activity operations, after the existing
         // address-book model has loaded during wallet construction.
         state->blocking_read_on_gui = false;
@@ -239,7 +242,7 @@ struct Fixture {
         if (!wallet) return;
         QSignalSpy drained{wallet.get(), &WalletQmlModel::shutdownFinished};
         wallet->beginShutdown();
-        if (!wallet->backendExecutor()->isDrained() && drained.empty()) QVERIFY(drained.wait(10000));
+        if (drained.empty()) QVERIFY(drained.wait(10000));
     }
     Model* model() { auto* result = wallet->transactionActivityModel(); Wait(result); return result; }
     void request(const QmlRecentRequestEntry& request) { wallet->receiveRequests()->prependOrReplace(request); }
@@ -342,10 +345,10 @@ void TransactionActivityModelTests::historyReadsLeaveTheEventLoopFreeAndDiscardS
     QTimer::singleShot(0, [&] { heartbeat = true; });
     QTRY_VERIFY(heartbeat);
     QVERIFY(model->loading());
-    QVERIFY(f.wallet->backendExecutor()->submit(model, [state = f.state, new_tx] {
+    QVERIFY(f.wallet->walletSession()->postCore([state = f.state, new_tx](interfaces::Wallet&) {
         state->transactions.clear();
         state->put(new_tx);
-    }, [] {}));
+    }));
     model->reload();
     bool inserted_stale{false};
     connect(model, &Model::rowsInserted, model, [&] {
@@ -495,7 +498,7 @@ void TransactionActivityModelTests::deletingWalletDoesNotWaitForActivityReads()
     auto gate = std::make_shared<ReadGate>();
     f.state->history_gate = gate;
     const auto release = qScopeGuard([&] { gate->release.release(); });
-    const std::weak_ptr<interfaces::Wallet> lifetime = f.wallet->walletHandle();
+    const std::weak_ptr<WalletSession> lifetime = f.wallet->walletSession();
     auto* model = f.wallet->transactionActivityModel();
     QTRY_VERIFY(gate->entered.available() > 0);
     QSignalSpy changes(model, &Model::countChanged);
@@ -558,10 +561,10 @@ void TransactionActivityModelTests::failedInitialHistoryRetainsWorkAfterNotifica
     const auto release = qScopeGuard([&] { gate->release.release(); });
     auto* model = f.wallet->transactionActivityModel();
     QTRY_VERIFY(gate->entered.available() > 0);
-    QVERIFY(f.wallet->backendExecutor()->submit(model, [state = f.state, new_tx, retry_fails] {
+    QVERIFY(f.wallet->walletSession()->postCore([state = f.state, new_tx, retry_fails](interfaces::Wallet&) {
         state->put(new_tx);
         state->fail_history = retry_fails;
-    }, [] {}));
+    }));
     Q_EMIT f.wallet->transactionChanged(Id(new_tx), CT_NEW);
     gate->release.release();
     Wait(model);

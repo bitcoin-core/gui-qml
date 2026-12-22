@@ -1,4 +1,4 @@
-// Copyright (c) 2024 The Bitcoin Core developers
+// Copyright (c) 2024-2026 The Bitcoin Core developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -6,18 +6,20 @@
 #define BITCOIN_QML_MODELS_WALLETLISTMODEL_H
 
 #include <interfaces/wallet.h>
+#include <qml/asynctask.h>
+#include <qml/models/preferencesstore.h>
+#include <qml/nodesession.h>
+
 #include <QAbstractListModel>
 #include <QHash>
-#include <QList>
 #include <QPair>
 #include <QSet>
 #include <QString>
 
+#include <atomic>
+#include <memory>
 #include <optional>
-
-namespace interfaces {
-class Node;
-}
+#include <vector>
 
 class WalletListModel : public QAbstractListModel
 {
@@ -33,8 +35,8 @@ public:
     };
     Q_ENUM(LoadState)
 
-    WalletListModel(interfaces::Node& node, QObject *parent = nullptr);
-    ~WalletListModel() = default;
+    explicit WalletListModel(NodeSession& session, PreferencesStore& preferences, QObject* parent = nullptr);
+    ~WalletListModel() override;
 
     enum Roles {
         NameRole = Qt::UserRole + 1,
@@ -48,8 +50,8 @@ public:
         BalanceSatoshiRole,
     };
 
-    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
-    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+    int rowCount(const QModelIndex& parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
     bool walletDirLoaded() const { return m_wallet_dir_loaded; }
 
@@ -74,18 +76,24 @@ private:
     };
 
     bool itemLess(const Item& a, const Item& b) const;
-    void sortItems(QList<Item>& items) const;
-    bool applyUpdatedItems(QList<Item>&& updated_items);
+    void sortItems(std::vector<Item>& items) const;
+    bool applyUpdatedItems(std::vector<Item> updated_items);
     void updateLoadStateForAllRows();
     void emitTransientStateChanged();
     int rowForName(const QString& name) const;
+    QString displayNameFor(const QString& path) const;
 
+    NodeSession& m_session;
+    PreferencesStore& m_preferences;
+    execution::Strand m_strand;
+    std::shared_ptr<std::atomic<WalletListModel*>> m_alive;
+    execution::AsyncTask m_list_task;
     int m_display_unit{0};
-    QList<Item> m_items;
+    std::vector<Item> m_items;
+    QHash<QString, QString> m_display_names;
     QSet<QString> m_open_wallet_names;
     QString m_loading_wallet;
     QPair<QString, QString> m_load_error;
-    interfaces::Node& m_node;
     bool m_wallet_dir_loaded{false};
 };
 

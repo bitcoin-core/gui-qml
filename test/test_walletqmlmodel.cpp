@@ -152,7 +152,7 @@ struct DrainWalletModel {
     {
         QSignalSpy drained{model, &WalletQmlModel::shutdownFinished};
         model->beginShutdown();
-        if (!model->backendExecutor()->isDrained() && drained.empty()) QVERIFY(drained.wait(10000));
+        if (drained.empty()) QVERIFY(drained.wait(10000));
         delete model;
     }
 };
@@ -1868,7 +1868,8 @@ void WalletQmlModelTests::transactionChangedEmitsBalanceChanged()
     WalletQmlModel model{std::move(wallet)};
     QSignalSpy balance_spy{&model, &WalletQmlModel::balanceChanged};
 
-    QCOMPARE(model.balance(), QStringLiteral("50.00000000"));
+    QTRY_COMPARE(model.balance(), QStringLiteral("50.00000000"));
+    balance_spy.clear();
     QVERIFY(transaction_changed);
 
     balance = 75 * COIN;
@@ -2221,8 +2222,9 @@ void WalletQmlModelTests::openingRequestRemainsResponsiveDuringLargeHistoryScan(
     WalletQmlModel model{std::move(wallet)};
     const auto drain_before_fixture_destruction = qScopeGuard([&] {
         scan_gate.release();
+        QSignalSpy drained{&model, &WalletQmlModel::shutdownFinished};
         model.beginShutdown();
-        QVERIFY(QTest::qWaitFor([&] { return model.backendExecutor()->isDrained(); }, 10000));
+        if (drained.empty()) QVERIFY(drained.wait(10000));
     });
     QTRY_VERIFY(scan_started.load());
     QVERIFY(model.receiveRequestReconciliationPending());
