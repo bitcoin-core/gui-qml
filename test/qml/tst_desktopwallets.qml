@@ -284,4 +284,44 @@ TestCase {
         detailsPopup.close()
         tryCompare(detailsPopup, "visible", false)
     }
+
+    function test_close_prompt_warns_about_pruning_only_on_pruned_node_and_ignores_return() {
+        const page = createDesktopWallets()
+        const popup = findChild(page, "walletCloseConfirmationPopup")
+        verify(popup !== null)
+
+        const origPrune = optionsModel.prune
+        try {
+            optionsModel.prune = false
+            page.requestCloseWallet()
+            tryCompare(popup, "opened", true)
+            verify(popup.message.indexOf("pruned") === -1)
+            // Return key must not confirm closing the wallet (#1139).
+            keyClick(Qt.Key_Return)
+            compare(popup.opened, true)
+            popup.close()
+            tryCompare(popup, "opened", false)
+
+            optionsModel.prune = true
+            page.requestCloseWallet()
+            tryCompare(popup, "opened", true)
+            verify(popup.message.indexOf("pruned") !== -1)
+            popup.close()
+            tryCompare(popup, "opened", false)
+        } finally {
+            optionsModel.prune = origPrune
+        }
+    }
+
+    function test_return_key_in_update_prompt_does_not_confirm() {
+        const page = createDesktopWallets()
+        const popup = findChild(page, "walletMigrationPopup")
+        verify(popup !== null)
+        popup.open()
+        tryCompare(popup, "opened", true)
+        keyClick(Qt.Key_Return)
+        compare(popup.opened, true)
+        popup.close()
+        tryCompare(popup, "opened", false)
+    }
 }

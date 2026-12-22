@@ -51,8 +51,12 @@ ApplicationWindow {
     readonly property var menuWalletController: appWindow.desktopWalletMode ? walletController : null
     readonly property bool menuNavigationEnabled: main.depth === 1
         && (!appWindow.waitForPostOnboardingWalletRoute || appWindow.postOnboardingWalletRouteResolved)
+        && !walletCreationModal.visible
 
     function routeToShell(method, argument) {
+        if (!appWindow.menuNavigationEnabled) {
+            return
+        }
         const shell = main.depth === 1 ? main.currentItem : null
         if (shell && typeof shell[method] === "function") {
             if (argument === undefined) {

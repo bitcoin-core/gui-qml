@@ -92,8 +92,8 @@ private:
     std::vector<Item> m_items;
     QHash<QString, QString> m_display_names;
     QSet<QString> m_open_wallet_names;
-    QString m_loading_wallet;
-    QPair<QString, QString> m_load_error;
+    std::optional<QString> m_loading_wallet;
+    std::optional<QPair<QString, QString>> m_load_error;
     bool m_wallet_dir_loaded{false};
 };
 

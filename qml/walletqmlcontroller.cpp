@@ -262,10 +262,6 @@ void WalletQmlController::closeWallet(const QString& path)
         return;
     }
 
-    if (path.trimmed().isEmpty()) {
-        return;
-    }
-
     clearWalletLoadStatus();
     clearWalletMigrationStatus();
 
@@ -558,6 +554,16 @@ void WalletQmlController::createWalletAsync(const QString& name,
             if (out.error.isEmpty()) out.error = tr("Wallet creation failed.");
         } else if (setup_wallet && !(out.error = setup_wallet(**wallet)).isEmpty()) {
             (*wallet)->remove();
+            // Core's remove() unloads the wallet from memory but leaves the
+            // newly created blank wallet directory on disk (#737). Remove it
+            // when possible, or tell the user clearly if it could not be removed.
+            const QString wallet_dir_str = QString::fromStdString(node->walletLoader().getWalletDir());
+            if (!wallet_dir_str.isEmpty() && !wallet_name.isEmpty()) {
+                QDir created_dir(QDir(wallet_dir_str).filePath(wallet_name));
+                if (created_dir.exists() && !created_dir.removeRecursively()) {
+                    out.error = tr("%1 A blank wallet was left on disk at %2.").arg(out.error, created_dir.absolutePath());
+                }
+            }
         } else {
             out.wallet = std::move(*wallet);
         }
@@ -873,6 +879,9 @@ QString WalletQmlController::walletNameAvailabilityError(const QString& name) co
     const QString trimmed = name.trimmed();
     if (trimmed.isEmpty()) {
         return tr("Enter a wallet name.");
+    }
+    if (trimmed.endsWith(QLatin1Char('/')) || trimmed.endsWith(QLatin1Char('\\'))) {
+        return tr("Wallet name cannot end with a path separator.");
     }
 
     if (walletNameExists(trimmed)) {

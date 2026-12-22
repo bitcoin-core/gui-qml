@@ -45,10 +45,20 @@ WalletListModel::~WalletListModel()
     m_strand.close();
 }
 
+namespace {
+QString CanonicalWalletName(QString name)
+{
+    while (name.size() > 1 && (name.endsWith(QLatin1Char('/')) || name.endsWith(QLatin1Char('\\')))) {
+        name.chop(1);
+    }
+    return name;
+}
+} // namespace
+
 QString WalletListModel::displayNameFor(const QString& path) const
 {
     const QString trimmed = path.trimmed();
-    if (trimmed.isEmpty()) return {};
+    if (trimmed.isEmpty()) return tr("Default wallet");
     const auto it = m_display_names.constFind(trimmed);
     return (it != m_display_names.constEnd() && !it->isEmpty()) ? *it : trimmed;
 }
@@ -89,7 +99,12 @@ void WalletListModel::listWalletDir()
 
             std::vector<Item> updated_items;
             updated_items.reserve(entries.size() + static_cast<size_t>(m_open_wallet_names.size()));
-            for (const auto& [name, format] : entries) {
+            QSet<QString> seen_keys;
+            for (const auto& [raw_name, format] : entries) {
+                const QString name = CanonicalWalletName(raw_name);
+                const QString key = name + QChar(0) + format;
+                if (seen_keys.contains(key)) continue;
+                seen_keys.insert(key);
                 Item item{name, format, true, {}, -1};
                 const auto previous = previous_items.constFind(name);
                 if (previous != previous_items.constEnd()) {
@@ -127,15 +142,15 @@ void WalletListModel::listWalletDir()
         });
 }
 
-void WalletListModel::setWalletLoadState(const QString& name, LoadState state, const QString& error)
+void WalletListModel::setWalletLoadState(const QString& raw_name, LoadState state, const QString& error)
 {
-    if (name.isEmpty()) return;
+    const QString name = CanonicalWalletName(raw_name);
 
     switch (state) {
     case LoadState::Loading: {
         bool changed = false;
-        if (!m_load_error.first.isEmpty()) {
-            m_load_error = {};
+        if (m_load_error.has_value()) {
+            m_load_error.reset();
             changed = true;
         }
         if (m_loading_wallet != name) {
@@ -147,12 +162,12 @@ void WalletListModel::setWalletLoadState(const QString& name, LoadState state, c
     }
     case LoadState::LoadError: {
         bool changed = false;
-        if (!m_loading_wallet.isEmpty()) {
-            m_loading_wallet.clear();
+        if (m_loading_wallet.has_value()) {
+            m_loading_wallet.reset();
             changed = true;
         }
-        if (m_load_error.first != name || m_load_error.second != error) {
-            m_load_error = {name, error};
+        if (!m_load_error.has_value() || m_load_error->first != name || m_load_error->second != error) {
+            m_load_error = std::make_pair(name, error);
             changed = true;
         }
         if (changed) emitTransientStateChanged();
@@ -172,12 +187,12 @@ void WalletListModel::setWalletLoadState(const QString& name, LoadState state, c
     }
 
     bool transient_changed = false;
-    if (m_loading_wallet == name) {
-        m_loading_wallet.clear();
+    if (m_loading_wallet.has_value() && *m_loading_wallet == name) {
+        m_loading_wallet.reset();
         transient_changed = true;
     }
-    if (m_load_error.first == name) {
-        m_load_error = {};
+    if (m_load_error.has_value() && m_load_error->first == name) {
+        m_load_error.reset();
         transient_changed = true;
     }
 
@@ -215,9 +230,9 @@ void WalletListModel::setDisplayUnit(int unit)
     }
 }
 
-void WalletListModel::setWalletInfo(const QString& name, qint64 balance, int keySchemeKind)
+void WalletListModel::setWalletInfo(const QString& raw_name, qint64 balance, int keySchemeKind)
 {
-    if (name.isEmpty()) return;
+    const QString name = CanonicalWalletName(raw_name);
     for (size_t row = 0; row < m_items.size(); ++row) {
         auto& item = m_items[row];
         if (item.name != name) continue;
@@ -257,13 +272,13 @@ QVariant WalletListModel::data(const QModelIndex& index, int role) const
     case FormatRole:
         return item.format;
     case LoadStateRole:
-        if (m_load_error.first == item.name) return static_cast<int>(LoadState::LoadError);
-        if (m_loading_wallet == item.name) return static_cast<int>(LoadState::Loading);
+        if (m_load_error.has_value() && m_load_error->first == item.name) return static_cast<int>(LoadState::LoadError);
+        if (m_loading_wallet.has_value() && *m_loading_wallet == item.name) return static_cast<int>(LoadState::Loading);
         return m_open_wallet_names.contains(item.name)
             ? static_cast<int>(LoadState::Open)
             : static_cast<int>(LoadState::Closed);
     case ErrorMessageRole:
-        return (m_load_error.first == item.name) ? m_load_error.second : QString();
+        return (m_load_error.has_value() && m_load_error->first == item.name) ? m_load_error->second : QString();
     case BalanceRole:
         return item.balance ? QmlBitcoinUnits::formatForDisplay(QmlBitcoinUnits::fromDisplayUnit(m_display_unit), *item.balance) : QString{};
     case BalanceSatoshiRole:
