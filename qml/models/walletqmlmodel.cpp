@@ -613,7 +613,7 @@ WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* 
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
-    m_imported_psbt_model = new PsbtQmlModel(m_wallet, m_node, this);
+    m_imported_psbt_model = new PsbtQmlModel(m_session, m_node_session, this);
     initializeBackend();
     initializeFeeEstimator();
     refreshSecurityState();
@@ -655,7 +655,7 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
     m_current_payment_request = new PaymentRequest(this);
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
-    m_imported_psbt_model = new PsbtQmlModel(m_wallet, m_node, this);
+    m_imported_psbt_model = new PsbtQmlModel(m_session, m_node_session, this);
     initializeBackend();
     initializeFeeEstimator();
     refreshSecurityState();
@@ -684,7 +684,7 @@ WalletQmlModel::WalletQmlModel(interfaces::Node* node, QObject* parent)
     m_receiving_address = new PaymentRequest(this);
     m_detail_payment_request = new PaymentRequest(this);
     m_receive_requests = new ReceiveRequestHistoryModel(this);
-    m_imported_psbt_model = new PsbtQmlModel(nullptr, m_node, this);
+    m_imported_psbt_model = new PsbtQmlModel(nullptr, m_node_session, this);
     initializeBackend();
     initializeFeeEstimator();
 }
@@ -724,23 +724,53 @@ TransactionActivityModel* WalletQmlModel::transactionActivityModel()
 void WalletQmlModel::setNode(interfaces::Node* node)
 {
     m_node = node;
+    if (m_node && !m_node_session) {
+        m_dust_relay_fee = m_node->getDustRelayFee();
+    }
     if (m_imported_psbt_model) {
-        m_imported_psbt_model->setNode(node);
+        m_imported_psbt_model->setNodeSession(m_node_session);
     }
 }
 
 void WalletQmlModel::setNodeSession(NodeSession* node_session)
 {
     m_node_session = node_session;
-    setNode(node_session ? &node_session->unsafeNodeForStrand() : nullptr);
+    m_node = node_session ? &node_session->unsafeNodeForStrand() : nullptr;
+    if (m_node_session && m_session) {
+        const QPointer<WalletQmlModel> guard{this};
+        m_node_session->postNode([guard](interfaces::Node& node) {
+            const CFeeRate fee = node.getDustRelayFee();
+            guithread::PostToGui([guard, fee] {
+                if (guard) guard->m_dust_relay_fee = fee;
+            });
+        });
+    }
+    if (m_imported_psbt_model) {
+        m_imported_psbt_model->setNodeSession(m_node_session);
+    }
 }
 
 void WalletQmlModel::initializeBackend()
 {
     if (m_session) {
+        if (m_node_session) {
+            const QPointer<WalletQmlModel> guard{this};
+            m_node_session->postNode([guard](interfaces::Node& node) {
+                const CFeeRate fee = node.getDustRelayFee();
+                guithread::PostToGui([guard, fee] {
+                    if (guard) guard->m_dust_relay_fee = fee;
+                });
+            });
+        } else if (m_node) {
+            m_dust_relay_fee = m_node->getDustRelayFee();
+        }
         if (m_wallet) m_cached_balance = m_wallet->getBalance();
         m_balance_task = std::make_unique<execution::AsyncTask>(
             m_session->coreStrand(), execution::SingleFlightPolicy::Coalesce);
+        m_fee_estimate_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::CancelPrevious);
+        m_external_signer_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::RejectIfBusy);
         if (auto* prefs = m_session->preferences()) {
             const QString key = persistedReceiveAddressTypeKey() + QStringLiteral("/address");
             const QPointer<WalletQmlModel> guard{this};
@@ -800,6 +830,8 @@ void WalletQmlModel::beginShutdown(bool remove_wallet)
     if (m_coins_list_model) m_coins_list_model->stop();
     if (m_fee_estimation_timer) m_fee_estimation_timer->stop();
     if (m_balance_task) m_balance_task->stop();
+    if (m_fee_estimate_task) m_fee_estimate_task->stop();
+    if (m_external_signer_task) m_external_signer_task->stop();
     auto handlers = std::make_shared<std::tuple<
         std::unique_ptr<interfaces::Handler>,
         std::unique_ptr<interfaces::Handler>,
@@ -970,7 +1002,7 @@ void WalletQmlModel::setCustomFeeTarget(unsigned int target)
 
 CFeeRate WalletQmlModel::dustRelayFee() const
 {
-    return m_node ? m_node->getDustRelayFee() : CFeeRate{DUST_RELAY_TX_FEE};
+    return m_dust_relay_fee;
 }
 
 bool WalletQmlModel::sendAmountExhaustsBalance() const
@@ -2270,7 +2302,7 @@ void WalletQmlModel::requestFeeEstimatesNow()
     const bool custom_fee_enabled{m_custom_fee_enabled};
     const std::optional<CAmount> custom_fee_rate_per_kvb{
         ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_wallet))};
-    if (!m_session) return;
+    if (!m_session || !m_fee_estimate_task) return;
 
     if (!m_fee_estimate_pending) {
         m_fee_estimate_pending = true;
@@ -2279,39 +2311,42 @@ void WalletQmlModel::requestFeeEstimatesNow()
         Q_EMIT feeEstimateRevisionChanged();
     }
 
-    const QPointer<WalletQmlModel> guard{this};
-    m_session->postCore([remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb, request_id, guard](interfaces::Wallet& wallet) {
+    auto session = m_session;
+    m_fee_estimate_task->run([session, remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb](const std::atomic_bool& cancelled) {
         QHash<unsigned int, SendFeePreview> estimates;
         std::optional<SendFeePreview> custom_estimate;
 
-        try {
-            for (const unsigned int target : STANDARD_FEE_TARGETS) {
-                if (const auto estimate = EstimatePreviewFee(wallet,
-                                                             recipients,
-                                                             base_coin_control,
-                                                             preview_change_type,
-                                                             target, remainder_index)) {
-                    estimates.insert(target, *estimate);
-                }
-            }
-
-            if (custom_fee_enabled && custom_fee_rate_per_kvb.has_value()) {
-                if (const auto estimate = EstimateCustomPreviewFee(wallet,
-                                                                   recipients,
-                                                                   base_coin_control,
-                                                                   preview_change_type,
-                                                                   *custom_fee_rate_per_kvb, remainder_index)) {
-                    custom_estimate = *estimate;
-                }
-            }
-        } catch (...) {
-            estimates.clear();
-            custom_estimate.reset();
+        auto* wallet = session->unsafeWalletForCoreStrand();
+        if (!wallet || cancelled.load(std::memory_order_acquire)) {
+            return std::pair{std::move(estimates), std::move(custom_estimate)};
         }
 
-        guithread::PostToGui([guard, estimates = std::move(estimates), custom_estimate = std::move(custom_estimate), request_id]() {
-            if (guard) guard->applyFeeEstimates(estimates, custom_estimate, request_id);
-        });
+        for (const unsigned int target : STANDARD_FEE_TARGETS) {
+            if (cancelled.load(std::memory_order_acquire)) break;
+            if (const auto estimate = EstimatePreviewFee(*wallet,
+                                                         recipients,
+                                                         base_coin_control,
+                                                         preview_change_type,
+                                                         target, remainder_index)) {
+                estimates.insert(target, *estimate);
+            }
+        }
+
+        if (!cancelled.load(std::memory_order_acquire) && custom_fee_enabled && custom_fee_rate_per_kvb.has_value()) {
+            if (const auto estimate = EstimateCustomPreviewFee(*wallet,
+                                                               recipients,
+                                                               base_coin_control,
+                                                               preview_change_type,
+                                                               *custom_fee_rate_per_kvb, remainder_index)) {
+                custom_estimate = *estimate;
+            }
+        }
+
+        return std::pair{std::move(estimates), std::move(custom_estimate)};
+    }, [this, request_id](std::pair<QHash<unsigned int, SendFeePreview>, std::optional<SendFeePreview>> result) {
+        applyFeeEstimates(result.first, result.second, request_id);
+    }, [this, request_id](std::exception_ptr) {
+        applyFeeEstimates({}, {}, request_id);
     });
 }
 
@@ -2537,7 +2572,7 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
 
 void WalletQmlModel::approveExternalSignerTransaction()
 {
-    if (!available() || !m_current_transaction || !m_wallet->hasExternalSigner()) {
+    if (!available() || !m_session || !m_external_signer_task || !m_current_transaction) {
         Q_EMIT externalSignerApprovalFailed(tr("External signer not available."), true);
         return;
     }
@@ -2548,52 +2583,86 @@ void WalletQmlModel::approveExternalSignerTransaction()
         return;
     }
 
-    try {
-        CMutableTransaction empty_tx;
-        PartiallySignedTransaction psbtx{empty_tx, /*version=*/2};
-        if (m_current_psbt) {
-            psbtx = *m_current_psbt;
-        } else {
-            CMutableTransaction unsigned_tx{*current_tx};
-            ClearTransactionInputScripts(unsigned_tx);
-            psbtx = PartiallySignedTransaction{unsigned_tx, /*version=*/2};
-        }
+    CMutableTransaction empty_tx;
+    PartiallySignedTransaction initial_psbt{empty_tx, /*version=*/2};
+    if (m_current_psbt) {
+        initial_psbt = *m_current_psbt;
+    } else {
+        CMutableTransaction unsigned_tx{*current_tx};
+        ClearTransactionInputScripts(unsigned_tx);
+        initial_psbt = PartiallySignedTransaction{unsigned_tx, /*version=*/2};
+    }
 
-        bool complete{false};
-        const auto draft_err = m_wallet->fillPSBT({.sign = false, .bip32_derivs = true},
-            /*n_signed=*/nullptr, psbtx, complete);
-        if (draft_err) {
-            Q_EMIT externalSignerApprovalFailed(
-                PsbtQmlModel::PsbtErrorText(*draft_err),
-                *draft_err == common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND);
+    struct ApprovalResult {
+        enum class Outcome { Succeeded, Partial, Failed } outcome{Outcome::Failed};
+        std::unique_ptr<PartiallySignedTransaction> psbt;
+        CTransactionRef signed_tx;
+        QString error;
+        bool signer_not_found{false};
+    };
+
+    auto session = m_session;
+    m_external_signer_task->run([session, psbtx = std::move(initial_psbt)]() mutable -> ApprovalResult {
+        ApprovalResult out;
+        auto* wallet = session->unsafeWalletForCoreStrand();
+        if (!wallet || !wallet->hasExternalSigner()) {
+            out.error = tr("External signer not available.");
+            out.signer_not_found = true;
+            return out;
+        }
+        try {
+            bool complete{false};
+            const auto draft_err = wallet->fillPSBT({.sign = false, .bip32_derivs = true},
+                /*n_signed=*/nullptr, psbtx, complete);
+            if (draft_err) {
+                out.error = PsbtQmlModel::PsbtErrorText(*draft_err);
+                out.signer_not_found = *draft_err == common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
+                return out;
+            }
+
+            if (!complete) {
+                const auto sign_err = wallet->fillPSBT({.sign = true, .bip32_derivs = true},
+                    /*n_signed=*/nullptr, psbtx, complete);
+                if (sign_err) {
+                    out.signer_not_found = *sign_err == common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
+                    switch (*sign_err) {
+                    case common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND:
+                        out.error = tr("External signer not found. Connect one device and try again.");
+                        break;
+                    case common::PSBTError::EXTERNAL_SIGNER_FAILED:
+                        out.error = tr("External signer failed to sign. Try again.");
+                        break;
+                    default:
+                        out.error = PsbtQmlModel::PsbtErrorText(*sign_err);
+                        break;
+                    }
+                    return out;
+                }
+            }
+
+            CMutableTransaction signed_tx;
+            if (!FinalizeAndExtractPSBT(psbtx, signed_tx)) {
+                out.outcome = ApprovalResult::Outcome::Partial;
+                out.psbt = std::make_unique<PartiallySignedTransaction>(std::move(psbtx));
+                return out;
+            }
+
+            out.outcome = ApprovalResult::Outcome::Succeeded;
+            out.psbt = std::make_unique<PartiallySignedTransaction>(std::move(psbtx));
+            out.signed_tx = MakeTransactionRef(std::move(signed_tx));
+            return out;
+        } catch (const std::runtime_error& err) {
+            out.error = QString::fromStdString(err.what());
+            return out;
+        }
+    }, [this](ApprovalResult out) {
+        if (m_stopping || !m_current_transaction) return;
+        if (out.outcome == ApprovalResult::Outcome::Failed) {
+            Q_EMIT externalSignerApprovalFailed(out.error, out.signer_not_found);
             return;
         }
-
-        if (!complete) {
-            const auto sign_err = m_wallet->fillPSBT({.sign = true, .bip32_derivs = true},
-                /*n_signed=*/nullptr, psbtx, complete);
-            if (sign_err) {
-                const bool signer_not_found = *sign_err == common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
-                QString message;
-                switch (*sign_err) {
-                case common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND:
-                    message = tr("External signer not found. Connect one device and try again.");
-                    break;
-                case common::PSBTError::EXTERNAL_SIGNER_FAILED:
-                    message = tr("External signer failed to sign. Try again.");
-                    break;
-                default:
-                    message = PsbtQmlModel::PsbtErrorText(*sign_err);
-                    break;
-                }
-                Q_EMIT externalSignerApprovalFailed(message, signer_not_found);
-                return;
-            }
-        }
-
-        CMutableTransaction signed_tx;
-        if (!FinalizeAndExtractPSBT(psbtx, signed_tx)) {
-            m_current_psbt = std::make_unique<PartiallySignedTransaction>(std::move(psbtx));
+        if (out.outcome == ApprovalResult::Outcome::Partial) {
+            m_current_psbt = std::move(out.psbt);
             m_current_transaction_can_send = false;
             m_current_transaction_can_broadcast = false;
             m_current_transaction_review_message = tr("Signed on external signer. More signatures are required.");
@@ -2601,17 +2670,16 @@ void WalletQmlModel::approveExternalSignerTransaction()
             Q_EMIT externalSignerApprovalPartiallySucceeded();
             return;
         }
-
-        m_current_psbt = std::make_unique<PartiallySignedTransaction>(std::move(psbtx));
-        m_current_transaction->setWtx(MakeTransactionRef(std::move(signed_tx)));
+        m_current_psbt = std::move(out.psbt);
+        m_current_transaction->setWtx(std::move(out.signed_tx));
         m_current_transaction_can_send = true;
         m_current_transaction_can_broadcast = false;
         m_current_transaction_review_message.clear();
         Q_EMIT currentTransactionChanged();
         Q_EMIT externalSignerApprovalSucceeded();
-    } catch (const std::runtime_error& err) {
-        Q_EMIT externalSignerApprovalFailed(QString::fromStdString(err.what()), false);
-    }
+    }, [this](std::exception_ptr) {
+        if (!m_stopping) Q_EMIT externalSignerApprovalFailed(tr("External signer failed to sign. Try again."), false);
+    });
 }
 
 bool WalletQmlModel::sendTransaction()

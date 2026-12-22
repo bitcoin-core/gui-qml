@@ -783,7 +783,7 @@ void TransactionActivityModelTests::savesBatchRecipientNotesWhenSending()
     if (externalSigner) {
         QSignalSpy approved(f.wallet.get(), &WalletQmlModel::externalSignerApprovalSucceeded);
         f.wallet->approveExternalSignerTransaction();
-        QCOMPARE(approved.count(), 1);
+        QTRY_COMPARE(approved.count(), 1);
     }
     // The committed notes belong to the reviewed transaction, not a new draft.
     recipients->clear();

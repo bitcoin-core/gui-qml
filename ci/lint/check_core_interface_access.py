@@ -32,17 +32,14 @@ NODE_ALLOWED = {
     "qml/models/options_model.cpp",
     "qml/models/blockclockhistory.h",
     "qml/models/blockclockhistory.cpp",
-    # Wallet files still being migrated in Phases 3-6:
+    # Wallet files with transitional Core access:
     "qml/walletqmlcontroller.h",
     "qml/walletqmlcontroller.cpp",
     "qml/models/walletlistmodel.h",
     "qml/models/walletlistmodel.cpp",
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
-    "qml/models/psbtqmlmodel.h",
     "qml/models/psbtqmlmodel.cpp",
-    "qml/models/sendrecipient.h",
-    "qml/models/sendrecipient.cpp",
 }
 
 # Sole owners allowed to include <QSettings> or construct QSettings directly.
@@ -75,13 +72,12 @@ WALLET_ALLOWED = {
     "qml/models/signverifymessagemodel.cpp",
     "qml/models/walletsecuritymodel.cpp",
     "qml/models/walletbackupmodel.cpp",
-    # Wallet models still being migrated in Phase 6:
+    "qml/models/psbtqmlmodel.cpp",
+    # Transitional Core access in WalletQmlModel:
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
     "qml/models/walletunlock.h",
     "qml/models/walletunlock.cpp",
-    "qml/models/psbtqmlmodel.h",
-    "qml/models/psbtqmlmodel.cpp",
 }
 
 NODE_MEMBER_RE = re.compile(r"\binterfaces::(?:Node|Chain)\s*[&*]")

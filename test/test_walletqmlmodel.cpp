@@ -3303,7 +3303,7 @@ void WalletQmlModelTests::externalSignerApprovalSignsImportedPsbtOnlyOnce()
 
     QSignalSpy succeeded_spy{model.get(), &WalletQmlModel::externalSignerApprovalSucceeded};
     model->approveExternalSignerTransaction();
-    QCOMPARE(succeeded_spy.count(), 1);
+    QTRY_COMPARE(succeeded_spy.count(), 1);
     QCOMPARE(std::count(wallet->fill_psbt_sign_args.begin(), wallet->fill_psbt_sign_args.end(), true), 1);
 
     QVERIFY(model->sendTransaction());
@@ -3352,8 +3352,8 @@ void WalletQmlModelTests::externalSignerApprovalKeepsIncompleteSignedPsbt()
     QSignalSpy failed_spy{model.get(), &WalletQmlModel::externalSignerApprovalFailed};
     model->approveExternalSignerTransaction();
 
+    QTRY_COMPARE(partially_succeeded_spy.count(), 1);
     QCOMPARE(succeeded_spy.count(), 0);
-    QCOMPARE(partially_succeeded_spy.count(), 1);
     QCOMPARE(failed_spy.count(), 0);
     QVERIFY(!model->currentTransactionCanSend());
     QVERIFY(!model->currentTransactionCanBroadcast());

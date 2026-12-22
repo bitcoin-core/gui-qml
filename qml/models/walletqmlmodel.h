@@ -27,6 +27,7 @@
 #include <interfaces/handler.h>
 #include <interfaces/wallet.h>
 #include <policy/feerate.h>
+#include <policy/policy.h>
 #include <psbt.h>
 #include <support/allocators/secure.h>
 #include <wallet/coincontrol.h>
@@ -383,7 +384,10 @@ private:
     std::unique_ptr<PreferencesStore> m_owned_preferences;
     std::shared_ptr<WalletSession> m_session;
     std::unique_ptr<execution::AsyncTask> m_balance_task;
+    std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;
+    std::unique_ptr<execution::AsyncTask> m_external_signer_task;
     CAmount m_cached_balance{0};
+    CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
     QString m_persisted_receive_address;
     bool m_stopping{false};
     // Non-owning transitional pointer into m_session; cleared in beginShutdown().

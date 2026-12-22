@@ -5,8 +5,11 @@
 #include <QtTest/QtTest>
 
 #include <qml/models/psbtqmlmodel.h>
+#include <qml/threadpool.h>
+#include <qml/walletsession.h>
 #include <test/mocks/mocknode.h>
 #include <test/mocks/mockwallet.h>
+#include <test/mocks/testsession.h>
 
 #include <chainparams.h>
 #include <key_io.h>
@@ -117,8 +120,9 @@ void PsbtQmlModelTests::initTestCase()
 
 void PsbtQmlModelTests::loadsRawAndBase64Psbt()
 {
-    PsbtTestWallet wallet;
-    PsbtQmlModel model{&wallet, nullptr};
+    execution::ThreadPool pool;
+    auto session = WalletSession::Create(pool, std::make_unique<PsbtTestWallet>());
+    PsbtQmlModel model{session, nullptr};
     const PartiallySignedTransaction psbt{MakeUnsignedPsbt()};
 
     QTemporaryDir temp_dir;
@@ -127,7 +131,7 @@ void PsbtQmlModelTests::loadsRawAndBase64Psbt()
     QCOMPARE(PsbtQmlModel::SavePsbtToFile(psbt, raw_path), QString{});
     QCOMPARE(model.loadFromFile(raw_path), QString{});
     QVERIFY(model.loaded());
-    QVERIFY(model.canSign());
+    QTRY_VERIFY(model.canSign());
     QCOMPARE(model.couldSignInputCount(), 1);
     QCOMPARE(model.unsignedInputCount(), 1);
 
@@ -141,7 +145,9 @@ void PsbtQmlModelTests::loadsRawAndBase64Psbt()
     model.clear();
     QCOMPARE(model.loadFromFile(base64_path), QString{});
     QVERIFY(model.loaded());
-    QCOMPARE(model.unsignedInputCount(), 1);
+    QTRY_COMPARE(model.unsignedInputCount(), 1);
+    model.detachWallet();
+    session->close();
 }
 
 void PsbtQmlModelTests::invalidFileSetsErrorAndClearResetsState()
@@ -166,18 +172,24 @@ void PsbtQmlModelTests::invalidFileSetsErrorAndClearResetsState()
 
 void PsbtQmlModelTests::signUsesInjectedWallet()
 {
-    PsbtTestWallet wallet;
-    PsbtQmlModel model{&wallet, nullptr};
+    execution::ThreadPool pool;
+    auto wallet_ptr = std::make_unique<PsbtTestWallet>();
+    auto* wallet = wallet_ptr.get();
+    auto session = WalletSession::Create(pool, std::move(wallet_ptr));
+    PsbtQmlModel model{session, nullptr};
 
     QTemporaryDir temp_dir;
     QVERIFY(temp_dir.isValid());
     const QString path{temp_dir.filePath(QStringLiteral("unsigned.psbt"))};
     QCOMPARE(PsbtQmlModel::SavePsbtToFile(MakeUnsignedPsbt(), path), QString{});
     QCOMPARE(model.loadFromFile(path), QString{});
+    QTRY_VERIFY(model.canSign());
 
     model.sign();
-    QCOMPARE(wallet.sign_args, std::vector<bool>({false, true, false}));
-    QVERIFY(model.status().contains(QStringLiteral("Signed 1 input")));
+    QTRY_VERIFY(model.status().contains(QStringLiteral("Signed 1 input")));
+    QCOMPARE(wallet->sign_args, std::vector<bool>({false, true, false}));
+    model.detachWallet();
+    session->close();
 }
 
 void PsbtQmlModelTests::savePreservesPsbtMetadata()
@@ -210,19 +222,20 @@ void PsbtQmlModelTests::broadcastsCompletePsbt()
     node.broadcast_transaction_fn = [](CTransactionRef, CAmount, CFeeRate, std::string&) {
         return node::TransactionError::OK;
     };
+    TestNodeSession ts{node};
 
     QTemporaryDir temp_dir;
     QVERIFY(temp_dir.isValid());
     const QString path{temp_dir.filePath(QStringLiteral("complete.psbt"))};
     QCOMPARE(PsbtQmlModel::SavePsbtToFile(MakeCompletePsbt(), path), QString{});
 
-    PsbtQmlModel model{nullptr, &node};
+    PsbtQmlModel model{nullptr, &ts.session};
     QCOMPARE(model.loadFromFile(path), QString{});
     QVERIFY(model.complete());
     QVERIFY(model.canBroadcast());
 
     model.broadcast();
-    QVERIFY(model.status().startsWith(QStringLiteral("Transaction broadcast successfully.")));
+    QTRY_VERIFY(model.status().startsWith(QStringLiteral("Transaction broadcast successfully.")));
     QCOMPARE(node.calls.broadcastTransaction.load(), 1);
 }
 
