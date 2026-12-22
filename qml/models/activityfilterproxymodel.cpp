@@ -57,6 +57,22 @@ QString ExportDisplayUnitLabel(int display_unit)
 {
     return QmlBitcoinUnits::label(ExportDisplayUnit(display_unit));
 }
+
+// Step forward past any skipped local civil day (e.g. Pacific/Apia 2011-12-30)
+// so a custom or relative date bound never becomes an invalid QDateTime.
+QDateTime StartOfFirstExistingDay(QDate date)
+{
+    for (int step = 0; step <= 7; ++step) {
+        const QDateTime dt = date.addDays(step).startOfDay();
+        if (dt.isValid()) return dt;
+    }
+    return date.startOfDay();
+}
+
+QDateTime StartOfNextExistingDay(QDate date)
+{
+    return StartOfFirstExistingDay(date.addDays(1));
+}
 } // namespace
 
 ActivityFilterProxyModel::ActivityFilterProxyModel(QObject* parent)
@@ -77,6 +93,9 @@ ActivityFilterProxyModel::ActivityFilterProxyModel(QObject* parent)
                 || roles.contains(TransactionActivityModel::NetAmountSatRole) || roles.contains(TransactionActivityModel::IsPendingRequestRole)) invalidatePendingBalance();
         });
     connect(this, &ActivityFilterProxyModel::displayUnitChanged, this, &ActivityFilterProxyModel::pendingBalanceChanged);
+
+    m_midnight_timer.setSingleShot(true);
+    connect(&m_midnight_timer, &QTimer::timeout, this, &ActivityFilterProxyModel::refreshRelativeDateFilter);
 }
 
 QHash<int, QByteArray> ActivityFilterProxyModel::roleNames() const
@@ -181,12 +200,14 @@ void ActivityFilterProxyModel::setDateFilter(DateFilter date_filter)
 #endif
 
     m_date_filter = date_filter;
+    m_last_filter_date = currentDate();
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
     endFilterChange(QSortFilterProxyModel::Direction::Rows);
 #else
     invalidateFilter();
 #endif
+    scheduleMidnightRefresh();
     Q_EMIT dateFilterChanged();
     Q_EMIT countChanged();
 }
@@ -283,9 +304,7 @@ void ActivityFilterProxyModel::updateAvailableMaxAmount()
     if (sourceModel()) {
         for (int row = 0; row < sourceModel()->rowCount(); ++row) {
             const auto index = sourceModel()->index(row, 0);
-            if (!index.data(TransactionActivityModel::IsPendingRequestRole).toBool()) {
-                maximum = std::max(maximum, CAmount(qAbs(index.data(TransactionActivityModel::NetAmountSatRole).toLongLong())));
-            }
+            maximum = std::max(maximum, CAmount(qAbs(index.data(TransactionActivityModel::NetAmountSatRole).toLongLong())));
         }
     }
     if (m_available_max_amount == maximum) return;
@@ -435,14 +454,20 @@ bool ActivityFilterProxyModel::filterAcceptsRow(int source_row, const QModelInde
 
     const QString search = m_search_text.trimmed();
     if (!search.isEmpty()) {
+        QString compact = search;
+        compact.removeIf([](QChar ch) { return ch.isSpace(); });
+        const auto matches_term = [&](const QString& field) {
+            return field.contains(search, Qt::CaseInsensitive)
+                || (!compact.isEmpty() && compact != search && field.contains(compact, Qt::CaseInsensitive));
+        };
         const QString address = source_index.data(TransactionActivityModel::AddressRole).toString();
         const QString label = source_index.data(TransactionActivityModel::LabelRole).toString();
         const QString txid = source_index.data(TransactionActivityModel::TxidRole).toString();
         const QString children = source_index.data(TransactionActivityModel::SearchTextRole).toString();
-        if (!children.contains(search, Qt::CaseInsensitive) &&
-            !address.contains(search, Qt::CaseInsensitive) &&
-            !label.contains(search, Qt::CaseInsensitive) &&
-            !txid.contains(search, Qt::CaseInsensitive)) {
+        if (!matches_term(children) &&
+            !matches_term(address) &&
+            !matches_term(label) &&
+            !matches_term(txid)) {
             return false;
         }
     }
@@ -482,12 +507,59 @@ QString ActivityFilterProxyModel::exportTypeLabelForIndex(const QModelIndex& pro
     return tr("Other");
 }
 
+QDate ActivityFilterProxyModel::currentDate() const
+{
+    return m_today_override.isValid() ? m_today_override : QDate::currentDate();
+}
+
+void ActivityFilterProxyModel::setTodayOverrideForTest(const QDate& date)
+{
+    m_today_override = date;
+    refreshRelativeDateFilter();
+}
+
+void ActivityFilterProxyModel::scheduleMidnightRefresh()
+{
+    const bool relative = m_date_filter == Today || m_date_filter == ThisWeek
+        || m_date_filter == ThisMonth || m_date_filter == ThisYear;
+    if (!relative) {
+        m_midnight_timer.stop();
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDateTime next_day = StartOfNextExistingDay(now.date());
+    qint64 ms = next_day.isValid() ? now.msecsTo(next_day) + 1000 : 60'000;
+    if (ms < 1000 || ms > 86'400'000) ms = 60'000;
+    m_midnight_timer.start(static_cast<int>(ms));
+}
+
+void ActivityFilterProxyModel::refreshRelativeDateFilter()
+{
+    const bool relative = m_date_filter == Today || m_date_filter == ThisWeek
+        || m_date_filter == ThisMonth || m_date_filter == ThisYear;
+    if (!relative) return;
+    const QDate today = currentDate();
+    if (today != m_last_filter_date) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        beginFilterChange();
+#endif
+        m_last_filter_date = today;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#else
+        invalidateFilter();
+#endif
+        Q_EMIT countChanged();
+    }
+    scheduleMidnightRefresh();
+}
+
 bool ActivityFilterProxyModel::dateMatches(qint64 timestamp) const
 {
     if (m_date_filter == DateAll) return true;
     if (timestamp <= 0) return false;
 
-    const QDate current_date = QDate::currentDate();
+    const QDate current_date = currentDate();
     QDate start_date;
     QDate end_date;
     switch (m_date_filter) {
@@ -509,15 +581,14 @@ bool ActivityFilterProxyModel::dateMatches(qint64 timestamp) const
         break;
     case CustomRange: {
         const QDateTime row_time = QDateTime::fromSecsSinceEpoch(timestamp);
-        // startOfDay() instead of midnight: when daylight saving skips
-        // midnight, QDateTime{date, QTime(0, 0)} is invalid and compares
-        // before every valid time, breaking both bounds.
-        if (m_range_start.isValid() && row_time < m_range_start.startOfDay()) {
-            return false;
+        if (m_range_start.isValid()) {
+            const QDateTime lower = StartOfFirstExistingDay(m_range_start);
+            if (lower.isValid() && row_time < lower) return false;
         }
-        // The end date is inclusive, so accept the whole of that day.
-        if (m_range_end.isValid() && row_time >= m_range_end.addDays(1).startOfDay()) {
-            return false;
+        // The end date is inclusive; step past any skipped local civil day.
+        if (m_range_end.isValid()) {
+            const QDateTime upper = StartOfNextExistingDay(m_range_end);
+            if (upper.isValid() && row_time >= upper) return false;
         }
         return true;
     }
@@ -525,8 +596,8 @@ bool ActivityFilterProxyModel::dateMatches(qint64 timestamp) const
         return true;
     }
 
-    const QDateTime start_of_range = start_date.startOfDay();
-    const QDateTime end_of_range = end_date.startOfDay();
+    const QDateTime start_of_range = StartOfFirstExistingDay(start_date);
+    const QDateTime end_of_range = StartOfFirstExistingDay(end_date);
     const QDateTime row_time = QDateTime::fromSecsSinceEpoch(timestamp);
     return row_time >= start_of_range && row_time < end_of_range;
 }

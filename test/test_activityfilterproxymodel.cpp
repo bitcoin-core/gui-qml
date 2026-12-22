@@ -183,6 +183,9 @@ private Q_SLOTS:
     void rejectsInvalidCustomRange();
     void appliesCustomRangeWithOneNotification();
     void filtersByTypeBucketsAndKeepsPendingRequestsExclusive();
+    void searchMatchesSpacedAddresses();
+    void todayFilterRollsOverPastLocalMidnight();
+    void skippedCivilDayDoesNotExcludeValidInclusiveEnd();
     void paymentRequestFilterIncludesAssociatedTransactions();
     void filtersByMinimumAmount();
     void combinesTypeSelections();
@@ -769,15 +772,15 @@ void ActivityFilterProxyModelTests::availableMaximumUsesUnfilteredTransactionsAn
     source.setRows({send, receive, request});
     ActivityFilterProxyModel proxy;
     proxy.setSourceModel(&source);
-    QCOMPARE(proxy.availableMaxAmount(), 500);
+    QCOMPARE(proxy.availableMaxAmount(), 9000);
     proxy.setSearchText("Receive");
     QVERIFY(proxy.setAmountRange(0, 300));
     QCOMPARE(proxy.rowCount(), 1);
-    QCOMPARE(proxy.availableMaxAmount(), 500);
-    source.setAmount(0, -700);
-    QCOMPARE(proxy.availableMaxAmount(), 700);
+    QCOMPARE(proxy.availableMaxAmount(), 9000);
+    source.setAmount(0, -12000);
+    QCOMPARE(proxy.availableMaxAmount(), 12000);
     source.setRows({receive, request});
-    QCOMPARE(proxy.availableMaxAmount(), 200);
+    QCOMPARE(proxy.availableMaxAmount(), 9000);
     TestActivityModel other;
     proxy.setSourceModel(&other);
     QCOMPARE(proxy.availableMaxAmount(), 0);
@@ -787,6 +790,71 @@ void ActivityFilterProxyModelTests::availableMaximumUsesUnfilteredTransactionsAn
     QCOMPARE(proxy.availableMaxAmount(), 500);
     proxy.setSourceModel(nullptr);
     QCOMPARE(proxy.availableMaxAmount(), 0);
+}
+
+void ActivityFilterProxyModelTests::searchMatchesSpacedAddresses()
+{
+    TestActivityModel source;
+    source.setRows({
+        MakeRow("Alice", Transaction::RecvWithAddress, 100, "tx1", "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"),
+        MakeRow("Bob", Transaction::RecvWithAddress, 200, "tx2", "bc1qzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+    });
+    ActivityFilterProxyModel proxy;
+    proxy.setSourceModel(&source);
+    proxy.setSearchText(QStringLiteral("bc1q xy2k gdyg jrsq"));
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("Alice"));
+}
+
+void ActivityFilterProxyModelTests::todayFilterRollsOverPastLocalMidnight()
+{
+    const QDate day1(2026, 6, 10);
+    const QDate day2(2026, 6, 11);
+    TestActivityModel source;
+    source.setRows({
+        MakeRow("Day1", Transaction::RecvWithAddress, TimestampForLocalDate(day1)),
+        MakeRow("Day2", Transaction::RecvWithAddress, TimestampForLocalDate(day2)),
+    });
+    ActivityFilterProxyModel proxy;
+    proxy.setSourceModel(&source);
+    proxy.setTodayOverrideForTest(day1);
+    proxy.setDateFilter(ActivityFilterProxyModel::Today);
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("Day1"));
+
+    proxy.setTodayOverrideForTest(day2);
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("Day2"));
+}
+
+void ActivityFilterProxyModelTests::skippedCivilDayDoesNotExcludeValidInclusiveEnd()
+{
+    const QByteArray previous_tz = qgetenv("TZ");
+    const bool had_tz = qEnvironmentVariableIsSet("TZ");
+    const auto restore_tz = qScopeGuard([&] {
+        if (had_tz) qputenv("TZ", previous_tz);
+        else qunsetenv("TZ");
+        TzSet();
+    });
+    // Pacific/Apia skipped 2011-12-30 entirely when crossing the date line.
+    qputenv("TZ", "Pacific/Apia");
+    TzSet();
+    if (QDate(2011, 12, 30).startOfDay().isValid()) {
+        QSKIP("Host tzdata does not model the Pacific/Apia skipped day.");
+    }
+
+    const QDate dec29(2011, 12, 29);
+    const QDate dec31(2011, 12, 31);
+    TestActivityModel source;
+    source.setRows({
+        MakeRow("BeforeSkip", Transaction::RecvWithAddress, dec29.startOfDay().addSecs(3600).toSecsSinceEpoch()),
+        MakeRow("AfterSkip", Transaction::RecvWithAddress, dec31.startOfDay().addSecs(3600).toSecsSinceEpoch()),
+    });
+    ActivityFilterProxyModel proxy;
+    proxy.setSourceModel(&source);
+    QVERIFY(proxy.applyCustomRange(QStringLiteral("2011-12-29"), QStringLiteral("2011-12-29")));
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.index(0, 0).data(TransactionActivityModel::LabelRole).toString(), QStringLiteral("BeforeSkip"));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

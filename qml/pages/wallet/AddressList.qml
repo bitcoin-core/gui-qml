@@ -180,15 +180,25 @@ SettingsPage {
         id: replaceDraftAlert
         objectName: "addressReplaceDraftAlert"
         title: qsTr("Replace current payment request?")
-        description: qsTr("Creating a payment request for this address will discard your unfinished Receive draft.")
-        confirmText: qsTr("Replace")
-        cancelText: qsTr("Cancel")
-        onConfirmed: {
-            const closeAction = root.pendingCreateCloseAction;
-            root.pendingCreateCloseAction = null;
-            root.applyCreatePaymentRequestFromSelected(closeAction);
+        message: qsTr("Creating a payment request for this address will discard your unfinished Receive draft.")
+        AlertAction {
+            text: qsTr("Cancel")
+            role: AlertAction.Cancel
+            onTriggered: {
+                root.pendingCreateCloseAction = null;
+                replaceDraftAlert.close();
+            }
         }
-        onCancelled: root.pendingCreateCloseAction = null
+        AlertAction {
+            text: qsTr("Replace")
+            role: AlertAction.Destructive
+            onTriggered: {
+                const closeAction = root.pendingCreateCloseAction;
+                root.pendingCreateCloseAction = null;
+                replaceDraftAlert.close();
+                root.applyCreatePaymentRequestFromSelected(closeAction);
+            }
+        }
     }
 
     PageHeading {

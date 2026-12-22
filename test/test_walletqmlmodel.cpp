@@ -4161,7 +4161,7 @@ void WalletQmlModelTests::persistedReceiveReservationsKeepExactWalletIdentity()
     QFETCH(QString, parent_name);
     QFETCH(QString, child_name);
 
-    const auto key_for = [](const QString& name) {
+    const auto key_for = [](const QString& name) -> QString {
         return QStringLiteral("receiveAddressReservations/w_") + QString::fromLatin1(name.toUtf8().toHex());
     };
     const QString parent_key = key_for(parent_name);

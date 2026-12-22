@@ -1651,7 +1651,7 @@ bool WalletQmlModel::ensureReceivingAddressInternal(std::optional<SecureString> 
                 out.destination = *destination;
             }
             relock_guard.relock();
-            guithread::PostToGui([guard, out = std::move(out)]() mutable {
+            guithread::PostToGui([guard, explicit_type, out = std::move(out)]() mutable {
                 if (!guard || guard->m_stopping || !guard->m_receiving_address) return;
                 if (out.security_changed) guard->refreshSecurityState();
                 if (!out.ok) {
@@ -1664,7 +1664,7 @@ bool WalletQmlModel::ensureReceivingAddressInternal(std::optional<SecureString> 
                 guard->m_receiving_address->clear();
                 guard->m_receiving_address->setDestination(*out.destination);
                 guard->savePersistedReceiveAddress(guard->m_receiving_address->address());
-                guard->setDefaultReceiveAddressType(out.type);
+                if (explicit_type) guard->setDefaultReceiveAddressType(out.type);
                 Q_EMIT guard->receivingAddressFinished(true, false, QString{});
             });
         });
