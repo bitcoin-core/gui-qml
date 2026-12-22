@@ -113,6 +113,7 @@ private Q_SLOTS:
     void receiveAddressesHideUsedUntilEnabled();
     void labelsCanBeEdited();
     void changeAddressesComeFromUnspentChangeOutputs();
+    void incrementalRefreshAvoidsModelReset();
 };
 
 void AddressListModelTests::initTestCase()
@@ -214,6 +215,42 @@ void AddressListModelTests::changeAddressesComeFromUnspentChangeOutputs()
     wallet_model.setDisplayUnit(3);
     QCOMPARE(data_changed.count(), 3);
     QCOMPARE(model->data(model->index(0), AddressListModel::DisplayAmountRole).toString(), QStringLiteral("225\u2009000\u2009000 sats"));
+}
+
+void AddressListModelTests::incrementalRefreshAvoidsModelReset()
+{
+    auto wallet{std::make_unique<TestAddressWallet>()};
+    const CTxDestination first{TestDestination(21)};
+    const CTxDestination second{TestDestination(22)};
+    const CTxDestination third{TestDestination(23)};
+    wallet->m_addresses = {
+        {first, true, wallet::AddressPurpose::RECEIVE, "alpha"},
+        {second, true, wallet::AddressPurpose::RECEIVE, "beta"},
+    };
+    TestAddressWallet* wallet_ptr{wallet.get()};
+    TestWalletSession ws{std::move(wallet)};
+    WalletQmlModel wallet_model{ws.session};
+    AddressListModel* model{wallet_model.addressListModel()};
+    QTRY_COMPARE(model->rowCount(), 2);
+
+    QSignalSpy reset_spy{model, &QAbstractItemModel::modelReset};
+    QPersistentModelIndex second_idx{model->index(1)};
+
+    // Back-to-back refreshes adding, updating, and removing rows must not reset the model.
+    wallet_ptr->m_addresses[1].name = "beta-edited";
+    wallet_ptr->m_addresses.push_back({third, true, wallet::AddressPurpose::RECEIVE, "gamma"});
+    model->refresh();
+    QTRY_COMPARE(model->rowCount(), 3);
+    QCOMPARE(reset_spy.count(), 0);
+    QVERIFY(second_idx.isValid());
+    QCOMPARE(model->data(second_idx, AddressListModel::LabelRole).toString(), QStringLiteral("beta-edited"));
+
+    wallet_ptr->m_addresses.erase(wallet_ptr->m_addresses.begin());
+    model->refresh();
+    QTRY_COMPARE(model->rowCount(), 2);
+    QCOMPARE(reset_spy.count(), 0);
+    QVERIFY(second_idx.isValid());
+    QCOMPARE(model->data(second_idx, AddressListModel::LabelRole).toString(), QStringLiteral("beta-edited"));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

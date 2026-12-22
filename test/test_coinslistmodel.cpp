@@ -140,6 +140,34 @@ private Q_SLOTS:
         QTRY_COMPARE(coins->totalSatoshi(), 0);
         QCOMPARE(coins->selectedCoinsCount(), 0);
     }
+
+    void incrementalUpdateAvoidsModelReset() {
+        auto wallet = std::make_unique<CoinWallet>();
+        auto* source = wallet.get();
+        wallet->add(0, 1000, 1700000000, 1, "First");
+        wallet->add(1, 2000, 1700000010, 2, "Second");
+        TestWalletSession ws{std::move(wallet)};
+        WalletQmlModel model{ws.session};
+        auto* coins = model.coinsListModel();
+        QTRY_COMPARE(coins->rowCount(), 2);
+
+        QSignalSpy reset_spy{coins, &QAbstractItemModel::modelReset};
+        QPersistentModelIndex kept_idx{coins->index(0)};
+        const QString kept_id = coins->data(kept_idx, CoinsListModel::CoinIdRole).toString();
+
+        // Back-to-back updates adding and updating coins must preserve persistent indexes without modelReset.
+        source->add(2, 3000, 1700000020, 3, "Third");
+        coins->update();
+        QTRY_COMPARE(coins->rowCount(), 3);
+        QCOMPARE(reset_spy.count(), 0);
+        QVERIFY(kept_idx.isValid());
+        QCOMPARE(coins->data(kept_idx, CoinsListModel::CoinIdRole).toString(), kept_id);
+
+        source->labels[CoinDestination(2)] = "Second-Updated";
+        coins->update();
+        QTRY_COMPARE(coins->data(kept_idx, CoinsListModel::LabelRole).toString(), QStringLiteral("Second-Updated"));
+        QCOMPARE(reset_spy.count(), 0);
+    }
 };
 BITCOINQML_REGISTER_QT_TEST(CoinsListModelTests)
 #include "test_coinslistmodel.moc"
