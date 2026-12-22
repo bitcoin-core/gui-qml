@@ -6,6 +6,7 @@
 
 #include <qml/nodesession.h>
 
+#include <common/args.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
@@ -16,6 +17,7 @@
 #include <wallet/wallet.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <string>
 #include <utility>
@@ -68,6 +70,12 @@ WalletSession::WalletSession(execution::Executor& pool,
         m_default_address_type = m_wallet->getDefaultAddressType();
         m_initial_balance = m_wallet->getBalance();
         m_initial_available_balance = m_wallet->getAvailableBalance(wallet::CCoinControl{});
+        const std::array ordered_types{
+            OutputType::BECH32M,
+            OutputType::BECH32,
+            OutputType::P2SH_SEGWIT,
+            OutputType::LEGACY,
+        };
         if (const wallet::CWallet* raw_wallet = m_wallet->wallet()) {
             LOCK(raw_wallet->cs_wallet);
             m_is_external_signer_key_scheme = raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_EXTERNAL_SIGNER);
@@ -76,10 +84,34 @@ WalletSession::WalletSession(execution::Executor& pool,
             }
             m_minimum_relay_fee_per_kvb = std::max<CAmount>(
                 DEFAULT_MIN_RELAY_TX_FEE, raw_wallet->chain().relayMinFee().GetFeePerK());
+            for (const OutputType type : ordered_types) {
+                if (const auto* spk_man = raw_wallet->GetScriptPubKeyMan(type, /*internal=*/false);
+                    spk_man && spk_man->CanGetAddresses()) {
+                    m_supported_receive_address_types.push_back(type);
+                }
+            }
+        } else if (m_can_get_addresses) {
+            for (const OutputType type : ordered_types) {
+                if (type == OutputType::BECH32M && !m_taproot_enabled) continue;
+                m_supported_receive_address_types.push_back(type);
+            }
+        }
+        if (gArgs.IsArgSet("-addresstype")) {
+            if (const auto configured = ParseOutputType(gArgs.GetArg("-addresstype", ""))) {
+                m_configured_address_type = *configured;
+            }
         }
         if (m_node_session) {
             auto& node = m_node_session->m_node;
             m_dust_relay_fee = node.getDustRelayFee();
+            if (!m_configured_address_type.has_value()) {
+                const auto addr_type = node.getPersistentSetting("addresstype");
+                if (addr_type.isStr()) {
+                    if (const auto configured = ParseOutputType(addr_type.get_str())) {
+                        m_configured_address_type = *configured;
+                    }
+                }
+            }
             const auto preferences_val = node.getPersistentSetting("qml_receive_address_types");
             if (preferences_val.isObject()) {
                 const auto& value = preferences_val[raw_name];

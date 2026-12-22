@@ -835,7 +835,7 @@ void WalletQmlModel::initializeBackend()
         m_psbt_save_task = std::make_unique<execution::AsyncTask>(
             m_session->coreStrand(), execution::SingleFlightPolicy::RejectIfBusy);
         if (auto* prefs = m_session->preferences()) {
-            const QString key = persistedReceiveAddressTypeKey() + QStringLiteral("/address");
+            const QString key = persistedReceiveAddressTypeKey();
             const QPointer<WalletQmlModel> guard{this};
             prefs->post([key, guard](QSettings& settings) {
                 const QString saved = settings.value(key).toString();
@@ -853,7 +853,7 @@ void WalletQmlModel::savePersistedReceiveAddress(const QString& address)
 {
     m_persisted_receive_address = address;
     if (!m_session || !m_session->preferences()) return;
-    const QString key = persistedReceiveAddressTypeKey() + QStringLiteral("/address");
+    const QString key = persistedReceiveAddressTypeKey();
     m_session->preferences()->post([key, address](QSettings& settings) {
         if (address.isEmpty()) settings.remove(key);
         else settings.setValue(key, address);
@@ -1383,22 +1383,12 @@ void WalletQmlModel::clearSettingsError()
 
 QVariantList WalletQmlModel::availableReceiveAddressTypes() const
 {
-    if (!m_session || !m_session->canGetAddresses()) {
+    if (!m_session) {
         return {};
     }
 
     QVariantList types;
-    const std::array ordered_types{
-        OutputType::BECH32M,
-        OutputType::BECH32,
-        OutputType::P2SH_SEGWIT,
-        OutputType::LEGACY,
-    };
-
-    for (const OutputType type : ordered_types) {
-        if (type == OutputType::BECH32M && !m_session->taprootEnabled()) {
-            continue;
-        }
+    for (const OutputType type : m_session->supportedReceiveAddressTypes()) {
         QVariantMap item;
         item.insert(QStringLiteral("id"), OutputTypeId(type));
         item.insert(QStringLiteral("label"), OutputTypeLabel(type));
@@ -1411,14 +1401,23 @@ QVariantList WalletQmlModel::availableReceiveAddressTypes() const
 QString WalletQmlModel::defaultReceiveAddressType() const
 {
     const QVariantList available_types = availableReceiveAddressTypes();
-    for (const QVariant& item : available_types) {
-        const QVariantMap type{item.toMap()};
-        if (type.value(QStringLiteral("id")).toString() == m_saved_receive_address_type) {
-            return m_saved_receive_address_type;
+    auto supports = [&](const QString& id) {
+        return !id.isEmpty() && std::any_of(available_types.begin(), available_types.end(), [&](const QVariant& item) {
+            return item.toMap().value(QStringLiteral("id")).toString() == id;
+        });
+    };
+
+    if (supports(m_saved_receive_address_type)) {
+        return m_saved_receive_address_type;
+    }
+    if (m_session && m_session->configuredAddressType().has_value()) {
+        const QString configured_id = OutputTypeId(*m_session->configuredAddressType());
+        if (supports(configured_id)) {
+            return configured_id;
         }
     }
 
-    // The list starts with Taproot, falling back to SegWit when unavailable.
+    // The list starts with Taproot, falling back to the first supported type.
     return available_types.empty()
         ? QString{}
         : available_types.front().toMap().value(QStringLiteral("id")).toString();
@@ -1433,11 +1432,22 @@ void WalletQmlModel::setDefaultReceiveAddressType(const QString& address_type)
             if (!m_node_session) return;
             const std::string wallet_name = name().toStdString();
             const std::string type_str = address_type.toStdString();
-            m_node_session->postNode([wallet_name, type_str](interfaces::Node& node) {
-                auto preferences = node.getPersistentSetting("qml_receive_address_types");
-                if (!preferences.isObject()) preferences = common::SettingsValue{UniValue::VOBJ};
-                preferences.pushKV(wallet_name, type_str);
-                node.updateRwSetting("qml_receive_address_types", preferences);
+            const QPointer<WalletQmlModel> guard{this};
+            m_node_session->postNode([guard, wallet_name, type_str](interfaces::Node& node) {
+                QString error;
+                try {
+                    auto preferences = node.getPersistentSetting("qml_receive_address_types");
+                    if (!preferences.isObject()) preferences = common::SettingsValue{UniValue::VOBJ};
+                    preferences.pushKV(wallet_name, type_str);
+                    node.updateRwSetting("qml_receive_address_types", preferences);
+                } catch (const std::exception& e) {
+                    error = QString::fromUtf8(e.what());
+                }
+                guithread::PostToGui([guard, error] {
+                    if (guard && !guard->m_stopping) {
+                        guard->setSettingsError(error);
+                    }
+                });
             });
             return;
         }
@@ -3885,5 +3895,6 @@ void WalletQmlModel::setSettingsError(const QString& error)
 
 QString WalletQmlModel::persistedReceiveAddressTypeKey() const
 {
-    return QStringLiteral("receiveAddressTypes/%1").arg(name());
+    return QStringLiteral("receiveAddressReservations/w_%1")
+        .arg(QString::fromLatin1(name().toUtf8().toHex()));
 }

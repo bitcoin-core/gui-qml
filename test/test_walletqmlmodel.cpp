@@ -454,7 +454,8 @@ public:
         QFile file(QString::fromStdString(path));
         return file.open(QIODevice::WriteOnly) && file.write("backup-data") == 11;
     }
-    std::string getWalletName() override { return "fake-wallet"; }
+    std::string wallet_name{"fake-wallet"};
+    std::string getWalletName() override { return wallet_name; }
     bool getPubKey(const CScript&, const CKeyID&, CPubKey&) override { return false; }
     SigningResult signMessage(const std::string& message, const PKHash& pkhash, std::string& signature) override
     {
@@ -941,6 +942,11 @@ private Q_SLOTS:
     void importPsbtFromFile_blocksBroadcastWhenFeeIsInvalid();
     void importPsbtFromFile_returnsTransactionAlreadyKnownWhenTxIsInWallet();
     void sendTransactionWithPrivateKeysDisabledDoesNotCommit();
+    void receiveAddressPreferenceWriteHandlesDisabledSettings();
+    void persistedReceiveReservationsKeepExactWalletIdentity_data();
+    void persistedReceiveReservationsKeepExactWalletIdentity();
+    void receiveStartsFromConfiguredAddressType_data();
+    void receiveStartsFromConfiguredAddressType();
     void bumpTransactionOnLockedWalletRequiresPassword();
     void bumpTransactionWithPassphraseUnlocksCommitsAndRelocks();
     void bumpTransactionWithWrongPassphraseDoesNotSign();
@@ -1126,8 +1132,9 @@ void WalletQmlModelTests::receiveAddressTypeDefaultPersistsPerWallet()
 
 void WalletQmlModelTests::receivingAddressIsStableUntilRotatedOrPaid()
 {
+    const QString fake_key = QStringLiteral("receiveAddressReservations/w_") + QString::fromLatin1(QByteArray("fake-wallet").toHex());
     QSettings settings;
-    settings.remove("receiveAddressTypes/fake-wallet");
+    settings.remove(fake_key);
     MockNode node;
     node.update_rw_setting_fn = [&node](const auto& key, const auto& value) {
         node.SetPersistentSetting(key, value);
@@ -1156,7 +1163,7 @@ void WalletQmlModelTests::receivingAddressIsStableUntilRotatedOrPaid()
     QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 4);
     QCOMPARE(wallet->set_address_receive_request_calls, 0);
-    settings.remove("receiveAddressTypes/fake-wallet");
+    settings.remove(fake_key);
 }
 
 void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSeparate_data()
@@ -1169,13 +1176,14 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
 void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSeparate()
 {
     QFETCH(QString, note);
+    const QString fake_key = QStringLiteral("receiveAddressReservations/w_") + QString::fromLatin1(QByteArray("fake-wallet").toHex());
     QSettings settings;
-    settings.remove("receiveAddressTypes/fake-wallet");
+    settings.remove(fake_key);
     auto [wallet, model] = MakePasswordWalletModel();
     QVERIFY(EnsureReceivingAddressAndWait(*model));
     const auto address = model->receivingAddress()->address();
     QCOMPARE(model->receiveRequests()->count(), 0);
-    QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
+    QTRY_VERIFY((settings.sync(), settings.contains(fake_key)));
     // Reopening the wallet restores its unused receiving address without
     // consuming another key or saving a payment request.
     auto [restored_wallet, restored_model] = MakePasswordWalletModel();
@@ -1188,7 +1196,7 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     wallet->set_address_receive_request_result = false;
     QVERIFY(!CommitReceivingPaymentRequestAndWait(*model));
     QCOMPARE(model->receivingAddress()->address(), address);
-    QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
+    QTRY_VERIFY((settings.sync(), settings.contains(fake_key)));
     wallet->set_address_receive_request_result = true;
     QVERIFY(CommitReceivingPaymentRequestAndWait(*model));
     QCOMPARE(model->currentPaymentRequest()->address(), address);
@@ -1200,11 +1208,11 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     QCOMPARE(model->currentPaymentRequest()->noteSelf(), note);
     QVERIFY(!CommitReceivingPaymentRequestAndWait(*model));
     QVERIFY(model->receivingAddress()->address().isEmpty());
-    QTRY_VERIFY((settings.sync(), !settings.contains("receiveAddressTypes/fake-wallet/address")));
+    QTRY_VERIFY((settings.sync(), !settings.contains(fake_key)));
     model->currentPaymentRequest()->clear();
     QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 2);
-    settings.remove("receiveAddressTypes/fake-wallet");
+    settings.remove(fake_key);
 }
 
 // Distinct synthetic fee weights keep the balance-edge fixtures independent of preset names.
@@ -4123,6 +4131,97 @@ void WalletQmlModelTests::sendTransactionWithPrivateKeysDisabledDoesNotCommit()
     QCOMPARE(model->transactionError(), QString("This wallet cannot sign transactions."));
     QCOMPARE(wallet->commit_calls, 0);
     QVERIFY(wallet->fill_psbt_sign_args.empty());
+}
+
+void WalletQmlModelTests::receiveAddressPreferenceWriteHandlesDisabledSettings()
+{
+    MockNode node;
+    node.update_rw_setting_fn = [](const auto&, const auto&) {
+        throw std::logic_error("Attempt to write settings file when dynamic settings are disabled.");
+    };
+    auto [wallet, model] = MakePasswordWalletModel(&node);
+    model->setDefaultReceiveAddressType(QStringLiteral("legacy"));
+    QCOMPARE(model->defaultReceiveAddressType(), QStringLiteral("legacy"));
+    QTRY_VERIFY(!model->settingsError().isEmpty());
+    QVERIFY(model->settingsError().contains(QStringLiteral("dynamic settings are disabled")));
+    QVERIFY(model->available());
+}
+
+void WalletQmlModelTests::persistedReceiveReservationsKeepExactWalletIdentity_data()
+{
+    QTest::addColumn<QString>("parent_name");
+    QTest::addColumn<QString>("child_name");
+    QTest::newRow("slash-address") << QStringLiteral("Ledger") << QStringLiteral("Ledger/address");
+    QTest::newRow("unnamed-wallet") << QString{} << QStringLiteral("address");
+    QTest::newRow("unicode-wallet") << QString::fromUtf8("Caf\xc3\xa9") << QString::fromUtf8("Caf\xc3\xa9/address");
+}
+
+void WalletQmlModelTests::persistedReceiveReservationsKeepExactWalletIdentity()
+{
+    QFETCH(QString, parent_name);
+    QFETCH(QString, child_name);
+
+    const auto key_for = [](const QString& name) {
+        return QStringLiteral("receiveAddressReservations/w_") + QString::fromLatin1(name.toUtf8().toHex());
+    };
+    const QString parent_key = key_for(parent_name);
+    const QString child_key = key_for(child_name);
+    QVERIFY(parent_key != child_key);
+
+    QSettings settings;
+    settings.remove(parent_key);
+    settings.remove(child_key);
+    const auto cleanup = qScopeGuard([&] {
+        QSettings s;
+        s.remove(parent_key);
+        s.remove(child_key);
+    });
+
+    auto [parent_wallet, parent_model] = MakePasswordWalletModel(nullptr, [&](FakePasswordWallet& w) {
+        w.wallet_name = parent_name.toStdString();
+    });
+    auto [child_wallet, child_model] = MakePasswordWalletModel(nullptr, [&](FakePasswordWallet& w) {
+        w.wallet_name = child_name.toStdString();
+    });
+
+    QVERIFY(EnsureReceivingAddressAndWait(*parent_model));
+    QVERIFY(EnsureReceivingAddressAndWait(*child_model));
+    const QString child_addr = child_model->receivingAddress()->address();
+    QVERIFY(!child_addr.isEmpty());
+    QTRY_VERIFY((settings.sync(), settings.contains(parent_key) && settings.contains(child_key)));
+
+    // Saving a payment request in parent_model clears parent_model's reservation
+    // without touching child_model's persisted reservation.
+    QVERIFY(CommitReceivingPaymentRequestAndWait(*parent_model));
+    QTRY_VERIFY((settings.sync(), !settings.contains(parent_key)));
+    QCOMPARE((settings.sync(), settings.value(child_key).toString()), child_addr);
+}
+
+void WalletQmlModelTests::receiveStartsFromConfiguredAddressType_data()
+{
+    QTest::addColumn<QString>("configured");
+    QTest::addColumn<QString>("expected");
+    QTest::newRow("legacy") << QStringLiteral("legacy") << QStringLiteral("legacy");
+    QTest::newRow("bech32") << QStringLiteral("bech32") << QStringLiteral("bech32");
+    QTest::newRow("p2sh-segwit") << QStringLiteral("p2sh-segwit") << QStringLiteral("p2sh-segwit");
+    QTest::newRow("unset") << QString{} << QStringLiteral("bech32m");
+}
+
+void WalletQmlModelTests::receiveStartsFromConfiguredAddressType()
+{
+    QFETCH(QString, configured);
+    QFETCH(QString, expected);
+
+    MockNode node;
+    int write_calls{0};
+    node.update_rw_setting_fn = [&](const auto&, const auto&) { ++write_calls; };
+    if (!configured.isEmpty()) {
+        node.SetPersistentSetting("addresstype", common::SettingsValue{configured.toStdString()});
+    }
+    auto [wallet, model] = MakePasswordWalletModel(&node);
+    QCOMPARE(model->defaultReceiveAddressType(), expected);
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
+    QCOMPARE(write_calls, 0);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

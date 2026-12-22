@@ -117,6 +117,8 @@ public:
     bool canGetAddresses() const noexcept { return m_can_get_addresses; }
     bool taprootEnabled() const noexcept { return m_taproot_enabled; }
     OutputType defaultAddressType() const noexcept { return m_default_address_type; }
+    const std::vector<OutputType>& supportedReceiveAddressTypes() const noexcept { return m_supported_receive_address_types; }
+    std::optional<OutputType> configuredAddressType() const noexcept { return m_configured_address_type; }
     CAmount initialBalance() const noexcept { return m_initial_balance; }
     CAmount initialAvailableBalance() const noexcept { return m_initial_available_balance; }
     CAmount minimumRelayFeePerKvB() const noexcept { return m_minimum_relay_fee_per_kvb; }
@@ -153,6 +155,8 @@ private:
     bool m_can_get_addresses{false};
     bool m_taproot_enabled{false};
     OutputType m_default_address_type{OutputType::BECH32};
+    std::vector<OutputType> m_supported_receive_address_types;
+    std::optional<OutputType> m_configured_address_type;
     CAmount m_initial_balance{0};
     CAmount m_initial_available_balance{0};
     CAmount m_minimum_relay_fee_per_kvb{DEFAULT_MIN_RELAY_TX_FEE};
