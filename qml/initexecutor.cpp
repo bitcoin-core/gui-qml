@@ -78,22 +78,22 @@ void QmlInitExecutor::initialize()
         bool initial_block_download{false};
         bool shutdown_requested{false};
     };
-    m_init_task.run(
-        [node = &m_session.unsafeNodeForStrand(), state = m_worker_state] {
+    m_session.run(m_init_task,
+        [state = m_worker_state](interfaces::Node& node) {
             try {
                 Result result{};
-                result.success = node->appInitMain(&result.tip);
+                result.success = node.appInitMain(&result.tip);
 #ifdef ENABLE_TEST_AUTOMATION
                 if (result.success && gArgs.IsArgSet("-test-automation") && gArgs.GetArg("-test-fatal-exception", "") == "initialize") {
                     throw std::runtime_error("Test fatal exception after initialization");
                 }
 #endif
-                if (result.success && state->pending_subscription_factory && !state->stopping && !node->shutdownRequested()) {
+                if (result.success && state->pending_subscription_factory && !state->stopping && !node.shutdownRequested()) {
                     auto subscribe_once{std::exchange(state->pending_subscription_factory, {})};
                     state->subscription = subscribe_once();
                 }
-                result.initial_block_download = result.success && node->isInitialBlockDownload();
-                result.shutdown_requested = node->shutdownRequested();
+                result.initial_block_download = result.success && node.isInitialBlockDownload();
+                result.shutdown_requested = node.shutdownRequested();
                 return result;
             } catch (...) {
                 // Shutdown may already be queued behind this task before the GUI
@@ -115,9 +115,9 @@ void QmlInitExecutor::interrupt()
     if (m_interrupt_requested || m_runaway_exception) return;
     m_interrupt_requested = true;
     m_worker_state->stopping = true;
-    m_interrupt_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
-            node->startShutdown();
+    m_session.run(m_interrupt_task,
+        [](interfaces::Node& node) {
+            node.startShutdown();
 #ifdef ENABLE_TEST_AUTOMATION
             if (gArgs.IsArgSet("-test-automation") && gArgs.GetArg("-test-fatal-exception", "") == "interrupt") {
                 throw std::runtime_error("Test fatal exception during interruption");
@@ -138,8 +138,8 @@ void QmlInitExecutor::shutdown()
     if (m_shutdown_requested || m_runaway_exception) return;
     m_shutdown_requested = true;
     m_worker_state->stopping = true;
-    m_shutdown_task.run(
-        [node = &m_session.unsafeNodeForStrand(), state = m_worker_state] {
+    m_session.run(m_shutdown_task,
+        [state = m_worker_state](interfaces::Node& node) {
             if (state->initialization_threw) return false;
 #ifdef ENABLE_TEST_AUTOMATION
             if (gArgs.IsArgSet("-test-automation") && gArgs.GetArg("-test-fatal-exception", "") == "shutdown") {
@@ -147,7 +147,7 @@ void QmlInitExecutor::shutdown()
             }
 #endif
             state->retireSubscription();
-            node->appShutdown();
+            node.appShutdown();
             return true;
         },
         [this](bool completed) {

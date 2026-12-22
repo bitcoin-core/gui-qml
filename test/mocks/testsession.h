@@ -8,6 +8,11 @@
 #include <qml/models/preferencesstore.h>
 #include <qml/nodesession.h>
 #include <qml/threadpool.h>
+#include <qml/walletsession.h>
+
+#include <interfaces/wallet.h>
+
+#include <memory>
 
 // Convenience RAII bundle for unit tests that need a real ThreadPool,
 // NodeSession, and PreferencesStore. Declare AFTER MockNode so reverse-order
@@ -19,6 +24,24 @@ struct TestNodeSession {
 
     explicit TestNodeSession(interfaces::Node& node)
         : session(pool, node), preferences(pool)
+    {
+    }
+};
+
+// Convenience RAII bundle for unit tests that construct WalletQmlModel from a
+// mock interfaces::Wallet (and optional interfaces::Node*). Declare BEFORE
+// WalletQmlModel so reverse-order destruction tears down the model first, then
+// closes the session and joins pool threads cleanly.
+struct TestWalletSession {
+    execution::ThreadPool pool{execution::ThreadPool::Config{.min_threads = 2}};
+    PreferencesStore preferences;
+    std::unique_ptr<NodeSession> node_session;
+    std::shared_ptr<WalletSession> session;
+
+    explicit TestWalletSession(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr)
+        : preferences(pool),
+          node_session(node ? std::make_unique<NodeSession>(pool, *node) : nullptr),
+          session(WalletSession::Create(pool, std::move(wallet), node_session.get(), &preferences))
     {
     }
 };

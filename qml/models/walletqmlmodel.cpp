@@ -10,6 +10,7 @@
 #include <qml/bitcoinamount.h>
 #include <qml/models/addresslistmodel.h>
 #include <qml/models/paymentrequest.h>
+#include <qml/models/preferencesstore.h>
 #include <qml/models/psbtqmlmodel.h>
 #include <qml/models/receiverequestentry.h>
 #include <qml/models/receiverequesthistorymodel.h>
@@ -765,52 +766,6 @@ WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* 
     }
 }
 
-WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node, QObject *parent)
-    : QObject(parent)
-    , m_owned_pool(std::make_unique<execution::ThreadPool>())
-    , m_owned_preferences(std::make_unique<PreferencesStore>(*m_owned_pool))
-    , m_owned_node_session(node ? std::make_unique<NodeSession>(*m_owned_pool, *node) : nullptr)
-    , m_session(wallet ? WalletSession::Create(*m_owned_pool, std::move(wallet), m_owned_node_session.get(), m_owned_preferences.get()) : nullptr)
-    , m_node_session(m_owned_node_session.get())
-{
-    m_receive_requests = new ReceiveRequestHistoryModel(this);
-    m_receive_payment_poll_timer.setInterval(1000);
-    connect(&m_receive_payment_poll_timer, &QTimer::timeout, this, &WalletQmlModel::pollUnconfirmedReceiveRequestPayments);
-    initializeBackend();
-    if (m_session) {
-        reloadReceiveRequests();
-    }
-    m_address_list_model = new AddressListModel(this);
-    m_security_model = new WalletSecurityModel(m_session, this);
-    connect(m_security_model, &WalletSecurityModel::securityStateChanged, this, &WalletQmlModel::securityStateChanged);
-    connect(m_security_model, &WalletSecurityModel::errorChanged, this, [this] {
-        if (!m_security_model->error().isEmpty()) setSettingsError(m_security_model->error());
-    });
-    m_backup_model = new WalletBackupModel(m_session, this);
-    connect(m_backup_model, &WalletBackupModel::errorChanged, this, [this] {
-        if (!m_backup_model->error().isEmpty()) setSettingsError(m_backup_model->error());
-    });
-    m_bump_transaction_model = new BumpTransactionModel(m_session, this);
-    m_bump_transaction_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
-    m_coins_list_model = new CoinsListModel(this);
-    m_send_recipients = new SendRecipientsListModel(this);
-    connect(m_send_recipients, &SendRecipientsListModel::totalAmountChanged,
-            this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
-    connect(m_send_recipients, &SendRecipientsListModel::validationChanged,
-            this, &WalletQmlModel::sendAmountExhaustsBalanceChanged);
-    m_sign_verify_message_model = new SignVerifyMessageModel(m_session, this);
-    m_sign_verify_message_model->setSecurityStateChangedFn([this]() { refreshSecurityState(); });
-    m_current_payment_request = new PaymentRequest(this);
-    m_receiving_address = new PaymentRequest(this);
-    m_detail_payment_request = new PaymentRequest(this);
-    m_imported_psbt_model = new PsbtQmlModel(m_session, m_node_session, this);
-    initializeFeeEstimator();
-    if (m_session) {
-        refreshSecurityState();
-        subscribeToWalletSignals();
-    }
-}
-
 WalletQmlModel::WalletQmlModel(QObject* parent)
     : WalletQmlModel(std::shared_ptr<WalletSession>{}, parent)
 {
@@ -909,7 +864,6 @@ void WalletQmlModel::savePersistedReceiveAddress(const QString& address)
 void WalletQmlModel::refreshBalance()
 {
     if (m_stopping || !m_session || !m_balance_task) return;
-    auto session = m_session;
     const bool has_selected = m_coin_control.HasSelected();
     wallet::CCoinControl selected_control{m_coin_control};
     ApplySelectedInputsPolicy(selected_control);
@@ -921,14 +875,12 @@ void WalletQmlModel::refreshBalance()
         std::optional<CAmount> selected_available_balance;
     };
 
-    m_balance_task->run([session, has_selected, selected_control]() -> BalanceSnapshot {
+    m_session->run(*m_balance_task, [has_selected, selected_control](interfaces::Wallet& wallet) -> BalanceSnapshot {
         BalanceSnapshot snap;
-        if (auto* wallet = session->unsafeWalletForCoreStrand()) {
-            snap.balance = wallet->getBalance();
-            snap.available_balance = wallet->getAvailableBalance(wallet::CCoinControl{});
-            if (has_selected) {
-                snap.selected_available_balance = wallet->getAvailableBalance(selected_control);
-            }
+        snap.balance = wallet.getBalance();
+        snap.available_balance = wallet.getAvailableBalance(wallet::CCoinControl{});
+        if (has_selected) {
+            snap.selected_available_balance = wallet.getAvailableBalance(selected_control);
         }
         return snap;
     }, [this, selected_revision](BalanceSnapshot snap) {
@@ -1987,17 +1939,14 @@ void WalletQmlModel::reloadReceiveRequests()
         bool failed{false};
     };
 
-    auto session = m_session;
     const bool was_pending = receiveRequestReconciliationPending();
     m_receive_reconciliation_pending = true;
     if (!was_pending) Q_EMIT receiveRequestReconciliationPendingChanged();
 
-    m_receive_reload_task->run([session]() -> LoadEntriesResult {
+    m_session->run(*m_receive_reload_task, [](interfaces::Wallet& wallet) -> LoadEntriesResult {
         LoadEntriesResult out;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) return out;
         try {
-            out.entries = ReceiveRequestHistoryModel::DeserializeEntries(wallet->getAddressReceiveRequests());
+            out.entries = ReceiveRequestHistoryModel::DeserializeEntries(wallet.getAddressReceiveRequests());
         } catch (...) {
             out.failed = true;
         }
@@ -2663,19 +2612,17 @@ void WalletQmlModel::requestFeeEstimatesNow()
         Q_EMIT feeEstimateRevisionChanged();
     }
 
-    auto session = m_session;
-    m_fee_estimate_task->run([session, remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb](const std::atomic_bool& cancelled) {
+    m_session->run(*m_fee_estimate_task, [remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb](interfaces::Wallet& wallet, const std::atomic_bool& cancelled) {
         QHash<unsigned int, SendFeePreview> estimates;
         std::optional<SendFeePreview> custom_estimate;
 
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet || cancelled.load(std::memory_order_acquire)) {
+        if (cancelled.load(std::memory_order_acquire)) {
             return std::pair{std::move(estimates), std::move(custom_estimate)};
         }
 
         for (const unsigned int target : STANDARD_FEE_TARGETS) {
             if (cancelled.load(std::memory_order_acquire)) break;
-            if (const auto estimate = EstimatePreviewFee(*wallet,
+            if (const auto estimate = EstimatePreviewFee(wallet,
                                                          recipients,
                                                          base_coin_control,
                                                          preview_change_type,
@@ -2685,7 +2632,7 @@ void WalletQmlModel::requestFeeEstimatesNow()
         }
 
         if (!cancelled.load(std::memory_order_acquire) && custom_fee_enabled && custom_fee_rate_per_kvb.has_value()) {
-            if (const auto estimate = EstimateCustomPreviewFee(*wallet,
+            if (const auto estimate = EstimateCustomPreviewFee(wallet,
                                                                recipients,
                                                                base_coin_control,
                                                                preview_change_type,
@@ -2849,26 +2796,13 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
         QVariantMap raw_flow;
     };
 
-    auto session = m_session;
     const QPointer<WalletQmlModel> guard{this};
     auto secret = std::make_shared<std::optional<SecureString>>(std::move(passphrase));
-    const bool accepted = m_send_task->run(
-        [session, guard, vec_send = *vec_send, coin_control, total, maximum_index,
-         reviewed_addresses = std::move(reviewed_addresses), secret]() mutable -> PrepareResult {
+    const bool accepted = m_session->run(*m_send_task,
+        [guard, vec_send = *vec_send, coin_control, total, maximum_index,
+         reviewed_addresses = std::move(reviewed_addresses), secret](interfaces::Wallet& wallet) mutable -> PrepareResult {
             PrepareResult out;
-            auto clear_secret = [&secret] {
-                if (secret && secret->has_value()) {
-                    QmlUtil::ClearSecureString(**secret);
-                    secret->reset();
-                }
-            };
-            auto* wallet = session->unsafeWalletForCoreStrand();
-            if (!wallet) {
-                clear_secret();
-                out.error = tr("This wallet is closing.");
-                return out;
-            }
-            if (!wallet->privateKeysDisabled() && wallet->isCrypted() && wallet->isLocked() && !secret->has_value()) {
+            if (!wallet.privateKeysDisabled() && wallet.isCrypted() && wallet.isLocked() && !secret->has_value()) {
                 out.needs_unlock = true;
                 out.refresh_security = true;
                 out.error = tr("Enter your wallet password to prepare this transaction.");
@@ -2877,7 +2811,7 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
 
             bool relock{false};
             if (secret->has_value()) {
-                const auto unlock_res = TryUnlockWithPassphrase(*wallet, **secret);
+                const auto unlock_res = TryUnlockWithPassphrase(wallet, **secret);
                 secret->reset();
                 if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
                     out.error = tr("The wallet password you entered was incorrect.");
@@ -2888,13 +2822,13 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
                     out.refresh_security = true;
                 }
             }
-            WalletRelockGuard relock_guard{*wallet, [guard] {
+            WalletRelockGuard relock_guard{wallet, [guard] {
                 guithread::PostToGui([guard] {
                     if (guard && !guard->m_stopping) guard->refreshSecurityState();
                 });
             }, relock};
 
-            const CAmount balance = wallet->getAvailableBalance(coin_control);
+            const CAmount balance = wallet.getAvailableBalance(coin_control);
             if (maximum_index < 0 && balance < total) {
                 relock_guard.relock();
                 out.error = coin_control.HasSelected()
@@ -2903,10 +2837,10 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
                 return out;
             }
 
-            const bool sign = !wallet->privateKeysDisabled();
+            const bool sign = !wallet.privateKeysDisabled();
             const auto result = maximum_index >= 0
-                ? CreateSendAllTransaction(*wallet, vec_send, coin_control, maximum_index, sign)
-                : wallet->createTransaction(vec_send, coin_control, sign, /*change_pos=*/std::nullopt);
+                ? CreateSendAllTransaction(wallet, vec_send, coin_control, maximum_index, sign)
+                : wallet.createTransaction(vec_send, coin_control, sign, /*change_pos=*/std::nullopt);
             if (!result) {
                 relock_guard.relock();
                 out.error = LocalizedString(util::ErrorString(result));
@@ -2917,8 +2851,8 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
             out.tx = result->tx;
             out.fee = result->fee;
             out.change_pos = result->change_pos;
-            out.sweeps_wallet = !result->change_pos && TransactionSweepsAvailableFunds(*wallet, *result->tx, coin_control);
-            out.raw_flow = BuildRawTransactionFlowOnStrand(*wallet, result->tx, /*psbt=*/nullptr, reviewed_addresses);
+            out.sweeps_wallet = !result->change_pos && TransactionSweepsAvailableFunds(wallet, *result->tx, coin_control);
+            out.raw_flow = BuildRawTransactionFlowOnStrand(wallet, result->tx, /*psbt=*/nullptr, reviewed_addresses);
             relock_guard.relock();
             return out;
         },
@@ -3019,18 +2953,16 @@ void WalletQmlModel::approveExternalSignerTransaction()
         bool signer_not_found{false};
     };
 
-    auto session = m_session;
-    m_external_signer_task->run([session, psbtx = std::move(initial_psbt)]() mutable -> ApprovalResult {
+    m_session->run(*m_external_signer_task, [psbtx = std::move(initial_psbt)](interfaces::Wallet& wallet) mutable -> ApprovalResult {
         ApprovalResult out;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet || !wallet->hasExternalSigner()) {
+        if (!wallet.hasExternalSigner()) {
             out.error = tr("External signer not available.");
             out.signer_not_found = true;
             return out;
         }
         try {
             bool complete{false};
-            const auto draft_err = wallet->fillPSBT({.sign = false, .bip32_derivs = true},
+            const auto draft_err = wallet.fillPSBT({.sign = false, .bip32_derivs = true},
                 /*n_signed=*/nullptr, psbtx, complete);
             if (draft_err) {
                 out.error = PsbtQmlModel::PsbtErrorText(*draft_err);
@@ -3039,7 +2971,7 @@ void WalletQmlModel::approveExternalSignerTransaction()
             }
 
             if (!complete) {
-                const auto sign_err = wallet->fillPSBT({.sign = true, .bip32_derivs = true},
+                const auto sign_err = wallet.fillPSBT({.sign = true, .bip32_derivs = true},
                     /*n_signed=*/nullptr, psbtx, complete);
                 if (sign_err) {
                     out.signer_not_found = *sign_err == common::PSBTError::EXTERNAL_SIGNER_NOT_FOUND;
@@ -3242,13 +3174,12 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
         CTransactionRef signed_tx;
     };
 
-    auto session = m_session;
     const QPointer<WalletQmlModel> guard{this};
     auto secret = std::make_shared<std::optional<SecureString>>(std::move(passphrase));
     auto psbt_shared = std::shared_ptr<PartiallySignedTransaction>(std::move(psbt_copy));
 
-    const bool accepted = m_send_task->run(
-        [session, guard, has_psbt, prepared_tx, psbt_shared, recipient_labels, secret]() mutable -> SendResult {
+    const bool accepted = m_session->run(*m_send_task,
+        [guard, has_psbt, prepared_tx, psbt_shared, recipient_labels, secret](interfaces::Wallet& wallet) mutable -> SendResult {
             SendResult out;
             out.from_psbt = has_psbt;
             auto clear_secret = [&secret] {
@@ -3257,12 +3188,6 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
                     secret->reset();
                 }
             };
-            auto* wallet = session->unsafeWalletForCoreStrand();
-            if (!wallet) {
-                clear_secret();
-                out.error = tr("This wallet is closing.");
-                return out;
-            }
 
             if (has_psbt && psbt_shared) {
                 PartiallySignedTransaction psbt{*psbt_shared};
@@ -3271,12 +3196,12 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
                 bool complete{FinalizeAndExtractPSBT(finalized_psbt, mutable_tx)};
 
                 if (!complete) {
-                    if (wallet->privateKeysDisabled() && !wallet->hasExternalSigner()) {
+                    if (wallet.privateKeysDisabled() && !wallet.hasExternalSigner()) {
                         clear_secret();
                         out.error = tr("This wallet cannot sign transactions.");
                         return out;
                     }
-                    if (!wallet->privateKeysDisabled() && wallet->isCrypted() && wallet->isLocked() && !secret->has_value()) {
+                    if (!wallet.privateKeysDisabled() && wallet.isCrypted() && wallet.isLocked() && !secret->has_value()) {
                         out.needs_unlock = true;
                         out.refresh_security = true;
                         out.error = tr("Enter your wallet password to send this transaction.");
@@ -3285,7 +3210,7 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
 
                     bool relock{false};
                     if (secret->has_value()) {
-                        const auto unlock_res = TryUnlockWithPassphrase(*wallet, **secret);
+                        const auto unlock_res = TryUnlockWithPassphrase(wallet, **secret);
                         secret->reset();
                         if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
                             out.error = tr("The wallet password you entered was incorrect.");
@@ -3296,7 +3221,7 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
                             out.refresh_security = true;
                         }
                     }
-                    WalletRelockGuard relock_guard{*wallet, [guard] {
+                    WalletRelockGuard relock_guard{wallet, [guard] {
                         guithread::PostToGui([guard] {
                             if (guard && !guard->m_stopping) guard->refreshSecurityState();
                         });
@@ -3304,7 +3229,7 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
 
                     size_t signed_inputs{0};
                     const std::optional<common::PSBTError> fill_error{
-                        wallet->fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
+                        wallet.fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
                     if (fill_error) {
                         out.error = PsbtQmlModel::PsbtErrorText(*fill_error);
                         return out;
@@ -3319,21 +3244,21 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
                 }
 
                 const CTransactionRef signed_tx{MakeTransactionRef(std::move(mutable_tx))};
-                wallet->commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
-                SaveSentRecipientLabelsOnStrand(*wallet, recipient_labels);
+                wallet.commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
+                SaveSentRecipientLabelsOnStrand(wallet, recipient_labels);
                 out.ok = true;
                 out.signed_tx = signed_tx;
                 return out;
             }
 
             clear_secret();
-            if (wallet->privateKeysDisabled() && !wallet->hasExternalSigner()) {
+            if (wallet.privateKeysDisabled() && !wallet.hasExternalSigner()) {
                 out.error = tr("This wallet cannot sign transactions.");
                 return out;
             }
 
-            wallet->commitTransaction(/*tx=*/prepared_tx, /*messages=*/{});
-            SaveSentRecipientLabelsOnStrand(*wallet, recipient_labels);
+            wallet.commitTransaction(/*tx=*/prepared_tx, /*messages=*/{});
+            SaveSentRecipientLabelsOnStrand(wallet, recipient_labels);
             out.ok = true;
             out.signed_tx = prepared_tx;
             return out;
@@ -3424,15 +3349,9 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
         QVariantMap raw_flow;
     };
 
-    auto session = m_session;
-    const bool accepted = m_send_task->run(
-        [session, path]() -> ImportResult {
+    const bool accepted = m_session->run(*m_send_task,
+        [path](interfaces::Wallet& wallet) -> ImportResult {
             ImportResult out;
-            auto* wallet = session->unsafeWalletForCoreStrand();
-            if (!wallet) {
-                out.error = tr("No wallet is loaded.");
-                return out;
-            }
 
             CMutableTransaction empty_tx;
             PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
@@ -3451,7 +3370,7 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
             interfaces::WalletTxStatus tx_status;
             int num_blocks{0};
             int64_t block_time{0};
-            if (wallet->tryGetTxStatus(psbt_txid, tx_status, num_blocks, block_time)) {
+            if (wallet.tryGetTxStatus(psbt_txid, tx_status, num_blocks, block_time)) {
                 out.status = PsbtImportResult::TransactionAlreadyKnown;
                 out.matched_txid = QString::fromStdString(psbt_txid.GetHex());
                 return out;
@@ -3466,15 +3385,15 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                 return out;
             }
 
-            const bool spends_only_wallet_inputs{std::all_of(unsigned_tx->vin.begin(), unsigned_tx->vin.end(), [wallet](const CTxIn& input) {
-                return wallet->txinIsMine(input);
+            const bool spends_only_wallet_inputs{std::all_of(unsigned_tx->vin.begin(), unsigned_tx->vin.end(), [&wallet](const CTxIn& input) {
+                return wallet.txinIsMine(input);
             })};
 
             PartiallySignedTransaction analysis_psbt{psbt};
             bool complete{FinalizePSBT(analysis_psbt)};
             size_t could_sign{0};
             const std::optional<common::PSBTError> fill_error{
-                wallet->fillPSBT({.sign = false, .bip32_derivs = false}, &could_sign, analysis_psbt, complete)};
+                wallet.fillPSBT({.sign = false, .bip32_derivs = false}, &could_sign, analysis_psbt, complete)};
             if (fill_error) {
                 out.error = PsbtQmlModel::PsbtErrorText(*fill_error);
                 return out;
@@ -3499,7 +3418,7 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
             const node::PSBTAnalysis analysis{node::AnalyzePSBT(analysis_psbt)};
             const bool fee_is_known{analysis.fee && *analysis.fee >= 0};
             const size_t unsigned_inputs{CountPSBTUnsignedInputs(analysis_psbt)};
-            const bool wallet_has_signer{!wallet->privateKeysDisabled() || wallet->hasExternalSigner()};
+            const bool wallet_has_signer{!wallet.privateKeysDisabled() || wallet.hasExternalSigner()};
             const bool can_send{fee_is_known && !multisig_sig_info && spends_only_wallet_inputs && (complete || (wallet_has_signer && unsigned_inputs > 0 && could_sign >= unsigned_inputs))};
             const bool can_broadcast{fee_is_known && complete};
             const QString review_message{
@@ -3522,12 +3441,12 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                     out.error = tr("Only PSBTs with standard address outputs are supported right now.");
                     return out;
                 }
-                if (can_send && wallet->txoutIsMine(output)) {
+                if (can_send && wallet.txoutIsMine(output)) {
                     continue;
                 }
                 const QString address{QString::fromStdString(EncodeDestination(destination))};
                 reviewed_addresses.insert(address);
-                out.recipients.push_back({address, GetAddressLabelOnStrand(*wallet, address), output.nValue});
+                out.recipients.push_back({address, GetAddressLabelOnStrand(wallet, address), output.nValue});
                 recipient_total += output.nValue;
             }
 
@@ -3550,7 +3469,7 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
             out.can_send = can_send;
             out.can_broadcast = can_broadcast;
             out.review_message = review_message;
-            out.raw_flow = BuildRawTransactionFlowOnStrand(*wallet, out.analysis_tx, out.psbt.get(), reviewed_addresses);
+            out.raw_flow = BuildRawTransactionFlowOnStrand(wallet, out.analysis_tx, out.psbt.get(), reviewed_addresses);
             out.status = can_send ? PsbtImportResult::WalletCanSign : PsbtImportResult::WalletCannotSign;
             return out;
         },
@@ -3641,13 +3560,8 @@ bool WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
     std::shared_ptr<PartiallySignedTransaction> psbt_copy =
         has_psbt ? std::make_shared<PartiallySignedTransaction>(*m_current_psbt) : nullptr;
 
-    auto session = m_session;
-    const bool accepted = m_psbt_save_task->run(
-        [session, path, current_tx, psbt_copy, skip_fill]() -> QString {
-            auto* wallet = session->unsafeWalletForCoreStrand();
-            if (!wallet) {
-                return tr("This wallet is closing.");
-            }
+    const bool accepted = m_session->run(*m_psbt_save_task,
+        [path, current_tx, psbt_copy, skip_fill](interfaces::Wallet& wallet) -> QString {
             CMutableTransaction empty_tx;
             PartiallySignedTransaction psbtx{empty_tx, /*version=*/2};
             try {
@@ -3663,8 +3577,8 @@ bool WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
                 }
 
                 bool complete{false};
-                const auto err{wallet->fillPSBT({.sign = false, .bip32_derivs = true},
-                                                /*n_signed=*/nullptr, psbtx, complete)};
+                const auto err{wallet.fillPSBT({.sign = false, .bip32_derivs = true},
+                                               /*n_signed=*/nullptr, psbtx, complete)};
                 if (err) {
                     return PsbtQmlModel::PsbtErrorText(*err);
                 }

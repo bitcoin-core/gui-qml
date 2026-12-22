@@ -90,18 +90,12 @@ bool WalletBackupModel::backupWallet(const QString& path)
         backup::Proposal proposal;
     };
 
-    auto session = m_session;
     auto guard = m_file_guard;
 
-    return m_backup_task->run([session, guard, trimmed]() -> BackupOutcome {
+    return m_session->run(*m_backup_task, [guard, trimmed](interfaces::Wallet& wallet) -> BackupOutcome {
         BackupOutcome out;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            out.error = backup::Error::CoreBackup;
-            return out;
-        }
         auto proposal = backup::Screen(
-            backup::Inspect(trimmed, QString::fromStdString(wallet->getWalletName())), *guard);
+            backup::Inspect(trimmed, QString::fromStdString(wallet.getWalletName())), *guard);
         if (proposal.error != backup::Error::None) {
             out.error = proposal.error;
             return out;
@@ -115,7 +109,7 @@ bool WalletBackupModel::backupWallet(const QString& path)
         }
         out.error = backup::Write(
             proposal, /*overwrite_approved=*/proposal.exists,
-            [wallet](const std::string& staged_path) { return wallet->backupWallet(staged_path); },
+            [&wallet](const std::string& staged_path) { return wallet.backupWallet(staged_path); },
             *guard);
         return out;
     }, [this](BackupOutcome out) {
@@ -141,15 +135,12 @@ bool WalletBackupModel::confirmOverwrite()
     }
     clearError();
     auto proposal = *m_pending_proposal;
-    auto session = m_session;
     auto guard = m_file_guard;
 
-    const bool accepted = m_backup_task->run([session, guard, proposal]() -> backup::Error {
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) return backup::Error::CoreBackup;
+    const bool accepted = m_session->run(*m_backup_task, [guard, proposal](interfaces::Wallet& wallet) -> backup::Error {
         return backup::Write(
             proposal, /*overwrite_approved=*/true,
-            [wallet](const std::string& staged_path) { return wallet->backupWallet(staged_path); },
+            [&wallet](const std::string& staged_path) { return wallet.backupWallet(staged_path); },
             *guard);
     }, [this](backup::Error error) {
         const QString err = errorMessageFor(error);

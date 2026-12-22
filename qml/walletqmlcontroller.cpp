@@ -653,12 +653,12 @@ void WalletQmlController::createWalletAsync(const QString& name,
     }
     setWalletLoadInProgress(true);
 
-    if (!m_command_task.run([node = &m_session.unsafeNodeForStrand(), node_session = &m_session,
+    if (!m_session.run(m_command_task, [node_session = &m_session,
                              preferences = &m_preferences, wallet_name, passphrase = std::move(passphrase),
-                             wallet_creation_flags, setup_wallet = std::move(setup_wallet)]() mutable {
+                             wallet_creation_flags, setup_wallet = std::move(setup_wallet)](interfaces::Node& node) mutable {
         WalletCommandResult out;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().createWallet(wallet_name.toStdString(), passphrase, wallet_creation_flags, warnings);
+        auto wallet = node.walletLoader().createWallet(wallet_name.toStdString(), passphrase, wallet_creation_flags, warnings);
         QmlUtil::ClearSecureString(passphrase);
         out.warnings = JoinWarnings(warnings);
         if (!wallet) {
@@ -670,7 +670,7 @@ void WalletQmlController::createWalletAsync(const QString& name,
             // Core's remove() unloads the wallet from memory but leaves the
             // newly created blank wallet directory on disk (#737). Remove it
             // when possible, or tell the user clearly if it could not be removed.
-            const QString wallet_dir_str = QString::fromStdString(node->walletLoader().getWalletDir());
+            const QString wallet_dir_str = QString::fromStdString(node.walletLoader().getWalletDir());
             if (!wallet_dir_str.isEmpty() && !wallet_name.isEmpty()) {
                 QDir created_dir(QDir(wallet_dir_str).filePath(wallet_name));
                 if (created_dir.exists() && !created_dir.removeRecursively()) {
@@ -898,19 +898,19 @@ void WalletQmlController::refreshExternalSignerStatus()
         QString signer_name;
         QString error;
     };
-    m_signer_task.run([node = &m_session.unsafeNodeForStrand()]() {
+    m_session.run(m_signer_task, [](interfaces::Node& node) {
         SignerStatusResult out;
         const QString signer_path = QString::fromStdString(
-            SettingToString(node->getPersistentSetting("signer")).value_or("")).trimmed();
+            SettingToString(node.getPersistentSetting("signer")).value_or("")).trimmed();
         out.path_configured = !signer_path.isEmpty();
         if (out.path_configured) {
-            node->forceSetting("signer", signer_path.toStdString());
+            node.forceSetting("signer", signer_path.toStdString());
         } else {
-            node->forceSetting("signer", common::SettingsValue{});
+            node.forceSetting("signer", common::SettingsValue{});
         }
 
         try {
-            auto signers = node->listExternalSigners();
+            auto signers = node.listExternalSigners();
             out.signer_count = static_cast<int>(signers.size());
             if (out.signer_count == 1) {
                 out.signer_name = QString::fromStdString(signers.front()->getName());
@@ -1110,11 +1110,11 @@ void WalletQmlController::startWalletImport(const QString& path)
 
     setWalletLoadInProgress(true);
 
-    if (!m_command_task.run([node = &m_session.unsafeNodeForStrand(), node_session = &m_session,
-                             preferences = &m_preferences, normalized_path, restore_wallet_name] {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, normalized_path, restore_wallet_name](interfaces::Node& node) {
         WalletCommandResult out;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().restoreWallet(fs::PathFromString(normalized_path.toStdString()),
+        auto wallet = node.walletLoader().restoreWallet(fs::PathFromString(normalized_path.toStdString()),
             restore_wallet_name.toStdString(), warnings, true);
         out.warnings = JoinWarnings(warnings);
         if (!wallet) {
@@ -1177,12 +1177,12 @@ void WalletQmlController::initialize()
     };
     const auto target = m_drain_target;
     auto notifications = m_load_notifications;
-    const bool posted = m_lifecycle_strand.post(
-        [target, notifications, node = &m_session.unsafeNodeForStrand(),
-         node_session = &m_session, preferences = &m_preferences]() mutable {
+    const bool posted = m_session.postOn(m_lifecycle_strand,
+        [target, notifications,
+         node_session = &m_session, preferences = &m_preferences](interfaces::Node& node) mutable {
             if (notifications->stopping) return;
             auto result = std::make_shared<InitResult>();
-            result->load_wallet_handler = node->walletLoader().handleLoadWallet(
+            result->load_wallet_handler = node.walletLoader().handleLoadWallet(
                 [target, notifications, node_session, preferences](std::unique_ptr<interfaces::Wallet> wallet) {
                     if (!wallet) return;
                     if (notifications->stopping) return;
@@ -1200,12 +1200,12 @@ void WalletQmlController::initialize()
                     });
                 });
 
-            result->wallet_dir = QString::fromStdString(node->walletLoader().getWalletDir());
-            for (const auto& [wallet_path, info] : node->walletLoader().listWalletDir()) {
+            result->wallet_dir = QString::fromStdString(node.walletLoader().getWalletDir());
+            for (const auto& [wallet_path, info] : node.walletLoader().listWalletDir()) {
                 Q_UNUSED(info);
                 result->known_wallet_names.append(QString::fromStdString(wallet_path));
             }
-            auto wallets = node->walletLoader().getWallets();
+            auto wallets = node.walletLoader().getWallets();
             result->initial_sessions.reserve(wallets.size());
             for (auto& wallet : wallets) {
                 if (auto session = WalletSession::Create(node_session->pool(), std::move(wallet), node_session, preferences)) {
@@ -1332,13 +1332,13 @@ void WalletQmlController::startWalletLoad(const QString& path, const QString& wa
     }
 
     const auto target_guard = m_drain_target;
-    if (!m_command_task.run([node = &m_session.unsafeNodeForStrand(), node_session = &m_session,
-                             preferences = &m_preferences, path, preset_target, target_guard] {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, path, preset_target, target_guard](interfaces::Node& node) {
         WalletCommandResult out;
         QString load_target = preset_target;
         if (load_target.isEmpty()) {
             QString resolved_format;
-            load_target = ResolveManagedWalletReference(node->walletLoader(), path, &resolved_format);
+            load_target = ResolveManagedWalletReference(node.walletLoader(), path, &resolved_format);
             if (load_target.isEmpty()) {
                 out.error = tr("The selected wallet is not available in the wallet directory.");
                 return out;
@@ -1356,7 +1356,7 @@ void WalletQmlController::startWalletLoad(const QString& path, const QString& wa
         }
         out.resolved_target = load_target;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().loadWallet(load_target.toStdString(), warnings);
+        auto wallet = node.walletLoader().loadWallet(load_target.toStdString(), warnings);
         out.warnings = JoinWarnings(warnings);
         if (!wallet) {
             out.error = QString::fromStdString(util::ErrorString(wallet).translated);
@@ -1408,21 +1408,21 @@ void WalletQmlController::startWalletMigration(const QString& path, SecureString
 
     setWalletMigrationInProgress(true);
 
-    if (!m_command_task.run([node = &m_session.unsafeNodeForStrand(), node_session = &m_session,
-                             preferences = &m_preferences, path, passphrase = std::move(passphrase)]() mutable {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, path, passphrase = std::move(passphrase)](interfaces::Node& node) mutable {
         WalletCommandResult out;
-        const QString wallet_reference = ResolveManagedWalletReference(node->walletLoader(), path);
+        const QString wallet_reference = ResolveManagedWalletReference(node.walletLoader(), path);
         if (wallet_reference.isEmpty()) {
             QmlUtil::ClearSecureString(passphrase);
             out.error = tr("The selected wallet is not available in the wallet directory.");
             return out;
         }
-        if (passphrase.empty() && node->walletLoader().isEncrypted(wallet_reference.toStdString())) {
+        if (passphrase.empty() && node.walletLoader().isEncrypted(wallet_reference.toStdString())) {
             out.passphrase_required = true;
             out.resolved_target = wallet_reference;
             return out;
         }
-        auto result = node->walletLoader().migrateWallet(wallet_reference.toStdString(), passphrase, /*load_wallet=*/true);
+        auto result = node.walletLoader().migrateWallet(wallet_reference.toStdString(), passphrase, /*load_wallet=*/true);
         QmlUtil::ClearSecureString(passphrase);
         if (!result) {
             out.error = QString::fromStdString(util::ErrorString(result).translated);

@@ -132,10 +132,10 @@ Qt::ItemFlags PeerListModel::flags(const QModelIndex& index) const
 void PeerListModel::refresh()
 {
     if (m_stopping || !m_backend_ready) return;
-    m_refresh_task.run(
-        [node = &m_session.unsafeNodeForStrand()]() -> std::optional<std::vector<CNodeCombinedStats>> {
+    m_session.run(m_refresh_task,
+        [](interfaces::Node& node) -> std::optional<std::vector<CNodeCombinedStats>> {
             interfaces::Node::NodesStats nodes_stats;
-            if (!node->getNodesStats(nodes_stats)) return std::nullopt;
+            if (!node.getNodesStats(nodes_stats)) return std::nullopt;
             std::vector<CNodeCombinedStats> result;
             result.reserve(nodes_stats.size());
             for (const auto& node_stats : nodes_stats) {

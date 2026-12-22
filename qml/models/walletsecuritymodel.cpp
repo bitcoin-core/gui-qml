@@ -39,11 +39,8 @@ void WalletSecurityModel::stop()
 void WalletSecurityModel::refreshState()
 {
     if (!m_session || !m_refresh_task) return;
-    auto session = m_session;
-    m_refresh_task->run([session]() -> std::pair<bool, bool> {
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) return {false, false};
-        return {wallet->isCrypted(), wallet->isLocked()};
+    m_session->run(*m_refresh_task, [](interfaces::Wallet& wallet) -> std::pair<bool, bool> {
+        return {wallet.isCrypted(), wallet.isLocked()};
     }, [this](std::pair<bool, bool> state) {
         applyState(state.first, state.second);
     });
@@ -72,25 +69,18 @@ bool WalletSecurityModel::encryptWallet(const QString& passphrase)
     }
 
     auto secure_pass = std::make_shared<SecureString>(QmlUtil::SecureStringFromQString(passphrase));
-    auto session = m_session;
     struct Result {
         bool ok{false};
         bool encrypted{false};
         bool locked{false};
         QString error;
     };
-    const bool accepted = m_command_task->run([session, secure_pass]() mutable -> Result {
+    const bool accepted = m_session->run(*m_command_task, [secure_pass](interfaces::Wallet& wallet) mutable -> Result {
         Result out;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            QmlUtil::ClearSecureString(*secure_pass);
-            out.error = tr("No wallet is selected.");
-            return out;
-        }
-        out.ok = wallet->encryptWallet(*secure_pass);
+        out.ok = wallet.encryptWallet(*secure_pass);
         QmlUtil::ClearSecureString(*secure_pass);
-        out.encrypted = wallet->isCrypted();
-        out.locked = wallet->isLocked();
+        out.encrypted = wallet.isCrypted();
+        out.locked = wallet.isLocked();
         if (!out.ok) out.error = tr("Wallet encryption failed.");
         return out;
     }, [this](Result out) {
@@ -130,27 +120,19 @@ bool WalletSecurityModel::changeWalletPassphrase(const QString& old_passphrase, 
 
     auto old_secure = std::make_shared<SecureString>(QmlUtil::SecureStringFromQString(old_passphrase));
     auto new_secure = std::make_shared<SecureString>(QmlUtil::SecureStringFromQString(new_passphrase));
-    auto session = m_session;
     struct Result {
         bool ok{false};
         bool encrypted{false};
         bool locked{false};
         QString error;
     };
-    const bool accepted = m_command_task->run([session, old_secure, new_secure]() mutable -> Result {
+    const bool accepted = m_session->run(*m_command_task, [old_secure, new_secure](interfaces::Wallet& wallet) mutable -> Result {
         Result out;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            QmlUtil::ClearSecureString(*old_secure);
-            QmlUtil::ClearSecureString(*new_secure);
-            out.error = tr("No wallet is selected.");
-            return out;
-        }
-        out.ok = static_cast<bool>(wallet->changeWalletPassphrase(*old_secure, *new_secure));
+        out.ok = static_cast<bool>(wallet.changeWalletPassphrase(*old_secure, *new_secure));
         QmlUtil::ClearSecureString(*old_secure);
         QmlUtil::ClearSecureString(*new_secure);
-        out.encrypted = wallet->isCrypted();
-        out.locked = wallet->isLocked();
+        out.encrypted = wallet.isCrypted();
+        out.locked = wallet.isLocked();
         if (!out.ok) out.error = tr("The current wallet password was incorrect.");
         return out;
     }, [this](Result out) {

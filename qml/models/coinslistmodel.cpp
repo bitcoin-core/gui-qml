@@ -82,12 +82,9 @@ QHash<int, QByteArray> CoinsListModel::roleNames() const
 void CoinsListModel::update()
 {
     if (m_stopped || !m_session || !m_update_task) return;
-    auto session = m_session;
-    m_update_task->run([session]() -> std::vector<Coin> {
+    m_session->run(*m_update_task, [](interfaces::Wallet& wallet) -> std::vector<Coin> {
         std::vector<Coin> coins;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) return coins;
-        for (const auto& [ancestor, outputs] : wallet->listCoins()) {
+        for (const auto& [ancestor, outputs] : wallet.listCoins()) {
             for (const auto& [outpoint, output] : outputs) {
                 if (output.is_spent) continue;
                 // listCoins groups change under its ancestor. Show the actual output address.
@@ -95,9 +92,9 @@ void CoinsListModel::update()
                 if (!ExtractDestination(output.txout.scriptPubKey, destination)) destination = ancestor;
                 const auto address = QString::fromStdString(EncodeDestination(destination));
                 std::string label;
-                wallet->getAddress(destination, &label, nullptr);
+                wallet.getAddress(destination, &label, nullptr);
                 coins.push_back({outpoint, address, QString::fromStdString(label), output.txout.nValue,
-                                 QDateTime::fromSecsSinceEpoch(output.time), wallet->isLockedCoin(outpoint)});
+                                 QDateTime::fromSecsSinceEpoch(output.time), wallet.isLockedCoin(outpoint)});
             }
         }
         return coins;

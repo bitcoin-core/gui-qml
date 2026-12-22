@@ -104,10 +104,9 @@ bool SignVerifyMessageModel::signMessageInternal(const QString& address, const Q
         passphrase.has_value()
             ? std::optional<SecureString>{QmlUtil::SecureStringFromQString(*passphrase)}
             : std::nullopt);
-    auto session = m_session;
     const std::string msg_str = message.toStdString();
 
-    const bool accepted = m_sign_task->run([session, pkhash = *pkhash, msg_str, shared_passphrase]() mutable -> SignResult {
+    const bool accepted = m_session->run(*m_sign_task, [pkhash = *pkhash, msg_str, shared_passphrase](interfaces::Wallet& wallet) mutable -> SignResult {
         SignResult out;
         auto clear_pass = [&] {
             if (shared_passphrase->has_value()) {
@@ -115,21 +114,15 @@ bool SignVerifyMessageModel::signMessageInternal(const QString& address, const Q
                 shared_passphrase->reset();
             }
         };
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            clear_pass();
-            out.error = tr("No wallet is selected.");
-            return out;
-        }
 
         bool relock{false};
-        if (wallet->isCrypted() && wallet->isLocked()) {
+        if (wallet.isCrypted() && wallet.isLocked()) {
             if (!shared_passphrase->has_value()) {
                 out.error = tr("Enter your wallet password to sign this message.");
                 out.needs_unlock = true;
                 return out;
             }
-            const auto unlock_res = TryUnlockWithPassphrase(*wallet, **shared_passphrase);
+            const auto unlock_res = TryUnlockWithPassphrase(wallet, **shared_passphrase);
             clear_pass();
             if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
                 out.error = tr("The wallet password you entered was incorrect.");
@@ -143,9 +136,9 @@ bool SignVerifyMessageModel::signMessageInternal(const QString& address, const Q
             clear_pass();
         }
 
-        WalletRelockGuard relock_guard{*wallet, [&] { out.security_changed = true; }, relock};
+        WalletRelockGuard relock_guard{wallet, [&] { out.security_changed = true; }, relock};
         std::string signature;
-        const SigningResult result{wallet->signMessage(msg_str, pkhash, signature)};
+        const SigningResult result{wallet.signMessage(msg_str, pkhash, signature)};
         relock_guard.relock();
 
         if (result != SigningResult::OK) {

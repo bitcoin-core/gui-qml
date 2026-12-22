@@ -27,6 +27,7 @@
 #include <script/solver.h>
 #include <test/mocks/mocknode.h>
 #include <test/mocks/mockwallet.h>
+#include <test/mocks/testsession.h>
 #include <txmempool.h>
 #include <wallet/coincontrol.h>
 #include <wallet/types.h>
@@ -157,10 +158,24 @@ struct DrainWalletModel {
     }
 };
 
+struct OwnedWalletModel {
+    std::unique_ptr<TestWalletSession> test_session;
+    std::unique_ptr<WalletQmlModel, DrainWalletModel> model;
+
+    WalletQmlModel* operator->() const { return model.get(); }
+    WalletQmlModel& operator*() const { return *model; }
+    WalletQmlModel* get() const { return model.get(); }
+    void reset()
+    {
+        model.reset();
+        test_session.reset();
+    }
+};
+
 template <typename Wallet>
 struct WalletModelHarness {
     Wallet* wallet;
-    std::unique_ptr<WalletQmlModel, DrainWalletModel> model;
+    OwnedWalletModel model;
 };
 
 class ReviewMockWallet : public MockWallet
@@ -215,7 +230,9 @@ WalletModelHarness<MockWallet> MakeWalletModel(
     };
     if (configure) configure(*wallet_view);
 
-    return {wallet_view, std::unique_ptr<WalletQmlModel, DrainWalletModel>{new WalletQmlModel(std::move(wallet), node)}};
+    auto test_session = std::make_unique<TestWalletSession>(std::move(wallet), node);
+    auto model = std::unique_ptr<WalletQmlModel, DrainWalletModel>{new WalletQmlModel(test_session->session)};
+    return {wallet_view, OwnedWalletModel{std::move(test_session), std::move(model)}};
 }
 
 void SetValidRecipient(WalletQmlModel& model,
@@ -598,9 +615,10 @@ WalletModelHarness<FakePasswordWallet> MakePasswordWalletModel(
     auto wallet = std::make_unique<FakePasswordWallet>();
     if (configure) configure(*wallet);
     FakePasswordWallet* const wallet_view{wallet.get()};
-    std::unique_ptr<WalletQmlModel, DrainWalletModel> model{new WalletQmlModel(std::move(wallet), node)};
+    auto test_session = std::make_unique<TestWalletSession>(std::move(wallet), node);
+    std::unique_ptr<WalletQmlModel, DrainWalletModel> model{new WalletQmlModel(test_session->session)};
     [[maybe_unused]] const bool ready = QTest::qWaitFor([&] { return !model->receiveRequestReconciliationPending(); }, 5000);
-    return {wallet_view, std::move(model)};
+    return {wallet_view, OwnedWalletModel{std::move(test_session), std::move(model)}};
 }
 
 bool EnsureReceivingAddressAndWait(WalletQmlModel& model, bool next = false, const QString& type = {})
@@ -993,7 +1011,8 @@ void WalletQmlModelTests::encryptWalletUpdatesSecurityState()
     wallet->encrypted = false;
     wallet->locked = false;
     FakePasswordWallet* raw_wallet = wallet.get();
-    auto model = std::make_unique<WalletQmlModel>(std::move(wallet));
+    TestWalletSession ws{std::move(wallet)};
+    auto model = std::make_unique<WalletQmlModel>(ws.session);
 
     QVERIFY(model->encryptWallet("secret"));
     QTRY_COMPARE(raw_wallet->encrypt_calls, 1);
@@ -2058,7 +2077,8 @@ void WalletQmlModelTests::transactionChangedEmitsBalanceChanged()
         return std::unique_ptr<interfaces::Handler>{};
     };
 
-    WalletQmlModel model{std::move(wallet)};
+    TestWalletSession ws{std::move(wallet)};
+    WalletQmlModel model{ws.session};
     QSignalSpy balance_spy{&model, &WalletQmlModel::balanceChanged};
 
     QTRY_COMPARE(model.balance(), QStringLiteral("50.00000000"));
@@ -2424,7 +2444,8 @@ void WalletQmlModelTests::openingRequestRemainsResponsiveDuringLargeHistoryScan(
     });
     std::atomic<int> history_reads{0};
     auto* wallet_view = wallet.get();
-    WalletQmlModel model{std::move(wallet)};
+    TestWalletSession ws{std::move(wallet)};
+    WalletQmlModel model{ws.session};
     const auto drain_before_fixture_destruction = qScopeGuard([&] {
         scan_gate.release();
         QSignalSpy drained{&model, &WalletQmlModel::shutdownFinished};

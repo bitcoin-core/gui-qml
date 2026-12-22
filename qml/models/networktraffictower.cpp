@@ -237,9 +237,9 @@ void NetworkTrafficTower::beginShutdown()
 void NetworkTrafficTower::scheduleSample()
 {
     if (m_stopping || !m_sampling_started) return;
-    m_sample_task.run(
-        [node = &m_session.unsafeNodeForStrand(), state = m_state] {
-            return state->sample(*node);
+    m_session.run(m_sample_task,
+        [state = m_state](interfaces::Node& node) {
+            return state->sample(node);
         },
         [this](std::optional<TrafficSnapshot> snapshot) {
             if (snapshot) applySnapshot(std::move(*snapshot));

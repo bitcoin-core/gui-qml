@@ -299,20 +299,15 @@ void PsbtQmlModel::sign()
         QString status;
     };
 
-    auto session = m_session;
     PartiallySignedTransaction psbt_copy{*m_psbt};
-    m_wallet_task->run([session, psbt = std::move(psbt_copy)]() mutable -> SignResult {
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            return {std::move(psbt), tr("No signable PSBT is loaded.")};
-        }
-        if (wallet->privateKeysDisabled()) {
+    m_session->run(*m_wallet_task, [psbt = std::move(psbt_copy)](interfaces::Wallet& wallet) mutable -> SignResult {
+        if (wallet.privateKeysDisabled()) {
             return {std::move(psbt), tr("This wallet cannot sign transactions because private keys are disabled.")};
         }
         bool complete{false};
         size_t signed_inputs{0};
         const std::optional<common::PSBTError> error{
-            wallet->fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
+            wallet.fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
         QString status;
         if (error) {
             status = tr("Could not sign PSBT: %1").arg(PsbtErrorText(*error));
@@ -431,32 +426,26 @@ void PsbtQmlModel::refreshState(const QString& status_override)
         int unsigned_inputs{0};
     };
 
-    auto session = m_session;
     PartiallySignedTransaction psbt_copy{*m_psbt};
-    m_wallet_task->run([session, psbt = std::move(psbt_copy), status_override]() mutable -> RefreshResult {
+    m_session->run(*m_wallet_task, [psbt = std::move(psbt_copy), status_override](interfaces::Wallet& wallet) mutable -> RefreshResult {
         RefreshResult out{.psbt = std::move(psbt)};
-        auto* wallet = session->unsafeWalletForCoreStrand();
         bool complete{FinalizePSBT(out.psbt)};
         size_t could_sign{0};
-        std::optional<common::PSBTError> fill_error;
-        if (wallet) {
-            fill_error = wallet->fillPSBT({.sign = false, .bip32_derivs = true}, &could_sign, out.psbt, complete);
-        }
+        std::optional<common::PSBTError> fill_error{
+            wallet.fillPSBT({.sign = false, .bip32_derivs = true}, &could_sign, out.psbt, complete)};
         out.error = fill_error ? PsbtErrorText(*fill_error) : QString();
         out.complete = complete;
         out.could_sign = static_cast<int>(could_sign);
         out.unsigned_inputs = static_cast<int>(CountPSBTUnsignedInputs(out.psbt));
-        out.can_sign = !complete && wallet && !wallet->privateKeysDisabled() && could_sign > 0;
-        out.summary = BuildPsbtSummary(out.psbt, wallet);
+        out.can_sign = !complete && !wallet.privateKeysDisabled() && could_sign > 0;
+        out.summary = BuildPsbtSummary(out.psbt, &wallet);
         if (!status_override.isEmpty()) {
             out.status = status_override;
         } else if (!out.error.isEmpty()) {
             out.status = out.error;
         } else if (complete) {
             out.status = tr("Transaction is fully signed and ready for broadcast.");
-        } else if (!wallet) {
-            out.status = tr("No wallet is loaded. You can inspect, copy, or save this PSBT.");
-        } else if (wallet->privateKeysDisabled()) {
+        } else if (wallet.privateKeysDisabled()) {
             out.status = tr("This wallet cannot sign transactions because private keys are disabled.");
         } else if (could_sign > 0) {
             out.status = tr("This wallet can sign %n input(s).", "", static_cast<int>(could_sign));

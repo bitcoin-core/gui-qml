@@ -339,9 +339,9 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
     setExecuting(true);
 
     const QString key_color_hex = m_key_color.name();
-    const bool accepted = m_command_task.run(
-        [node = &m_session.unsafeNodeForStrand(), trimmed_command, wallet_name, key_color_hex] {
-            return ExecuteAndFormatRpc(*node, trimmed_command, wallet_name, key_color_hex);
+    const bool accepted = m_session.run(m_command_task,
+        [trimmed_command, wallet_name, key_color_hex](interfaces::Node& node) {
+            return ExecuteAndFormatRpc(node, trimmed_command, wallet_name, key_color_hex);
         },
         [this](RpcExecutionResult res) {
             if (m_stopping) return;
@@ -393,9 +393,9 @@ void RpcConsoleModel::clear()
 void RpcConsoleModel::onNodeInitialized()
 {
     if (m_stopping) return;
-    m_commands_list_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
-            std::vector<std::string> cmds = node->listRpcCommands();
+    m_session.run(m_commands_list_task,
+        [](interfaces::Node& node) {
+            std::vector<std::string> cmds = node.listRpcCommands();
             QStringList list;
             list.reserve(static_cast<int>(cmds.size() * 2 + 1));
             for (const auto& c : cmds) {

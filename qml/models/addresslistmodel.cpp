@@ -192,12 +192,8 @@ void AddressListModel::setShowUsed(bool show_used)
 void AddressListModel::refresh()
 {
     if (m_stopped || !m_session || !m_refresh_task) return;
-    auto session = m_session;
-    m_refresh_task->run([session]() -> Snapshot {
-        if (auto* wallet = session->unsafeWalletForCoreStrand()) {
-            return CollectSnapshot(*wallet);
-        }
-        return {};
+    m_session->run(*m_refresh_task, [](interfaces::Wallet& wallet) -> Snapshot {
+        return CollectSnapshot(wallet);
     }, [this](Snapshot snapshot) {
         if (m_stopped) return;
         m_all_receive = std::move(snapshot.receive_entries);

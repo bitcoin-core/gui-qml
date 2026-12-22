@@ -59,6 +59,7 @@ public:
     AsyncTask& operator=(const AsyncTask&) = delete;
 
     bool busy() const noexcept { return !m_stopped && ((m_running && !m_discarded) || bool(m_next)); }
+    const execution::Executor& executor() const noexcept { return m_executor; }
 
     template <typename Work, typename Done, typename Failed = std::function<void(std::exception_ptr)>>
     bool run(Work work, Done on_done, Failed on_failed = {})

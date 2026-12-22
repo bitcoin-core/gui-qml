@@ -75,9 +75,9 @@ bool BanListModel::unbanAt(int row)
 {
     if (m_stopping || !m_backend_ready || row < 0 || row >= rowCount()) return false;
     const CSubNet subnet = m_ban_list.at(static_cast<size_t>(row)).subnet;
-    return m_unban_task.run(
-        [node = &m_session.unsafeNodeForStrand(), subnet] {
-            return node->unban(subnet);
+    return m_session.run(m_unban_task,
+        [subnet](interfaces::Node& node) {
+            return node.unban(subnet);
         },
         [this](bool success) {
             if (m_stopping) return;
@@ -89,10 +89,10 @@ bool BanListModel::unbanAt(int row)
 void BanListModel::refresh()
 {
     if (m_stopping || !m_backend_ready) return;
-    m_refresh_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
+    m_session.run(m_refresh_task,
+        [](interfaces::Node& node) {
             banmap_t ban_map;
-            node->getBanned(ban_map);
+            node.getBanned(ban_map);
             std::vector<BanListEntry> entries;
             entries.reserve(ban_map.size());
             for (const auto& [subnet, entry] : ban_map) {

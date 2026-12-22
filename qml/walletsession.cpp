@@ -78,7 +78,7 @@ WalletSession::WalletSession(execution::Executor& pool,
                 DEFAULT_MIN_RELAY_TX_FEE, raw_wallet->chain().relayMinFee().GetFeePerK());
         }
         if (m_node_session) {
-            auto& node = m_node_session->unsafeNodeForStrand();
+            auto& node = m_node_session->m_node;
             m_dust_relay_fee = node.getDustRelayFee();
             const auto preferences_val = node.getPersistentSetting("qml_receive_address_types");
             if (preferences_val.isObject()) {
@@ -148,10 +148,4 @@ void WalletSession::close(bool remove_wallet, std::function<void()> on_closed)
             if (*done) (*done)();
         });
     });
-}
-
-interfaces::Wallet* WalletSession::unsafeWalletForCoreStrand() noexcept
-{
-    assert(onCoreStrand());
-    return m_wallet.get();
 }

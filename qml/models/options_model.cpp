@@ -308,14 +308,14 @@ void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsMa
     if (m_pending_commands++ == 0) setError({});
     const quint64 revision = ++m_command_revision;
     setPending(true);
-    const bool posted = m_preferences.post(
-        [alive = m_alive, node = &m_session.unsafeNodeForStrand(), args = &m_args,
-         command = std::move(command), revision](QSettings& settings) {
+    const bool posted = m_session.postWithPreferences(m_preferences,
+        [alive = m_alive, args = &m_args,
+         command = std::move(command), revision](interfaces::Node& node, QSettings& settings) {
             std::optional<std::pair<Snapshot, QString>> result;
             std::exception_ptr failure;
             try {
-                const QString error = command(*node, *args, settings);
-                result.emplace(readSnapshot(*node, *args, settings), error);
+                const QString error = command(node, *args, settings);
+                result.emplace(readSnapshot(node, *args, settings), error);
             } catch (...) {
                 failure = std::current_exception();
             }

@@ -4,6 +4,8 @@
 
 #include <qml/nodesession.h>
 
+#include <qml/models/preferencesstore.h>
+
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
 
@@ -26,6 +28,21 @@ bool NodeSession::postNode(std::function<void(interfaces::Node&)> work)
 {
     if (!work) return false;
     return m_node_strand.post([node = &m_node, work = std::move(work)] { work(*node); });
+}
+
+bool NodeSession::postOn(execution::Strand& strand, std::function<void(interfaces::Node&)> work)
+{
+    if (!work) return false;
+    return strand.post([node = &m_node, work = std::move(work)] { work(*node); });
+}
+
+bool NodeSession::postWithPreferences(PreferencesStore& preferences,
+                                      std::function<void(interfaces::Node&, QSettings&)> work)
+{
+    if (!work) return false;
+    return preferences.post([node = &m_node, work = std::move(work)](QSettings& settings) {
+        work(*node, settings);
+    });
 }
 
 bool NodeSession::postUrgent(std::function<void(interfaces::Node&)> work)

@@ -288,22 +288,22 @@ void NodeModel::refreshStatus()
         network_generation = m_notifications->network_generation;
     }
     const bool ready = m_node_ready;
-    m_status_task.run(
-        [node = &m_session.unsafeNodeForStrand(), ready] {
+    m_session.run(m_status_task,
+        [ready](interfaces::Node& node) {
             StatusSnapshot snapshot;
-            snapshot.inbound = static_cast<int>(node->getNodeCount(ConnectionDirection::In));
-            snapshot.outbound = static_cast<int>(node->getNodeCount(ConnectionDirection::Out));
-            snapshot.warnings = QString::fromStdString(node->getWarnings().translated);
+            snapshot.inbound = static_cast<int>(node.getNodeCount(ConnectionDirection::In));
+            snapshot.outbound = static_cast<int>(node.getNodeCount(ConnectionDirection::Out));
+            snapshot.warnings = QString::fromStdString(node.getWarnings().translated);
             snapshot.mempool_available = !gArgs.GetBoolArg("-blocksonly", DEFAULT_BLOCKSONLY);
-            snapshot.total_bytes_recv = node->getTotalBytesRecv();
-            snapshot.total_bytes_sent = node->getTotalBytesSent();
+            snapshot.total_bytes_recv = node.getTotalBytesRecv();
+            snapshot.total_bytes_sent = node.getTotalBytesSent();
             if (ready) {
-                snapshot.network_active = node->getNetworkActive();
-                snapshot.node_blocks = node->getNumBlocks();
-                snapshot.last_block_time = node->getLastBlockTime();
-                node->getHeaderTip(snapshot.header_height, snapshot.header_time);
+                snapshot.network_active = node.getNetworkActive();
+                snapshot.node_blocks = node.getNumBlocks();
+                snapshot.last_block_time = node.getLastBlockTime();
+                node.getHeaderTip(snapshot.header_height, snapshot.header_time);
                 QString local_addresses;
-                for (const auto& [addr, info] : node->getNetLocalAddresses()) {
+                for (const auto& [addr, info] : node.getNetLocalAddresses()) {
                     local_addresses += QString::fromStdString(addr.ToStringAddr());
                     if (!addr.IsI2P()) {
                         local_addresses += QStringLiteral(":") + QString::number(info.nPort);
@@ -413,12 +413,12 @@ void NodeModel::setMempoolInfoPollingActive(bool active)
 void NodeModel::refreshMempoolInfo()
 {
     if (!m_backend_queries_ready || m_workers_stopping || m_shutdown_requested) return;
-    m_mempool_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
+    m_session.run(m_mempool_task,
+        [](interfaces::Node& node) {
             return MempoolInfo{
-                static_cast<int>(node->getMempoolSize()),
-                node->getMempoolDynamicUsage() / 1'000'000.0,
-                node->getMempoolMaxUsage() / 1'000'000.0,
+                static_cast<int>(node.getMempoolSize()),
+                node.getMempoolDynamicUsage() / 1'000'000.0,
+                node.getMempoolMaxUsage() / 1'000'000.0,
             };
         },
         [this](MempoolInfo info) {
@@ -550,15 +550,15 @@ void NodeModel::submitNetworkAction()
 {
     struct Result { bool paused; uint64_t generation; };
     const bool requested{m_network_desired_pause};
-    m_network_action_task.run(
-        [node = &m_session.unsafeNodeForStrand(), state = m_notifications, requested] {
-            node->setNetworkActive(!requested);
+    m_session.run(m_network_action_task,
+        [state = m_notifications, requested](interfaces::Node& node) {
+            node.setNetworkActive(!requested);
             uint64_t generation;
             {
                 std::lock_guard lock{state->mutex};
                 generation = state->network_generation;
             }
-            return Result{!node->getNetworkActive(), generation};
+            return Result{!node.getNetworkActive(), generation};
         },
         [this, requested](Result result) {
             if (m_shutdown_requested || m_workers_stopping) return;
@@ -784,9 +784,9 @@ void NodeModel::timerEvent(QTimerEvent* event)
         return;
     }
     if (m_workers_stopping) return;
-    m_shutdown_poll_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
-            return node->shutdownRequested();
+    m_session.run(m_shutdown_poll_task,
+        [](interfaces::Node& node) {
+            return node.shutdownRequested();
         },
         [this](bool requested) {
             if (requested && !m_fatal_exception && !m_workers_stopping) requestShutdown();
@@ -795,23 +795,22 @@ void NodeModel::timerEvent(QTimerEvent* event)
 
 void NodeModel::registerCoreHandlers()
 {
-    m_strand.post([node = &m_session.unsafeNodeForStrand(),
-                   state = m_notifications,
-                   handlers = m_handlers,
-                   target = m_drain_target] {
-        handlers->push_back(node->handleNotifyBlockTip(
+    m_session.postOn(m_strand, [state = m_notifications,
+                                handlers = m_handlers,
+                                target = m_drain_target](interfaces::Node& node) {
+        handlers->push_back(node.handleNotifyBlockTip(
             [state](SynchronizationState sync, interfaces::BlockTip tip, double progress) {
                 std::lock_guard lock{state->mutex};
                 state->block = Notifications::Block{sync, std::move(tip), progress};
                 state->schedule();
             }));
-        handlers->push_back(node->handleNotifyHeaderTip(
+        handlers->push_back(node.handleNotifyHeaderTip(
             [state](SynchronizationState, interfaces::BlockTip tip, bool presync) {
                 std::lock_guard lock{state->mutex};
                 state->header = Notifications::Header{std::move(tip), presync};
                 state->schedule();
             }));
-        handlers->push_back(node->handleNotifyNumConnectionsChanged(
+        handlers->push_back(node.handleNotifyNumConnectionsChanged(
             [state](int total) {
                 std::lock_guard lock{state->mutex};
                 state->peers = total;
@@ -819,7 +818,7 @@ void NodeModel::registerCoreHandlers()
                 ++state->status_generation;
                 state->schedule();
             }));
-        handlers->push_back(node->handleNotifyNetworkActiveChanged(
+        handlers->push_back(node.handleNotifyNetworkActiveChanged(
             [state](bool active) {
                 std::lock_guard lock{state->mutex};
                 state->network_active = active;
@@ -827,26 +826,26 @@ void NodeModel::registerCoreHandlers()
                 ++state->status_generation;
                 state->schedule();
             }));
-        handlers->push_back(node->handleNotifyAlertChanged([state] {
+        handlers->push_back(node.handleNotifyAlertChanged([state] {
             std::lock_guard lock{state->mutex};
             state->warnings = true;
             ++state->status_generation;
             state->schedule();
         }));
-        handlers->push_back(node->handleMessageBox(
+        handlers->push_back(node.handleMessageBox(
             [target](const bilingual_str& message, unsigned int style) {
                 if (auto* self = target->load(std::memory_order_acquire)) {
                     self->showRuntimeMessageBox(QString::fromStdString(message.translated), style);
                 }
             }));
-        handlers->push_back(node->handleQuestion(
+        handlers->push_back(node.handleQuestion(
             [target](const bilingual_str& message, [[maybe_unused]] const std::string& non_interactive_message, unsigned int style) {
                 if (auto* self = target->load(std::memory_order_acquire)) {
                     return self->showRuntimeQuestion(QString::fromStdString(message.translated), style);
                 }
                 return false;
             }));
-        handlers->push_back(node->handleBannedListChanged([state] {
+        handlers->push_back(node.handleBannedListChanged([state] {
             std::lock_guard lock{state->mutex};
             state->bans = true;
             state->schedule();
@@ -874,9 +873,9 @@ QString NodeModel::defaultProxyAddress()
 bool NodeModel::disconnectPeer(int nodeId)
 {
     if (!m_backend_queries_ready || m_shutdown_requested || m_workers_stopping) return false;
-    return m_peer_action_task.run(
-        [node = &m_session.unsafeNodeForStrand(), nodeId] {
-            return node->disconnectById(nodeId);
+    return m_session.run(m_peer_action_task,
+        [nodeId](interfaces::Node& node) {
+            return node.disconnectById(nodeId);
         },
         [](bool) {});
 }
@@ -888,11 +887,11 @@ bool NodeModel::banPeer(const QString& rawAddress, int64_t banDuration)
     auto addr = LookupHost(rawAddress.toStdString(), /*fAllowLookup=*/false);
     if (!addr) return false;
     const CNetAddr& target_addr = *addr;
-    return m_peer_action_task.run(
-        [node = &m_session.unsafeNodeForStrand(), target_addr, banDuration] {
-            const bool result = node->ban(target_addr, banDuration);
+    return m_session.run(m_peer_action_task,
+        [target_addr, banDuration](interfaces::Node& node) {
+            const bool result = node.ban(target_addr, banDuration);
             if (result) {
-                node->disconnectByAddress(target_addr);
+                node.disconnectByAddress(target_addr);
             }
             return result;
         },

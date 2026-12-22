@@ -7,6 +7,7 @@
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/walletqmlmodel.h>
+#include <qml/threadpool.h>
 #include <test/mocks/mockwallet.h>
 
 #include <core_io.h>

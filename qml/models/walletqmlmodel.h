@@ -10,7 +10,6 @@
 #include <qml/models/bumptransactionmodel.h>
 #include <qml/models/coinslistmodel.h>
 #include <qml/models/paymentrequest.h>
-#include <qml/models/preferencesstore.h>
 #include <qml/models/receiverequesthistorymodel.h>
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
@@ -20,7 +19,6 @@
 #include <qml/models/walletqmlmodeltransaction.h>
 #include <qml/models/walletsecuritymodel.h>
 #include <qml/nodesession.h>
-#include <qml/threadpool.h>
 #include <qml/walletsession.h>
 
 #include <consensus/amount.h>
@@ -44,13 +42,8 @@
 #include <QPointer>
 #include <QSet>
 #include <QStringList>
-#include <QThread>
 #include <QTimer>
 #include <QVariantList>
-
-namespace interfaces {
-class Node;
-} // namespace interfaces
 
 class PsbtQmlModel;
 
@@ -143,7 +136,6 @@ private:
 
 public:
     explicit WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent = nullptr);
-    WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr, QObject* parent = nullptr);
     WalletQmlModel(QObject *parent = nullptr);
     ~WalletQmlModel();
 
@@ -350,10 +342,6 @@ private:
     QString persistedReceiveAddressTypeKey() const;
     void savePersistedReceiveAddress(const QString& address);
 
-    // Fallback pool/preferences/node session only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
-    std::unique_ptr<execution::ThreadPool> m_owned_pool;
-    std::unique_ptr<PreferencesStore> m_owned_preferences;
-    std::unique_ptr<NodeSession> m_owned_node_session;
     std::shared_ptr<WalletSession> m_session;
     std::unique_ptr<execution::AsyncTask> m_balance_task;
     std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;

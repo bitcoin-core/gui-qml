@@ -131,20 +131,14 @@ void BumpTransactionModel::prepareFeeBump(const QString& txid, unsigned int targ
     };
 
     const Txid original_txid = Txid::FromUint256(*parsed);
-    auto session = m_session;
-    if (!m_task->run([session, original_txid, targetBlocks]() -> PrepareResult {
+    if (!m_session->run(*m_task, [original_txid, targetBlocks](interfaces::Wallet& wallet) -> PrepareResult {
         PrepareResult out;
         out.original_txid = original_txid;
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            out.error = tr("No wallet available.");
-            return out;
-        }
         wallet::CCoinControl coin_control;
         coin_control.m_signal_bip125_rbf = true;
         coin_control.m_confirm_target = targetBlocks;
         std::vector<bilingual_str> errors;
-        if (!wallet->createBumpTransaction(original_txid, coin_control, errors, out.old_fee, out.new_fee, out.mtx)) {
+        if (!wallet.createBumpTransaction(original_txid, coin_control, errors, out.old_fee, out.new_fee, out.mtx)) {
             out.error = errors.empty()
                 ? tr("Failed to create bump transaction.")
                 : QString::fromStdString(errors[0].translated);
@@ -200,12 +194,11 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
         bool security_changed{false};
     };
 
-    auto session = m_session;
     const Txid original_txid = m_original_txid;
     CMutableTransaction mtx = m_bump_mtx;
     auto shared_passphrase = std::make_shared<std::optional<SecureString>>(std::move(passphrase));
 
-    if (!m_task->run([session, original_txid, mtx = std::move(mtx), shared_passphrase]() mutable -> CommitResult {
+    if (!m_session->run(*m_task, [original_txid, mtx = std::move(mtx), shared_passphrase](interfaces::Wallet& wallet) mutable -> CommitResult {
         CommitResult out;
         auto clear_pass = [&] {
             if (shared_passphrase->has_value()) {
@@ -213,14 +206,8 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
                 shared_passphrase->reset();
             }
         };
-        auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) {
-            clear_pass();
-            out.error = tr("No wallet available.");
-            return out;
-        }
 
-        if (!wallet->privateKeysDisabled() && wallet->isCrypted() && wallet->isLocked() && !shared_passphrase->has_value()) {
+        if (!wallet.privateKeysDisabled() && wallet.isCrypted() && wallet.isLocked() && !shared_passphrase->has_value()) {
             out.outcome = CommitResult::Outcome::NeedsUnlock;
             out.error = tr("Enter your wallet password to update this transaction.");
             return out;
@@ -228,7 +215,7 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
 
         bool relock{false};
         if (shared_passphrase->has_value()) {
-            const auto unlock_res = TryUnlockWithPassphrase(*wallet, **shared_passphrase);
+            const auto unlock_res = TryUnlockWithPassphrase(wallet, **shared_passphrase);
             clear_pass();
             if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
                 out.outcome = CommitResult::Outcome::NeedsUnlock;
@@ -241,15 +228,15 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
             }
         }
 
-        WalletRelockGuard relock_guard{*wallet, [&] { out.security_changed = true; }, relock};
+        WalletRelockGuard relock_guard{wallet, [&] { out.security_changed = true; }, relock};
 
-        if (!wallet->transactionCanBeBumped(original_txid)) {
+        if (!wallet.transactionCanBeBumped(original_txid)) {
             relock_guard.relock();
             out.error = tr("Transaction can no longer be bumped.");
             return out;
         }
 
-        if (!wallet->signBumpTransaction(mtx)) {
+        if (!wallet.signBumpTransaction(mtx)) {
             relock_guard.relock();
             out.error = tr("Failed to sign transaction.");
             return out;
@@ -257,7 +244,7 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
 
         std::vector<bilingual_str> errors;
         Txid bumped_txid;
-        if (!wallet->commitBumpTransaction(original_txid, std::move(mtx), errors, bumped_txid)) {
+        if (!wallet.commitBumpTransaction(original_txid, std::move(mtx), errors, bumped_txid)) {
             relock_guard.relock();
             out.error = errors.empty()
                 ? tr("Failed to commit transaction.")

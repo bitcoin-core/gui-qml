@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include <QtTest/QtTest>
 #include <test/mocks/mockwallet.h>
+#include <test/mocks/testsession.h>
 #include <test/qt_test_registry.h>
 #include <qml/models/walletqmlmodel.h>
 #include <key_io.h>
@@ -41,7 +42,8 @@ private Q_SLOTS:
         auto* source = wallet.get();
         wallet->add(0, 1000, 1700000000, 1, "First");
         wallet->add(1, 2000, 1700000010, 2, "Second");
-        WalletQmlModel model{std::move(wallet)};
+        TestWalletSession ws{std::move(wallet)};
+        WalletQmlModel model{ws.session};
         auto* coins = model.coinsListModel();
         QTRY_COMPARE(coins->rowCount(), 2);
         coins->setSortBy("amount");
@@ -64,7 +66,8 @@ private Q_SLOTS:
         auto wallet = std::make_unique<CoinWallet>();
         wallet->add(0, 1000, 1700000000, 1, "Rent");
         wallet->add(1, 2000, 1700000010, 2, "Savings");
-        WalletQmlModel model{std::move(wallet)};
+        TestWalletSession ws{std::move(wallet)};
+        WalletQmlModel model{ws.session};
         auto* coins = model.coinsListModel();
         QTRY_COMPARE(coins->rowCount(), 2);
         coins->setSortDescending(false);
@@ -98,7 +101,8 @@ private Q_SLOTS:
         wallet->add(0, 3000, 1700000000, 1, "Zulu");
         wallet->add(1, 1000, 1700000010, 1, "Zulu");
         wallet->add(2, 2000, 1700000020, 2, "Alpha");
-        WalletQmlModel model{std::move(wallet)};
+        TestWalletSession ws{std::move(wallet)};
+        WalletQmlModel model{ws.session};
         auto* coins = model.coinsListModel();
         QTRY_COMPARE(coins->rowCount(), 3);
         coins->setGroupBy("date");

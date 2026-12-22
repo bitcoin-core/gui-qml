@@ -5,12 +5,21 @@
 #ifndef BITCOIN_QML_NODESESSION_H
 #define BITCOIN_QML_NODESESSION_H
 
+#include <qml/asynctask.h>
 #include <qml/executor.h>
 #include <qml/strand.h>
 
+#include <atomic>
+#include <concepts>
 #include <functional>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+class PreferencesStore;
+class QSettings;
+class WalletSession;
 
 namespace interfaces {
 class Handler;
@@ -33,9 +42,32 @@ public:
     // Schedule work on the serialized node strand.
     bool postNode(std::function<void(interfaces::Node&)> work);
 
+    // Schedule work on a caller-owned strand on this session's pool.
+    bool postOn(execution::Strand& strand, std::function<void(interfaces::Node&)> work);
+
+    // Schedule work on PreferencesStore's strand with both Node and preferences access.
+    bool postWithPreferences(PreferencesStore& preferences,
+                             std::function<void(interfaces::Node&, QSettings&)> work);
+
     // Schedule urgent shutdown / "stop" directly on the underlying elastic pool
     // so it is never blocked behind slow node or RPC queries.
     bool postUrgent(std::function<void(interfaces::Node&)> work);
+
+    // Run a single-flight AsyncTask with off-GUI interfaces::Node& access.
+    template <typename Work, typename Done, typename Failed = std::function<void(std::exception_ptr)>>
+    bool run(execution::AsyncTask& task, Work work, Done on_done, Failed on_failed = {})
+    {
+        return task.run(
+            [node = &m_node, work = std::move(work)](const std::atomic_bool& cancelled) mutable {
+                if constexpr (std::invocable<Work&, interfaces::Node&, const std::atomic_bool&>) {
+                    return work(*node, cancelled);
+                } else {
+                    return work(*node);
+                }
+            },
+            std::move(on_done),
+            std::move(on_failed));
+    }
 
     // Register a Core notification handler on the node strand. The handler is
     // automatically disconnected on the node strand during close().
@@ -48,11 +80,9 @@ public:
     execution::Executor& pool() noexcept { return m_pool; }
     execution::Strand& nodeStrand() noexcept { return m_node_strand; }
 
-    // Direct access strictly for tasks running off the GUI thread on this
-    // session's pool or strands.
-    interfaces::Node& unsafeNodeForStrand() noexcept { return m_node; }
-
 private:
+    friend class WalletSession;
+
     execution::Executor& m_pool;
     interfaces::Node& m_node;
     execution::Strand m_node_strand;

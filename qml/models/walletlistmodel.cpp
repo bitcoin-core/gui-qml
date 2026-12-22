@@ -82,10 +82,10 @@ void WalletListModel::refreshDisplayNames()
 
 void WalletListModel::listWalletDir()
 {
-    m_list_task.run(
-        [node = &m_session.unsafeNodeForStrand()] {
+    m_session.run(m_list_task,
+        [](interfaces::Node& node) {
             std::vector<std::pair<QString, QString>> entries;
-            for (const auto& [path, format] : node->walletLoader().listWalletDir()) {
+            for (const auto& [path, format] : node.walletLoader().listWalletDir()) {
                 entries.emplace_back(QString::fromStdString(path), QString::fromStdString(format));
             }
             return entries;
