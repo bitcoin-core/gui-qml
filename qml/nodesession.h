@@ -10,37 +10,28 @@
 
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace interfaces {
-class Chain;
 class Handler;
 class Node;
 } // namespace interfaces
 
-// Sole owner/gateway for interfaces::Node and interfaces::Chain calls from QML
-// models. Routes each category of Core work onto its dedicated FIFO Strand on
-// the app's ThreadPool (while urgent shutdown/stop posts directly to the pool)
-// and disconnects registered Core handlers off the GUI thread during close().
+// Sole owner/gateway for interfaces::Node calls from QML models. Serializes
+// node work on its FIFO Strand on the app's ThreadPool (while urgent
+// shutdown/stop posts directly to the pool) and disconnects registered Core
+// handlers off the GUI thread during close().
 class NodeSession final
 {
 public:
-    NodeSession(execution::Executor& pool, interfaces::Node& node, interfaces::Chain* chain = nullptr);
+    NodeSession(execution::Executor& pool, interfaces::Node& node);
     ~NodeSession();
 
     NodeSession(const NodeSession&) = delete;
     NodeSession& operator=(const NodeSession&) = delete;
 
-    // Schedule work on the serialized node/chain strand.
+    // Schedule work on the serialized node strand.
     bool postNode(std::function<void(interfaces::Node&)> work);
-    bool postChain(std::function<void(interfaces::Chain&)> work);
-
-    // Schedule settings.json (rwSettings) work on the serialized settings strand.
-    bool postSettings(std::function<void(interfaces::Node&)> work);
-
-    // Schedule RPC console / listdescriptors work on the serialized RPC strand.
-    bool postRpc(std::function<void(interfaces::Node&)> work);
 
     // Schedule urgent shutdown / "stop" directly on the underlying elastic pool
     // so it is never blocked behind slow node or RPC queries.
@@ -50,27 +41,21 @@ public:
     // automatically disconnected on the node strand during close().
     void registerHandler(std::function<std::unique_ptr<interfaces::Handler>(interfaces::Node&)> factory);
 
-    // Close strands, disconnect all registered handlers on the node strand,
-    // and invoke `on_closed` once drained.
+    // Close the node strand, disconnect all registered handlers off the GUI
+    // thread, and invoke `on_closed` once drained.
     void close(std::function<void()> on_closed = {});
 
     execution::Executor& pool() noexcept { return m_pool; }
     execution::Strand& nodeStrand() noexcept { return m_node_strand; }
-    execution::Strand& settingsStrand() noexcept { return m_settings_strand; }
-    execution::Strand& rpcStrand() noexcept { return m_rpc_strand; }
 
-    // Direct access strictly for NodeSession-owned AsyncTasks already running on
-    // one of this session's strands.
+    // Direct access strictly for tasks running off the GUI thread on this
+    // session's pool or strands.
     interfaces::Node& unsafeNodeForStrand() noexcept { return m_node; }
-    interfaces::Chain* unsafeChainForStrand() noexcept { return m_chain; }
 
 private:
     execution::Executor& m_pool;
     interfaces::Node& m_node;
-    interfaces::Chain* m_chain{nullptr};
     execution::Strand m_node_strand;
-    execution::Strand m_settings_strand;
-    execution::Strand m_rpc_strand;
     std::shared_ptr<std::vector<std::unique_ptr<interfaces::Handler>>> m_handlers;
     bool m_closing{false};
 };

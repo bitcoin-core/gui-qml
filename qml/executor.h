@@ -7,7 +7,6 @@
 
 #include <functional>
 #include <memory>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -36,12 +35,6 @@ bool IsEmptyForDrop(const T& value)
     } else {
         return false;
     }
-}
-
-template <typename... Ts>
-bool IsEmptyForDrop(const std::tuple<Ts...>& value)
-{
-    return std::apply([](const auto&... elems) { return (... && IsEmptyForDrop(elems)); }, value);
 }
 } // namespace detail
 

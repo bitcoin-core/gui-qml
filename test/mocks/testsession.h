@@ -17,8 +17,8 @@ struct TestNodeSession {
     NodeSession session;
     PreferencesStore preferences;
 
-    explicit TestNodeSession(interfaces::Node& node, interfaces::Chain* chain = nullptr)
-        : session(pool, node, chain), preferences(pool)
+    explicit TestNodeSession(interfaces::Node& node)
+        : session(pool, node), preferences(pool)
     {
     }
 };

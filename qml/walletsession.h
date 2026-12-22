@@ -25,10 +25,9 @@ class NodeSession;
 class PreferencesStore;
 
 // Sole owner and single-writer gateway for one open interfaces::Wallet.
-// All Core wallet access is serialized FIFO on m_core_strand; file I/O (backup,
-// CSV export, PSBT read/write) runs on m_io_strand. Registered handlers are
-// disconnected and m_wallet is destroyed directly on m_core_strand during
-// close() (optionally calling wallet->remove() when unloading from Core).
+// All Core wallet access is serialized FIFO on m_core_strand. Registered
+// handlers are disconnected and m_wallet is destroyed directly on m_core_strand
+// during close() (optionally calling wallet->remove() when unloading from Core).
 class WalletSession final : public std::enable_shared_from_this<WalletSession>
 {
 public:
@@ -46,16 +45,13 @@ public:
     // Schedule read or mutation work on the single-writer core strand.
     bool postCore(std::function<void(interfaces::Wallet&)> work);
 
-    // Schedule non-Core disk/file work on the wallet's I/O strand.
-    bool postIo(std::function<void()> work);
-
     // Register a Core wallet notification handler on the core strand.
     // Automatically disconnected on the core strand before wallet teardown.
     void registerHandler(std::function<std::unique_ptr<interfaces::Handler>(interfaces::Wallet&)> factory);
 
     // Begin async close: disconnect all handlers on core strand, optionally call
     // wallet->remove() if remove_wallet is true, destroy interfaces::Wallet on
-    // core strand, close both strands, and invoke on_closed on the GUI thread.
+    // core strand, close the strand, and invoke on_closed on the GUI thread.
     void close(bool remove_wallet = false, std::function<void()> on_closed = {});
 
     bool isClosing() const noexcept { return m_closing.load(std::memory_order_acquire); }
@@ -64,7 +60,6 @@ public:
     bool privateKeysDisabled() const noexcept { return m_private_keys_disabled; }
 
     execution::Strand& coreStrand() noexcept { return m_core_strand; }
-    execution::Strand& ioStrand() noexcept { return m_io_strand; }
     execution::Executor& pool() noexcept { return m_pool; }
     NodeSession* nodeSession() noexcept { return m_node_session; }
     PreferencesStore* preferences() noexcept { return m_preferences; }
@@ -88,7 +83,6 @@ private:
     NodeSession* m_node_session{nullptr};
     PreferencesStore* m_preferences{nullptr};
     execution::Strand m_core_strand;
-    execution::Strand m_io_strand;
     std::unique_ptr<interfaces::Wallet> m_wallet;
     std::vector<std::unique_ptr<interfaces::Handler>> m_handlers;
     QString m_wallet_name;

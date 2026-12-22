@@ -21,8 +21,8 @@ class DesktopWindowBehaviorModel : public QObject
     Q_PROPERTY(bool minimizeOnClose READ minimizeOnClose WRITE setMinimizeOnClose NOTIFY minimizeOnCloseChanged)
 
 public:
-    explicit DesktopWindowBehaviorModel(PreferencesStore* preferences = nullptr, QObject* parent = nullptr);
-    explicit DesktopWindowBehaviorModel(bool desktop_platform, PreferencesStore* preferences = nullptr, QObject* parent = nullptr);
+    explicit DesktopWindowBehaviorModel(PreferencesStore& preferences, QObject* parent = nullptr);
+    DesktopWindowBehaviorModel(bool desktop_platform, PreferencesStore& preferences, QObject* parent = nullptr);
     ~DesktopWindowBehaviorModel() override;
 
     bool desktopPlatform() const;
@@ -59,7 +59,7 @@ private:
     void applyLoadedState(const LoadedState& state);
     void persistValue(const char* key, bool value);
 
-    PreferencesStore* m_preferences{nullptr};
+    PreferencesStore& m_preferences;
     std::shared_ptr<std::atomic<DesktopWindowBehaviorModel*>> m_alive;
     bool m_desktop_platform{false};
     bool m_show_tray_icon{true};

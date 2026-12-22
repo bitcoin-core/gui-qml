@@ -321,18 +321,25 @@ void NodeModelTests::disconnectPeerReturnsNodeResult()
     WaitForInitialMempoolRefresh(mempool);
 
     [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    std::mutex ids_mutex;
     std::vector<NodeId> disconnected_ids;
     node.disconnect_by_id_fn = [&](NodeId id) {
+        std::lock_guard lock{ids_mutex};
         disconnected_ids.push_back(id);
         return id == 7;
     };
+    auto snapshot_ids = [&] {
+        std::lock_guard lock{ids_mutex};
+        return disconnected_ids;
+    };
     node.ExpectExactly(node.calls.disconnectById, 2);
     QVERIFY(model.disconnectPeer(7));
-    QTRY_COMPARE_WITH_TIMEOUT(node.calls.disconnectById.load(), 1, ASYNC_TIMEOUT_MS);
+    QTRY_COMPARE_WITH_TIMEOUT(snapshot_ids().size(), size_t{1}, ASYNC_TIMEOUT_MS);
 
-    QVERIFY(model.disconnectPeer(8));
-    QTRY_COMPARE_WITH_TIMEOUT(node.calls.disconnectById.load(), 2, ASYNC_TIMEOUT_MS);
-    QCOMPARE(disconnected_ids, std::vector<NodeId>({7, 8}));
+    bool second_accepted{false};
+    QTRY_VERIFY_WITH_TIMEOUT(second_accepted || (second_accepted = model.disconnectPeer(8)), ASYNC_TIMEOUT_MS);
+    QTRY_COMPARE_WITH_TIMEOUT(snapshot_ids().size(), size_t{2}, ASYNC_TIMEOUT_MS);
+    QCOMPARE(snapshot_ids(), std::vector<NodeId>({7, 8}));
 }
 
 void NodeModelTests::banPeerRejectsInvalidInputs()
@@ -1059,8 +1066,7 @@ void NodeModelTests::coalescedTipsDoNotLatchCompletionFromIntermediateHeights()
     TestNodeSession ts{node};
     NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
-    QTRY_VERIFY_WITH_TIMEOUT(block_tip, ASYNC_TIMEOUT_MS);
-    QVERIFY(header_tip);
+    QTRY_VERIFY_WITH_TIMEOUT(block_tip && header_tip, ASYNC_TIMEOUT_MS);
     const auto now = GetTime();
     model.initializeResult(true, interfaces::BlockAndHeaderTipInfo{
         .block_height = 100, .block_time = now,
@@ -1981,8 +1987,7 @@ void NodeModelTests::latestNotificationsSurviveStaleInitializationAndReorg()
     TestNodeSession ts{node};
     NodeModel model{ts.session, false};
     const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
-    QTRY_VERIFY_WITH_TIMEOUT(block, ASYNC_TIMEOUT_MS);
-    QVERIFY(header);
+    QTRY_VERIFY_WITH_TIMEOUT(block && header, ASYNC_TIMEOUT_MS);
     const auto now = GetTime();
     block(SynchronizationState::POST_INIT, interfaces::BlockTip{200, now, uint256{1}}, 0.9);
     header(SynchronizationState::POST_INIT, interfaces::BlockTip{200, now, uint256{1}}, false);

@@ -6,8 +6,6 @@
 
 #include <qml/guithread.h>
 
-#include <QSettings>
-
 namespace {
 bool DefaultDesktopPlatform()
 {
@@ -19,12 +17,12 @@ bool DefaultDesktopPlatform()
 }
 } // namespace
 
-DesktopWindowBehaviorModel::DesktopWindowBehaviorModel(PreferencesStore* preferences, QObject* parent)
+DesktopWindowBehaviorModel::DesktopWindowBehaviorModel(PreferencesStore& preferences, QObject* parent)
     : DesktopWindowBehaviorModel(DefaultDesktopPlatform(), preferences, parent)
 {
 }
 
-DesktopWindowBehaviorModel::DesktopWindowBehaviorModel(bool desktop_platform, PreferencesStore* preferences, QObject* parent)
+DesktopWindowBehaviorModel::DesktopWindowBehaviorModel(bool desktop_platform, PreferencesStore& preferences, QObject* parent)
     : QObject(parent),
       m_preferences(preferences),
       m_alive(std::make_shared<std::atomic<DesktopWindowBehaviorModel*>>(this)),
@@ -46,32 +44,21 @@ DesktopWindowBehaviorModel::~DesktopWindowBehaviorModel()
 
 void DesktopWindowBehaviorModel::loadFromSettings()
 {
-    auto read_state = [](QSettings& settings) {
-        LoadedState state;
-        state.show_tray_icon = !settings.value(KEY_HIDE_TRAY_ICON, false).toBool();
+    m_preferences.post([alive = m_alive](QSettings& settings) {
+        LoadedState loaded;
+        loaded.show_tray_icon = !settings.value(KEY_HIDE_TRAY_ICON, false).toBool();
         const bool raw_minimize_to_tray = settings.value(KEY_MINIMIZE_TO_TRAY, false).toBool();
-        state.minimize_to_tray = raw_minimize_to_tray && state.show_tray_icon;
-        if (raw_minimize_to_tray && !state.show_tray_icon) {
+        loaded.minimize_to_tray = raw_minimize_to_tray && loaded.show_tray_icon;
+        if (raw_minimize_to_tray && !loaded.show_tray_icon) {
             settings.setValue(KEY_MINIMIZE_TO_TRAY, false);
         }
-        state.minimize_on_close = settings.value(KEY_MINIMIZE_ON_CLOSE, false).toBool();
-        return state;
-    };
-
-    if (m_preferences) {
-        m_preferences->post([alive = m_alive, read_state](QSettings& settings) {
-            const LoadedState loaded = read_state(settings);
-            guithread::PostToGui([alive, loaded] {
-                if (auto* self = alive->load(std::memory_order_acquire)) {
-                    self->applyLoadedState(loaded);
-                }
-            });
+        loaded.minimize_on_close = settings.value(KEY_MINIMIZE_ON_CLOSE, false).toBool();
+        guithread::PostToGui([alive, loaded] {
+            if (auto* self = alive->load(std::memory_order_acquire)) {
+                self->applyLoadedState(loaded);
+            }
         });
-        return;
-    }
-
-    QSettings settings;
-    applyLoadedState(read_state(settings));
+    });
 }
 
 void DesktopWindowBehaviorModel::applyLoadedState(const LoadedState& state)
@@ -94,14 +81,9 @@ void DesktopWindowBehaviorModel::applyLoadedState(const LoadedState& state)
 
 void DesktopWindowBehaviorModel::persistValue(const char* key, bool value)
 {
-    if (m_preferences) {
-        m_preferences->post([key, value](QSettings& settings) {
-            settings.setValue(key, value);
-        });
-        return;
-    }
-    QSettings settings;
-    settings.setValue(key, value);
+    m_preferences.post([key, value](QSettings& settings) {
+        settings.setValue(key, value);
+    });
 }
 
 bool DesktopWindowBehaviorModel::desktopPlatform() const { return m_desktop_platform; }

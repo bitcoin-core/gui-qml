@@ -28,7 +28,6 @@ WalletSession::WalletSession(execution::Executor& pool,
       m_node_session(node_session),
       m_preferences(preferences),
       m_core_strand(pool),
-      m_io_strand(pool),
       m_wallet(std::move(wallet))
 {
     if (m_wallet) {
@@ -60,14 +59,6 @@ bool WalletSession::postCore(std::function<void(interfaces::Wallet&)> work)
     });
 }
 
-bool WalletSession::postIo(std::function<void()> work)
-{
-    if (!work || m_closing.load(std::memory_order_acquire)) return false;
-    return m_io_strand.post([self = shared_from_this(), work = std::move(work)] {
-        work();
-    });
-}
-
 void WalletSession::registerHandler(std::function<std::unique_ptr<interfaces::Handler>(interfaces::Wallet&)> factory)
 {
     if (!factory || m_closing.load(std::memory_order_acquire)) return;
@@ -93,20 +84,16 @@ void WalletSession::close(bool remove_wallet, std::function<void()> on_closed)
             }
         });
         m_core_strand.close();
-        m_io_strand.close();
     }
 
     if (!on_closed) return;
 
-    auto remaining = std::make_shared<std::atomic<int>>(2);
     auto done = std::make_shared<std::function<void()>>(std::move(on_closed));
-    auto tick = [remaining, done] {
-        if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1 && *done) {
-            guithread::PostToGui([done] { (*done)(); });
-        }
-    };
-    m_core_strand.whenDrained(tick);
-    m_io_strand.whenDrained(tick);
+    m_core_strand.whenDrained([done] {
+        guithread::PostToGui([done] {
+            if (*done) (*done)();
+        });
+    });
 }
 
 interfaces::Wallet* WalletSession::unsafeWalletForCoreStrand() noexcept

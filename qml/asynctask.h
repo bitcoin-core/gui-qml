@@ -59,8 +59,6 @@ public:
     AsyncTask& operator=(const AsyncTask&) = delete;
 
     bool busy() const noexcept { return !m_stopped && ((m_running && !m_discarded) || bool(m_next)); }
-    bool stopped() const noexcept { return m_stopped; }
-    SingleFlightPolicy policy() const noexcept { return m_policy; }
 
     template <typename Work, typename Done, typename Failed = std::function<void(std::exception_ptr)>>
     bool run(Work work, Done on_done, Failed on_failed = {})

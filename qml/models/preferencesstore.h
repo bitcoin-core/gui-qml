@@ -35,8 +35,6 @@ public:
     execution::Strand& strand() noexcept { return m_strand; }
 
 private:
-    QSettings openSettings() const;
-
     execution::Strand m_strand;
     QString m_organization_name;
     QString m_application_name;

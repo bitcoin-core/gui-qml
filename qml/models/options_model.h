@@ -251,9 +251,9 @@ private:
     execution::AsyncTask m_signer_task;
     execution::AsyncTask m_datadir_task;
     struct Snapshot;
-    static Snapshot readSnapshot(interfaces::Node& node, ArgsManager& args);
+    static Snapshot readSnapshot(interfaces::Node& node, ArgsManager& args, QSettings& settings);
     void applySnapshot(Snapshot snapshot);
-    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&)> command);
+    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command);
     void setPending(bool pending);
     void setError(const QString& error);
     void persistGuiSetting(const QString& key, const QVariant& value);

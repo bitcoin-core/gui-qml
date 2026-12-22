@@ -21,11 +21,6 @@ PreferencesStore::~PreferencesStore()
     m_strand.close();
 }
 
-QSettings PreferencesStore::openSettings() const
-{
-    return QSettings{m_format, m_scope, m_organization_name, m_application_name};
-}
-
 bool PreferencesStore::post(std::function<void(QSettings&)> work)
 {
     if (!work) return false;

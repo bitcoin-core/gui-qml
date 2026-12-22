@@ -731,7 +731,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
     ChainModel chain_model{QString::fromStdString(gArgs.GetChainTypeString())};
     setupChainQSettings(&app, chain_model.networkName());
 
-    NodeSession node_session{thread_pool, *node, chain.get()};
+    NodeSession node_session{thread_pool, *node};
     PreferencesStore preferences_store{thread_pool};
 
     constexpr bool backend_ready{false};
@@ -803,7 +803,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
 
     BlockClockModel block_clock_model{block_clock_history};
 
-    DesktopWindowBehaviorModel desktop_window_behavior_model{&preferences_store};
+    DesktopWindowBehaviorModel desktop_window_behavior_model{preferences_store};
     DesktopTrayIconController desktop_tray_icon_controller;
 
     qGuiApp->setQuitOnLastWindowClosed(false);
