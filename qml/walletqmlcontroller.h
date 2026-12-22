@@ -156,9 +156,9 @@ private:
         Create,
     };
 
-    void handleLoadWallet(std::unique_ptr<interfaces::Wallet> wallet);
+    void handleLoadWallet(std::shared_ptr<WalletSession> session);
     void consumeWalletNotifications();
-    WalletQmlModel* addOrSelectWalletModel(std::unique_ptr<interfaces::Wallet> wallet);
+    WalletQmlModel* addOrSelectWalletModel(std::shared_ptr<WalletSession> session);
     void registerWalletModel(WalletQmlModel* wallet_model);
     void removeWalletModel(WalletQmlModel* wallet_model, bool remove = false);
     void retireWallet(WalletQmlModel* wallet_model, bool remove);
@@ -173,13 +173,10 @@ private:
     void startWalletImport(const QString& path);
     void startWalletLoad(const QString& path, const QString& wallet_format = QString());
     void startWalletMigration(const QString& path, SecureString passphrase);
-    QString resolveManagedWalletReference(const QString& path, QString* wallet_format = nullptr) const;
-    QString inferWalletLoadTarget(const QString& normalized_path) const;
     QString inferRestoreWalletName(const QString& normalized_path) const;
     QString walletDisplayNameKey(const QString& path) const;
     void applyWalletDisplayName(WalletQmlModel* wallet_model) const;
     bool walletNameExists(const QString& name) const;
-    QString describeImportedWalletKeyScheme(interfaces::Wallet& wallet) const;
     QString walletLocationPath(const WalletQmlModel* wallet) const;
     void setWalletCreateError(const QString& error);
     void setWalletLoadInProgress(bool in_progress);
@@ -196,10 +193,13 @@ private:
     void setWalletLocationOpenError(const QString& error);
 
     bool m_initialized{false};
+    bool m_initializing{false};
     bool m_shutting_down{false};
     bool m_controller_drained{false};
     bool m_notifications_drained{false};
     bool m_shutdown_complete{false};
+    QString m_wallet_dir;
+    QStringList m_known_wallet_names;
     QSet<WalletQmlModel*> m_retiring_wallets;
     QSet<QString> m_retiring_wallet_names;
     NodeSession& m_session;
