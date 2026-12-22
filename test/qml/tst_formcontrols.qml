@@ -138,6 +138,18 @@ TestCase {
     }
 
     Component {
+        id: boundSegmentedPickerComponent
+
+        SegmentedPicker {
+            property var labels: ["Light", "Dark"]
+            property int selection: 1
+            width: 260
+            model: labels
+            currentIndex: selection
+        }
+    }
+
+    Component {
         id: optionButtonComponent
 
         OptionButton {
@@ -478,6 +490,30 @@ TestCase {
             Theme.paletteId = palette
             Theme.textScale = scale
         }
+    }
+
+    function test_segmentedPickerKeepsSelectionWhenOptionsAreRetranslated() {
+        const picker = createTemporaryObject(boundSegmentedPickerComponent, host)
+        verify(picker !== null)
+        tryCompare(picker, "count", 2)
+        const light = picker.itemAt(0)
+        const dark = picker.itemAt(1)
+        compare(picker.currentIndex, 1)
+        verify(dark.checked)
+
+        picker.labels = ["Claro", "Oscuro"]
+        compare(picker.currentIndex, 1)
+        compare(picker.currentText, "Oscuro")
+        compare(picker.itemAt(0), light)
+        compare(light.text, "Claro")
+        verify(!light.checked)
+        verify(dark.checked)
+
+        picker.selection = 0
+        picker.labels = ["Light", "Dark"]
+        compare(picker.currentIndex, 0)
+        verify(light.checked)
+        verify(!dark.checked)
     }
 
     function test_switchRowFlipsOnceFromRowOrSwitch() {

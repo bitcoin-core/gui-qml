@@ -25,6 +25,7 @@
 #include <QFont>
 #include <QSet>
 #include <QString>
+#include <QHash>
 #include <QStringList>
 #include <QVariantMap>
 #include <QVariantList>
@@ -77,7 +78,7 @@ class OptionsQmlModel : public QObject
     Q_PROPERTY(QVariantMap coreSettingStatuses READ coreSettingStatuses NOTIFY coreSettingStatusesChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
     Q_PROPERTY(QString languageSummary READ languageSummary NOTIFY languageChanged)
-    Q_PROPERTY(QStringList availableLanguages READ availableLanguages CONSTANT)
+    Q_PROPERTY(QStringList availableLanguages READ availableLanguages NOTIFY availableLanguagesChanged)
     Q_PROPERTY(int displayUnit READ displayUnit WRITE setDisplayUnit NOTIFY displayUnitChanged)
     Q_PROPERTY(QString displayUnitLabel READ displayUnitLabel NOTIFY displayUnitChanged)
     Q_PROPERTY(QString thirdPartyTransactionUrls READ thirdPartyTransactionUrls WRITE setThirdPartyTransactionUrls NOTIFY thirdPartyTransactionUrlsChanged)
@@ -171,6 +172,8 @@ public:
     QString languageSummary() const;
     QStringList availableLanguages() const { return m_available_languages; }
     Q_INVOKABLE QString languageLabel(const QString& locale_tag) const;
+    //! Empty for a fully translated language, otherwise how partial it is.
+    Q_INVOKABLE QString languageCoverageNote(const QString& locale_tag) const;
     int displayUnit() const { return m_display_unit; }
     void setDisplayUnit(int new_display_unit);
     QString displayUnitLabel() const;
@@ -221,6 +224,7 @@ Q_SIGNALS:
     void restartRequiredChanged();
     void coreSettingStatusesChanged();
     void languageChanged();
+    void availableLanguagesChanged();
     void displayUnitChanged(int new_display_unit);
     void thirdPartyTransactionUrlsChanged();
     void moneyFontChoiceChanged();
@@ -292,6 +296,7 @@ private:
     QString m_initial_external_signer_path;
     QString m_language;
     QStringList m_available_languages;
+    QHash<QString, int> m_translation_coverage;
     int m_display_unit{0};
     QString m_third_party_transaction_urls;
     QString m_money_font_choice;
@@ -308,6 +313,7 @@ private:
     void emitDirtySignals(const DirtySnapshot& before);
     void applyRuntimeCoreChange(const QmlCoreSettings::Change& change, const DirtySnapshot& before);
     void buildAvailableLanguages();
+    bool listLanguage(const QString& locale_tag);
 };
 
 #endif // BITCOIN_QML_MODELS_OPTIONS_MODEL_H

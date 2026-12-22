@@ -148,6 +148,7 @@ TestCase {
         optionsModel.externalSignerPath = ""
         optionsModel.walletSettingsDirty = false
         optionsModel.displayUnit = 0
+        optionsModel.language = ""
         optionsModel.moneyFontChoice = "embedded"
         optionsModel.maxMempoolSizeMB = 300
         optionsModel.storageSettingsDirty = false
@@ -1107,6 +1108,32 @@ TestCase {
         designSystemRow.clicked()
         tryCompare(view.pageContainer, "depth", 2)
         verify(findChild(view, "displayDesignSystemPage") !== null)
+    }
+
+    function test_languageRowsDescribeCoverageAndSelection() {
+        const view = createTemporaryObject(settingsViewComponent, settingsWindow.contentItem)
+        verify(view !== null)
+        view.selectSection("display")
+        findChild(view, "displayLanguageRow").clicked()
+        tryCompare(view.pageContainer, "depth", 2)
+        const page = view.pageContainer.currentItem
+        compare(page.objectName, "settingsLanguagePage")
+
+        const systemRow = findChild(page, "language_")
+        const spanishRow = findChild(page, "language_es")
+        const germanRow = findChild(page, "language_de")
+        verify(systemRow !== null)
+        verify(spanishRow !== null)
+        verify(germanRow !== null)
+        compare(systemRow.description, "")
+        compare(systemRow.Accessible.description, "Selected")
+        compare(spanishRow.description, "Partially translated (34%)")
+        compare(spanishRow.Accessible.description, "Partially translated (34%)")
+        compare(germanRow.Accessible.description, "")
+
+        optionsModel.language = "es"
+        compare(systemRow.Accessible.description, "")
+        compare(spanishRow.Accessible.description, "Partially translated (34%), Selected")
     }
 
     function test_mempoolPageUsesStandardFormRows() {
