@@ -3936,7 +3936,7 @@ Que los usuarios ejecuten nodos es lo que hace que bitcoin sea tan resistente y 
         <location filename="../models/options_model.cpp" line="769"/>
         <source>Partially translated (%1%)</source>
         <extracomment>Shown under a language in the language picker. %1 is the share of translated text.</extracomment>
-        <translation type="unfinished"></translation>
+        <translation type="unfinished">Traducción parcial (%1 %)</translation>
     </message>
     <message>
         <location filename="../core_settings.cpp" line="539"/>
@@ -6995,7 +6995,7 @@ Results without keys can be queried with an integer in brackets.
     <message>
         <location filename="../pages/settings/SettingsLanguage.qml" line="66"/>
         <source>Selected</source>
-        <translation type="unfinished"></translation>
+        <translation type="unfinished">Seleccionado</translation>
     </message>
     <message>
         <location filename="../pages/settings/SettingsLanguage.qml" line="88"/>
