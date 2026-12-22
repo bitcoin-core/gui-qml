@@ -1184,11 +1184,10 @@ void WalletQmlController::initialize()
     const QString wallet_dir = QString::fromStdString(node.walletLoader().getWalletDir());
     if (!wallet_dir.isEmpty()) {
         m_backup_file_guard->wallet_files = [wallet_dir]() {
-            std::vector<std::string> files;
+            std::vector<QString> files;
             QDirIterator it(wallet_dir, {QStringLiteral("wallet.dat")}, QDir::Files, QDirIterator::Subdirectories);
             while (it.hasNext()) {
-                const auto bytes = it.next().toUtf8();
-                files.emplace_back(bytes.constData(), static_cast<size_t>(bytes.size()));
+                files.push_back(it.next());
             }
             return files;
         };

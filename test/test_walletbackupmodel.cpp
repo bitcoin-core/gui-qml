@@ -102,7 +102,7 @@ private Q_SLOTS:
         QVERIFY(WriteBytes(live_db, "live-wallet-db"));
 
         auto guard = std::make_shared<backup::FileGuard>();
-        guard->wallet_files = [live_db] { return std::vector<std::string>{live_db.toStdString()}; };
+        guard->wallet_files = [live_db] { return std::vector<QString>{live_db}; };
 
         ManualExecutor executor;
         auto fake = std::make_unique<FakeBackupWallet>();

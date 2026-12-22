@@ -28,9 +28,7 @@ WalletBackupModel::~WalletBackupModel()
 
 QString WalletBackupModel::pendingOverwritePath() const
 {
-    if (!m_pending_proposal) return {};
-    return QString::fromUtf8(m_pending_proposal->path.data(),
-                             static_cast<qsizetype>(m_pending_proposal->path.size()));
+    return m_pending_proposal ? m_pending_proposal->path : QString{};
 }
 
 void WalletBackupModel::setFileGuard(std::shared_ptr<backup::FileGuard> file_guard)
@@ -62,8 +60,6 @@ QString WalletBackupModel::errorMessageFor(backup::Error error)
     case backup::Error::Staging:
     case backup::Error::CoreBackup:
     case backup::Error::Install:
-    case backup::Error::Unknown:
-    case backup::Error::Transport:
         return tr("Wallet backup failed.");
     }
     return tr("Wallet backup failed.");
@@ -96,17 +92,16 @@ bool WalletBackupModel::backupWallet(const QString& path)
 
     auto session = m_session;
     auto guard = m_file_guard;
-    const auto raw_bytes = trimmed.toUtf8();
-    const std::string raw_path(raw_bytes.constData(), static_cast<size_t>(raw_bytes.size()));
 
-    return m_backup_task->run([session, guard, raw_path]() -> BackupOutcome {
+    return m_backup_task->run([session, guard, trimmed]() -> BackupOutcome {
         BackupOutcome out;
         auto* wallet = session->unsafeWalletForCoreStrand();
         if (!wallet) {
-            out.error = backup::Error::Unknown;
+            out.error = backup::Error::CoreBackup;
             return out;
         }
-        auto proposal = backup::Screen(backup::Inspect(raw_path, wallet->getWalletName()), *guard);
+        auto proposal = backup::Screen(
+            backup::Inspect(trimmed, QString::fromStdString(wallet->getWalletName())), *guard);
         if (proposal.error != backup::Error::None) {
             out.error = proposal.error;
             return out;
@@ -118,12 +113,10 @@ bool WalletBackupModel::backupWallet(const QString& path)
             out.proposal = std::move(proposal);
             return out;
         }
-        const bool approved = proposal.exists || proposal.renamed;
-        const auto result = backup::Write(
-            proposal, approved,
+        out.error = backup::Write(
+            proposal, /*overwrite_approved=*/proposal.exists,
             [wallet](const std::string& staged_path) { return wallet->backupWallet(staged_path); },
             *guard);
-        out.error = result.error;
         return out;
     }, [this](BackupOutcome out) {
         if (out.needs_confirmation) {
@@ -153,12 +146,11 @@ bool WalletBackupModel::confirmOverwrite()
 
     const bool accepted = m_backup_task->run([session, guard, proposal]() -> backup::Error {
         auto* wallet = session->unsafeWalletForCoreStrand();
-        if (!wallet) return backup::Error::Unknown;
-        const auto result = backup::Write(
-            proposal, /*destination_approved=*/true,
+        if (!wallet) return backup::Error::CoreBackup;
+        return backup::Write(
+            proposal, /*overwrite_approved=*/true,
             [wallet](const std::string& staged_path) { return wallet->backupWallet(staged_path); },
             *guard);
-        return result.error;
     }, [this](backup::Error error) {
         const QString err = errorMessageFor(error);
         setError(err);
