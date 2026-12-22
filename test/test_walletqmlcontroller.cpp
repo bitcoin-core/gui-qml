@@ -33,9 +33,12 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <atomic>
-#include <unistd.h>
 #include <mutex>
 #include <stdexcept>
+
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
 
 #ifndef BITCOINQML_NO_TEST_MAIN
 const TranslateFn G_TRANSLATION_FUN{nullptr};
@@ -1003,7 +1006,11 @@ void WalletQmlControllerTests::createWatchOnlyCleansUpWhenImportThrows()
 
 void WalletQmlControllerTests::createWatchOnlyReportsFilesItCouldntDelete()
 {
+#ifdef Q_OS_UNIX
     if (geteuid() == 0) QSKIP("Root can delete files from a read-only directory.");
+#else
+    QSKIP("The fixture needs POSIX directory permissions to keep files from being deleted.");
+#endif
     QTemporaryDir wallet_dir;
     QVERIFY(wallet_dir.isValid());
     ArgsManager args;
