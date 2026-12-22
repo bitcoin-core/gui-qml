@@ -48,6 +48,7 @@ public:
     bool isSet() const { return m_isSet; }
 
     Q_INVOKABLE void format();
+    Q_INVOKABLE qint64 parseDisplayToSatoshi(const QString& text) const;
 
     static QString satsToBtcString(qint64 sat);
 

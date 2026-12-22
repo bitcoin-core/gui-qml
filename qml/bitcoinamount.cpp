@@ -4,11 +4,13 @@
 
 #include <qml/bitcoinamount.h>
 
+#include <qml/amountparse.h>
 #include <qml/bitcoinunits.h>
 
 #include <cassert>
 #include <limits>
 
+#include <QLocale>
 #include <QRegularExpression>
 #include <QStringList>
 
@@ -55,6 +57,10 @@ BitcoinAmount::BitcoinAmount(QObject* parent)
 QString BitcoinAmount::sanitize(const QString &text) const
 {
     QString result = text;
+    const QString decimal_point = QLocale().decimalPoint();
+    if (decimal_point.size() == 1 && decimal_point.at(0) != QLatin1Char('.')) {
+        result.replace(decimal_point.at(0), QLatin1Char('.'));
+    }
 
     // Remove any invalid characters
     result.remove(QRegularExpression("[^0-9.]"));
@@ -201,10 +207,35 @@ qint64 BitcoinAmount::displayToSats(const QString& sanitized) const
     return whole * factor + frac;
 }
 
+qint64 BitcoinAmount::parseDisplayToSatoshi(const QString& text) const
+{
+    const QString decimal_point = QLocale().decimalPoint();
+    const QChar separator = decimal_point.isEmpty() ? QLatin1Char('.') : decimal_point.at(0);
+    const auto parsed = amountinput::Parse(text, UnitDecimals(m_unit), separator);
+    switch (parsed.state) {
+    case amountinput::State::Empty:
+        return 0;
+    case amountinput::State::Valid:
+        return parsed.satoshi;
+    case amountinput::State::Incomplete:
+    case amountinput::State::Invalid:
+        return -1;
+    }
+    return -1;
+}
+
 void BitcoinAmount::fromDisplay(const QString& text)
 {
     if (text.trimmed().isEmpty()) {
         clear();
+        return;
+    }
+
+    const QString decimal_point = QLocale().decimalPoint();
+    const QChar separator = decimal_point.isEmpty() ? QLatin1Char('.') : decimal_point.at(0);
+    const auto parsed = amountinput::Parse(text, UnitDecimals(m_unit), separator);
+    if (parsed.state == amountinput::State::Valid) {
+        setSatoshi(parsed.satoshi);
         return;
     }
 

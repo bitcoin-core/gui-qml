@@ -101,16 +101,7 @@ Pane {
     Component.onCompleted: resetFields()
 
     function amountInSatoshis(text) {
-        if (text === "") return 0
-        if (!/^\d*(\.\d*)?$/.test(text) || text === ".") return -1
-        const decimals = amountUnit === BitcoinAmount.SAT ? 0
-            : amountUnit === BitcoinAmount.MilliBTC ? 5 : amountUnit === BitcoinAmount.MicroBTC ? 2 : 8
-        const parts = text.split(".")
-        const fraction = parts.length > 1 ? parts[1] : ""
-        if (fraction.length > decimals) return -1
-        // Build the integer directly to avoid rounding a decimal BTC amount.
-        const sats = Number((parts[0] || "0") + fraction.padEnd(decimals, "0"))
-        return Number.isSafeInteger(sats) && sats <= 2100000000000000 ? sats : -1
+        return displayAmount.parseDisplayToSatoshi(text)
     }
     function saveField(name, field) {
         if (!request || saved || !field.modified) return true
@@ -538,7 +529,7 @@ Pane {
                         fieldTextStyle: Theme.text.monoDescription
                         inputMethodHints: Qt.ImhFormattedNumbersOnly
                         maximumLength: 32
-                        validator: RegularExpressionValidator { regularExpression: /^0*\d{0,16}(\.\d{0,8})?$/ }
+                        validator: RegularExpressionValidator { regularExpression: /^0*\d{0,16}([.,]\d{0,8})?$/ }
                         onTextChanged: if (root.amountInSatoshis(text) >= 0) root.amountErrorText = ""
                         onEditingFinished: if (!root.saved) root.saveField("amount", this)
                         unitControl: AmountUnitButton {

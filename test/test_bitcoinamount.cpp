@@ -22,6 +22,7 @@ private Q_SLOTS:
     void display_flow_sat();
     void displayWithUnit_formatsAmountAndUnit();
     void localizedDisplayWithUnit_usesLocaleAndKeepsCanonicalDisplay();
+    void decimalCommaParsesExactSatoshis();
     void flipUnit_changesLabelAndDisplaySignal();
 };
 
@@ -125,6 +126,24 @@ void BitcoinAmountTests::localizedDisplayWithUnit_usesLocaleAndKeepsCanonicalDis
     QCOMPARE(amount.localizedDisplayWithUnit(), QStringLiteral("123.456.789 sats"));
     QCOMPARE(amount.localizedDisplay(), QStringLiteral("123.456.789"));
     QCOMPARE(amount.displayWithUnit(), QStringLiteral("123456789 sats"));
+}
+
+void BitcoinAmountTests::decimalCommaParsesExactSatoshis()
+{
+    const QLocale previous;
+    const auto restore_locale = qScopeGuard([previous] { QLocale::setDefault(previous); });
+    QLocale::setDefault(QLocale{"de_DE"});
+
+    BitcoinAmount amount;
+    amount.setUnit(BitcoinAmount::Unit::BTC);
+    QCOMPARE(amount.parseDisplayToSatoshi(QStringLiteral("0,02")), qint64{2'000'000});
+    QCOMPARE(amount.parseDisplayToSatoshi(QStringLiteral("0.02")), qint64{2'000'000});
+    QCOMPARE(amount.parseDisplayToSatoshi(QStringLiteral("0,")), qint64{-1});
+    amount.fromDisplay(QStringLiteral("0,02"));
+    QCOMPARE(amount.satoshi(), qint64{2'000'000});
+
+    amount.setUnit(BitcoinAmount::Unit::SAT);
+    QCOMPARE(amount.parseDisplayToSatoshi(QStringLiteral("0,02")), qint64{-1});
 }
 
 void BitcoinAmountTests::flipUnit_changesLabelAndDisplaySignal()
