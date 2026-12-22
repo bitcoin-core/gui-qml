@@ -23,6 +23,8 @@ Pane {
     property string amountErrorText: ""
     property string actionErrorText: ""
     property string addressErrorText: ""
+    property bool pendingCreate: false
+    property string pendingUpdateId: ""
     readonly property string errorText: amountErrorText || actionErrorText || addressErrorText
     onAmountUnitChanged: {
         if (amountInput && amountInSatoshis(amountInput.text) >= 0) amountErrorText = ""
@@ -129,13 +131,16 @@ Pane {
             const amount = paymentReceived ? request.amount.satoshi : amountInSatoshis(amountInput.text)
             if (amount < 0) { amountErrorText = qsTr("Enter a valid amount."); return false }
             amountErrorText = ""
+            pendingUpdateId = request.id
             if (!wallet.updatePaymentRequest(request.id, amount,
                 paymentReceived ? request.label : labelInput.text,
                 paymentReceived ? request.message : messageInput.text, noteInput.text)) {
-                actionErrorText = qsTr("The changes could not be saved. Please try again.")
+                if (pendingUpdateId !== "") {
+                    pendingUpdateId = ""
+                    actionErrorText = qsTr("The changes could not be saved. Please try again.")
+                }
                 return false
             }
-            resetFields()
             return true
         }
         return saveField("amount", amountInput) && saveField("label", labelInput)
@@ -152,8 +157,13 @@ Pane {
     function createRequest() {
         if (!wallet || !request || saved || !saveFields()) return
         actionErrorText = ""
-        if (wallet.commitReceivingPaymentRequest()) created(request.id)
-        else actionErrorText = qsTr("The payment request could not be created. Please try again.")
+        pendingCreate = true
+        if (!wallet.commitReceivingPaymentRequest()) {
+            if (pendingCreate) {
+                pendingCreate = false
+                actionErrorText = qsTr("The payment request could not be created. Please try again.")
+            }
+        }
     }
     function copyRequest() {
         if (!sharing || !request.qrPayload) return
@@ -245,6 +255,21 @@ Pane {
         id: receivedAmount
         satoshi: root.request ? root.request.receivedAmountSatoshi : 0
         unit: optionsModel.displayUnit
+    }
+    Connections {
+        target: root.wallet
+        function onPaymentRequestCommitted(success, requestId, needsUnlock, error) {
+            if (!root.pendingCreate) return
+            root.pendingCreate = false
+            if (success) root.created(requestId)
+            else root.actionErrorText = error || qsTr("The payment request could not be created. Please try again.")
+        }
+        function onPaymentRequestUpdated(requestId, success) {
+            if (root.pendingUpdateId === "" || root.pendingUpdateId !== requestId) return
+            root.pendingUpdateId = ""
+            if (success) root.resetFields()
+            else root.actionErrorText = qsTr("The changes could not be saved. Please try again.")
+        }
     }
     Connections {
         target: root.request

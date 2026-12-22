@@ -14,6 +14,7 @@ AlertPopup {
 
     property var wallet: null
     property string requestId: ""
+    property string pendingDeleteId: ""
 
     signal deleted(string requestId)
 
@@ -25,12 +26,25 @@ AlertPopup {
 
     function deleteRequest() {
         const id = requestId
+        pendingDeleteId = id
         if (!wallet || !wallet.removeReceiveRequest(id)) {
-            failurePopup.open()
+            if (pendingDeleteId !== "") {
+                pendingDeleteId = ""
+                failurePopup.open()
+            }
             return false
         }
-        deleted(id)
         return true
+    }
+
+    Connections {
+        target: root.wallet
+        function onPaymentRequestRemoved(requestId, success) {
+            if (root.pendingDeleteId === "" || root.pendingDeleteId !== requestId) return
+            root.pendingDeleteId = ""
+            if (success) root.deleted(requestId)
+            else failurePopup.open()
+        }
     }
 
     title: qsTr("Delete payment request?")

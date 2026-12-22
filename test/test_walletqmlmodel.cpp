@@ -594,7 +594,68 @@ WalletModelHarness<FakePasswordWallet> MakePasswordWalletModel(
     auto wallet = std::make_unique<FakePasswordWallet>();
     if (configure) configure(*wallet);
     FakePasswordWallet* const wallet_view{wallet.get()};
-    return {wallet_view, std::unique_ptr<WalletQmlModel, DrainWalletModel>{new WalletQmlModel(std::move(wallet), node)}};
+    std::unique_ptr<WalletQmlModel, DrainWalletModel> model{new WalletQmlModel(std::move(wallet), node)};
+    [[maybe_unused]] const bool ready = QTest::qWaitFor([&] { return !model->receiveRequestReconciliationPending(); }, 5000);
+    return {wallet_view, std::move(model)};
+}
+
+bool EnsureReceivingAddressAndWait(WalletQmlModel& model, bool next = false, const QString& type = {})
+{
+    QSignalSpy spy{&model, &WalletQmlModel::receivingAddressFinished};
+    if (!model.ensureReceivingAddress(next, type)) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(0).toBool();
+}
+
+bool CommitPaymentRequestAndWait(WalletQmlModel& model)
+{
+    QSignalSpy spy{&model, &WalletQmlModel::paymentRequestCommitted};
+    if (!model.commitPaymentRequest()) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(0).toBool();
+}
+
+bool CommitPaymentRequestWithPassphraseAndWait(WalletQmlModel& model, const QString& passphrase)
+{
+    QSignalSpy spy{&model, &WalletQmlModel::paymentRequestCommitted};
+    if (!model.commitPaymentRequestWithPassphrase(passphrase)) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(0).toBool();
+}
+
+bool CommitReceivingPaymentRequestAndWait(WalletQmlModel& model)
+{
+    QSignalSpy spy{&model, &WalletQmlModel::paymentRequestCommitted};
+    if (!model.commitReceivingPaymentRequest()) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(0).toBool();
+}
+
+bool UpdatePaymentRequestAndWait(WalletQmlModel& model, const QString& id, qint64 amount,
+                                 const QString& label, const QString& message, const QString& note)
+{
+    QSignalSpy spy{&model, &WalletQmlModel::paymentRequestUpdated};
+    if (!model.updatePaymentRequest(id, amount, label, message, note)) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(1).toBool();
+}
+
+bool RemoveReceiveRequestAndWait(WalletQmlModel& model, const QString& id)
+{
+    QSignalSpy spy{&model, &WalletQmlModel::paymentRequestRemoved};
+    if (!model.removeReceiveRequest(id)) return false;
+    if (spy.empty() && !spy.wait(5000)) return false;
+    return !spy.empty() && spy.last().at(1).toBool();
+}
+
+void DrainWalletCoreStrand(WalletQmlModel& model)
+{
+    auto session = model.walletSession();
+    if (!session) return;
+    std::atomic_bool done{false};
+    session->postCore([&done](interfaces::Wallet&) { done.store(true, std::memory_order_release); });
+    [[maybe_unused]] const bool drained = QTest::qWaitFor([&] { return done.load(std::memory_order_acquire); }, 5000);
+    QCoreApplication::processEvents();
 }
 
 // Include the input and output metadata consumed by the activity models,
@@ -979,15 +1040,15 @@ void WalletQmlModelTests::receivingAddressIsStableUntilRotatedOrPaid()
         node.SetPersistentSetting(key, value);
     };
     auto [wallet, model] = MakePasswordWalletModel(&node);
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->new_destination_types.back(), OutputType::BECH32M);
     const auto address = model->receivingAddress()->address();
     QVERIFY(!address.isEmpty());
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 1);
-    QVERIFY(model->ensureReceivingAddress(true));
+    QVERIFY(EnsureReceivingAddressAndWait(*model, true));
     QCOMPARE(wallet->get_new_destination_calls, 2);
-    QVERIFY(model->ensureReceivingAddress(false, "bech32"));
+    QVERIFY(EnsureReceivingAddressAndWait(*model, false, "bech32"));
     QCOMPARE(wallet->new_destination_types.back(), OutputType::BECH32);
     QCOMPARE(model->defaultReceiveAddressType(), QString("bech32"));
 
@@ -996,10 +1057,10 @@ void WalletQmlModelTests::receivingAddressIsStableUntilRotatedOrPaid()
     const auto payment = MakeIncomingPayment(incoming, {true});
     wallet->setWalletTxsFn([payment] { return std::set<interfaces::WalletTx>{payment}; });
     model->currentPaymentRequest()->setLabel("Too late");
-    QVERIFY(!model->commitReceivingPaymentRequest());
+    QVERIFY(!CommitReceivingPaymentRequestAndWait(*model));
     QVERIFY(model->receivingAddress()->paymentReceived());
     QCOMPARE(model->receiveRequests()->count(), 0);
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 4);
     QCOMPARE(wallet->set_address_receive_request_calls, 0);
     settings.remove("receiveAddressTypes/fake-wallet");
@@ -1018,7 +1079,7 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     QSettings settings;
     settings.remove("receiveAddressTypes/fake-wallet");
     auto [wallet, model] = MakePasswordWalletModel();
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     const auto address = model->receivingAddress()->address();
     QCOMPARE(model->receiveRequests()->count(), 0);
     QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
@@ -1027,16 +1088,16 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     auto [restored_wallet, restored_model] = MakePasswordWalletModel();
     restored_wallet->get_address_result = true;
     QTest::qWait(50);
-    QVERIFY(restored_model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*restored_model));
     QCOMPARE(restored_model->receivingAddress()->address(), address);
     QCOMPARE(restored_wallet->get_new_destination_calls, 0);
     model->currentPaymentRequest()->setNoteSelf(note);
     wallet->set_address_receive_request_result = false;
-    QVERIFY(!model->commitReceivingPaymentRequest());
+    QVERIFY(!CommitReceivingPaymentRequestAndWait(*model));
     QCOMPARE(model->receivingAddress()->address(), address);
     QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
     wallet->set_address_receive_request_result = true;
-    QVERIFY(model->commitReceivingPaymentRequest());
+    QVERIFY(CommitReceivingPaymentRequestAndWait(*model));
     QCOMPARE(model->currentPaymentRequest()->address(), address);
     QCOMPARE(wallet->get_new_destination_calls, 1);
     QCOMPARE(model->receiveRequests()->count(), 1);
@@ -1044,11 +1105,11 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     QCOMPARE(model->currentPaymentRequest()->label(), QString{});
     QCOMPARE(model->currentPaymentRequest()->message(), QString{});
     QCOMPARE(model->currentPaymentRequest()->noteSelf(), note);
-    QVERIFY(!model->commitReceivingPaymentRequest());
+    QVERIFY(!CommitReceivingPaymentRequestAndWait(*model));
     QVERIFY(model->receivingAddress()->address().isEmpty());
     QTRY_VERIFY((settings.sync(), !settings.contains("receiveAddressTypes/fake-wallet/address")));
     model->currentPaymentRequest()->clear();
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 2);
     settings.remove("receiveAddressTypes/fake-wallet");
 }
@@ -1943,7 +2004,7 @@ void WalletQmlModelTests::commitPaymentRequestUsesSelectedAddressType()
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("typed receive"));
     model->currentPaymentRequest()->setAddressType(QStringLiteral("bech32m"));
 
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->get_new_destination_calls, 1);
     QCOMPARE(wallet->new_destination_types.size(), size_t{1});
     QCOMPARE(wallet->new_destination_types.front(), OutputType::BECH32M);
@@ -1957,25 +2018,25 @@ void WalletQmlModelTests::updateChangesUnpaidPaymentRequestAmount()
 
     model->currentPaymentRequest()->setLabel(QStringLiteral("first"));
     model->currentPaymentRequest()->amount()->setSatoshi(1000);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString request_id{model->currentPaymentRequest()->id()};
     QVERIFY(!request_id.isEmpty());
 
     // Unpaid public fields can change without generating another address.
     model->currentPaymentRequest()->amount()->setSatoshi(999999);
     model->currentPaymentRequest()->setLabel(QStringLiteral("second"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
 
     const auto entry = model->receiveRequests()->entryById(request_id);
     QVERIFY(entry.has_value());
     QCOMPARE(entry->recipient.amount, CAmount{999999});
     QCOMPARE(QString::fromStdString(entry->recipient.label), QStringLiteral("second"));
     QCOMPARE(model->currentPaymentRequest()->amount()->satoshi(), qint64{999999});
-    QVERIFY(model->updatePaymentRequest(request_id, 0, "", "", ""));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, request_id, 0, "", "", ""));
     QCOMPARE(model->receiveRequests()->entryById(request_id)->recipient.amount, CAmount{0});
     QCOMPARE(model->receiveRequests()->entryById(request_id)->recipient.label, std::string{});
-    QVERIFY(model->updatePaymentRequest(request_id, 0, "  ", "\t", "\n"));
-    QVERIFY(model->updatePaymentRequest(request_id, 0, "", "", "Private reminder"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, request_id, 0, "  ", "\t", "\n"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, request_id, 0, "", "", "Private reminder"));
     QCOMPARE(model->receiveRequests()->entryById(request_id)->recipient.noteSelf, std::string("Private reminder"));
 }
 
@@ -1990,7 +2051,7 @@ void WalletQmlModelTests::emptyPaymentRequestCanRemoveSavedPrivateNote()
 {
     QFETCH(bool, paid);
     auto [wallet, model] = MakePasswordWalletModel();
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const auto* request = model->currentPaymentRequest();
     const QString id = request->id();
     const QString address = request->address();
@@ -2006,10 +2067,11 @@ void WalletQmlModelTests::emptyPaymentRequestCanRemoveSavedPrivateNote()
         QTRY_VERIFY(wallet->hasTransactionChanged());
         wallet->notifyTransactionChanged(payment.tx->GetHash(), CT_UPDATED);
         QTRY_VERIFY(model->detailPaymentRequest()->paymentReceived());
+        QTRY_VERIFY(!model->receiveRequestReconciliationPending());
     }
-    QVERIFY(model->updatePaymentRequest(id, 0, "", "", "Private note"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 0, "", "", "Private note"));
     QCOMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Private note"));
-    QVERIFY(model->updatePaymentRequest(id, 0, "", "", ""));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 0, "", "", ""));
     QCOMPARE(model->detailPaymentRequest()->noteSelf(), QString{});
     QCOMPARE(model->detailPaymentRequest()->address(), address);
     QCOMPARE(model->detailPaymentRequest()->created(), created);
@@ -2036,7 +2098,7 @@ void WalletQmlModelTests::paymentArrivalLocksRequestAndPreservesNote()
     request->setLabel("Original");
     request->setMessage("Public message");
     request->amount()->setSatoshi(10000);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString id = request->id();
     const QString address = request->address();
     QVERIFY(model->loadPaymentRequestDetail(id));
@@ -2052,6 +2114,7 @@ void WalletQmlModelTests::paymentArrivalLocksRequestAndPreservesNote()
     wallet->notifyTransactionChanged(payment.tx->GetHash(), CT_UPDATED);
     QVERIFY(!model->updatePaymentRequest(id, 20000, "Changed", "Changed", ""));
     QTRY_VERIFY(model->detailPaymentRequest()->paymentReceived());
+    QTRY_VERIFY(!model->receiveRequestReconciliationPending());
     QCOMPARE(model->detailPaymentRequest()->receivedAmountSatoshi(), qint64{1});
     QVERIFY(model->detailPaymentRequest()->qrPayload().isEmpty());
     QVERIFY(model->transactionActivityModel()->paymentRequestUri(id).isEmpty());
@@ -2060,12 +2123,12 @@ void WalletQmlModelTests::paymentArrivalLocksRequestAndPreservesNote()
     QCOMPARE(entry->recipient.amount, CAmount{10000});
     QCOMPARE(entry->recipient.label, std::string{"Original"});
     QCOMPARE(entry->recipient.message, std::string{"Public message"});
-    QVERIFY(model->updatePaymentRequest(id, 10000, "Original", "Public message", "Private receipt"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 10000, "Original", "Public message", "Private receipt"));
     QCOMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Private receipt"));
     QCOMPARE(model->detailPaymentRequest()->address(), address);
     wallet->get_address_result = true;
     QVERIFY(model->setAddressLabel(address, "Updated private receipt"));
-    QCOMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Updated private receipt"));
+    QTRY_COMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Updated private receipt"));
     QCOMPARE(model->detailPaymentRequest()->label(), QStringLiteral("Original"));
     QCOMPARE(model->detailPaymentRequest()->message(), QStringLiteral("Public message"));
     QVERIFY(model->detailPaymentRequest()->qrPayload().isEmpty());
@@ -2085,7 +2148,7 @@ void WalletQmlModelTests::paymentRequestTracksActualReceivedAmount()
     auto [wallet, model] = MakePasswordWalletModel();
     auto* request = model->currentPaymentRequest();
     request->amount()->setSatoshi(10000);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString id = request->id();
     const auto script = GetScriptForDestination(request->destination());
 
@@ -2157,7 +2220,7 @@ void WalletQmlModelTests::paymentRequestTracksActualReceivedAmount()
 void WalletQmlModelTests::replacementNotificationRechecksReceiverOriginal()
 {
     auto [wallet, model] = MakePasswordWalletModel();
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString id = model->currentPaymentRequest()->id();
     const auto script = GetScriptForDestination(model->currentPaymentRequest()->destination());
     CMutableTransaction original_raw;
@@ -2187,7 +2250,7 @@ void WalletQmlModelTests::replacementNotificationRechecksReceiverOriginal()
 void WalletQmlModelTests::cancelledPaymentWithoutNotificationClearsReceivedAmount()
 {
     auto [wallet, model] = MakePasswordWalletModel();
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString id = model->currentPaymentRequest()->id();
     CMutableTransaction incoming;
     incoming.vout.emplace_back(100, GetScriptForDestination(model->currentPaymentRequest()->destination()));
@@ -2300,7 +2363,7 @@ void WalletQmlModelTests::openingRequestRemainsResponsiveDuringLargeHistoryScan(
         return history;
     });
     timer.restart();
-    QVERIFY(model.updatePaymentRequest(QStringLiteral("1"), 0, {}, {}, QStringLiteral("Private note")));
+    QVERIFY(UpdatePaymentRequestAndWait(model, QStringLiteral("1"), 0, {}, {}, QStringLiteral("Private note")));
     QVERIFY2(timer.elapsed() < 250, "Editing a saved request blocked on wallet history");
     QCOMPARE(history_reads.load(), 0);
 }
@@ -2308,14 +2371,14 @@ void WalletQmlModelTests::openingRequestRemainsResponsiveDuringLargeHistoryScan(
 void WalletQmlModelTests::requestDetailEditsPreserveReceiveDraft()
 {
     auto [wallet, model] = MakePasswordWalletModel();
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString id = model->currentPaymentRequest()->id();
     const QString address = model->currentPaymentRequest()->address();
     const auto created = model->currentPaymentRequest()->created();
     model->currentPaymentRequest()->clear();
     model->currentPaymentRequest()->setLabel("Unrelated draft");
     QVERIFY(model->loadPaymentRequestDetail(id));
-    QVERIFY(model->updatePaymentRequest(id, 49000, "Coffee & cake", "Thank you", "Private"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 49000, "Coffee & cake", "Thank you", "Private"));
     QCOMPARE(model->currentPaymentRequest()->label(), QStringLiteral("Unrelated draft"));
     QVERIFY(model->currentPaymentRequest()->address().isEmpty());
     QCOMPARE(model->detailPaymentRequest()->address(), address);
@@ -2323,10 +2386,10 @@ void WalletQmlModelTests::requestDetailEditsPreserveReceiveDraft()
     QVERIFY(model->detailPaymentRequest()->qrPayload().contains("amount=0.00049000"));
     QVERIFY(model->detailPaymentRequest()->qrPayload().contains("label=Coffee%20%26%20cake"));
     QVERIFY(!model->detailPaymentRequest()->qrPayload().contains("Private"));
-    QVERIFY(model->updatePaymentRequest(id, 0, "", "", ""));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 0, "", "", ""));
     QCOMPARE(model->detailPaymentRequest()->noteSelf(), QString{});
     QCOMPARE(model->currentPaymentRequest()->label(), QStringLiteral("Unrelated draft"));
-    QVERIFY(model->updatePaymentRequest(id, 0, "", "", "Private"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, id, 0, "", "", "Private"));
     QCOMPARE(model->detailPaymentRequest()->qrPayload(), "bitcoin:" + address);
     QVERIFY(!model->updatePaymentRequest(id, -1, "", "", ""));
     QVERIFY(!model->updatePaymentRequest(id, MAX_MONEY + 1, "", "", ""));
@@ -2339,7 +2402,7 @@ void WalletQmlModelTests::setCurrentPaymentRequestAddressEditsExistingRequest()
 
     model->currentPaymentRequest()->setLabel(QStringLiteral("original"));
     model->currentPaymentRequest()->amount()->setSatoshi(1000);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString request_id{model->currentPaymentRequest()->id()};
     const QString address{model->currentPaymentRequest()->address()};
     QVERIFY(!request_id.isEmpty());
@@ -2356,7 +2419,7 @@ void WalletQmlModelTests::setCurrentPaymentRequestAddressEditsExistingRequest()
 
     // Committing from that state updates in place rather than duplicating.
     model->currentPaymentRequest()->setLabel(QStringLiteral("renamed"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(model->receiveRequests()->rowCount(), 1);
     const auto entry = model->receiveRequests()->entryById(request_id);
     QVERIFY(entry.has_value());
@@ -2375,7 +2438,7 @@ void WalletQmlModelTests::setCurrentPaymentRequestAddressUsesAddressListLabel()
 
     QVERIFY(model->setCurrentPaymentRequestAddress(VALID_MAINNET_ADDRESS));
     QCOMPARE(model->currentPaymentRequest()->address(), VALID_MAINNET_ADDRESS);
-    QCOMPARE(model->currentPaymentRequest()->noteSelf(), QStringLiteral("invoice 1024"));
+    QTRY_COMPARE(model->currentPaymentRequest()->noteSelf(), QStringLiteral("invoice 1024"));
     QVERIFY(model->currentPaymentRequest()->label().isEmpty());
 }
 
@@ -2391,9 +2454,9 @@ void WalletQmlModelTests::usePaymentRequestAsTemplatePreservesAddressType()
 
     model->currentPaymentRequest()->setLabel(QStringLiteral("typed template"));
     model->currentPaymentRequest()->setAddressType(QStringLiteral("p2sh-segwit"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
 
-    QVERIFY(model->ensureReceivingAddress());
+    QVERIFY(EnsureReceivingAddressAndWait(*model));
     const int generated = wallet->get_new_destination_calls;
     model->usePaymentRequestAsTemplate(QStringLiteral("1"));
 
@@ -2418,7 +2481,7 @@ void WalletQmlModelTests::commitPaymentRequestOnLockedWalletSignalsNeedsUnlock()
         return DecodeDestination(VALID_MAINNET_ADDRESS.toStdString());
     };
 
-    QVERIFY(!model->commitPaymentRequest());
+    QVERIFY(!CommitPaymentRequestAndWait(*model));
     QVERIFY(model->currentPaymentRequest()->needsUnlock());
     QVERIFY(model->currentPaymentRequest()->unlockError().isEmpty());
     QCOMPARE(wallet->get_new_destination_calls, 1);
@@ -2438,11 +2501,11 @@ void WalletQmlModelTests::commitPaymentRequestWithPassphraseUnlocksRetriesAndRel
         return DecodeDestination(VALID_MAINNET_ADDRESS.toStdString());
     };
 
-    QVERIFY(!model->commitPaymentRequest());
+    QVERIFY(!CommitPaymentRequestAndWait(*model));
     QVERIFY(model->currentPaymentRequest()->needsUnlock());
 
     const QString passphrase{QString::fromUtf8("secret")};
-    QVERIFY(model->commitPaymentRequestWithPassphrase(passphrase));
+    QVERIFY(CommitPaymentRequestWithPassphraseAndWait(*model, passphrase));
     QCOMPARE(wallet->unlock_calls, 1);
     QCOMPARE(wallet->unlock_passphrases.size(), size_t{1});
     QCOMPARE(wallet->unlock_passphrases.back(), std::string{"secret"});
@@ -2471,8 +2534,8 @@ void WalletQmlModelTests::commitPaymentRequestWithPassphraseWrongPasswordSurface
         return util::Unexpected{wallet::WalletError{wallet::WalletErrorCode::PassphraseIncorrect, Untranslated("")}};
     };
 
-    QVERIFY(!model->commitPaymentRequest());
-    QVERIFY(!model->commitPaymentRequestWithPassphrase(QStringLiteral("wrong")));
+    QVERIFY(!CommitPaymentRequestAndWait(*model));
+    QVERIFY(!CommitPaymentRequestWithPassphraseAndWait(*model, QStringLiteral("wrong")));
     QCOMPARE(wallet->unlock_calls, 1);
     QCOMPARE(wallet->lock_calls, 0);
     QCOMPARE(wallet->get_new_destination_calls, 1);
@@ -2487,12 +2550,12 @@ void WalletQmlModelTests::removeReceiveRequestRemovesPendingActivityRow()
     model->currentPaymentRequest()->setLabel(QStringLiteral("request label"));
 
     QTRY_COMPARE(model->transactionActivityModel()->rowCount(), 0);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->set_address_receive_request_calls, 1);
     QCOMPARE(wallet->receive_request_ids.back(), std::string{"1"});
     QTRY_COMPARE(model->transactionActivityModel()->rowCount(), 1);
 
-    QVERIFY(model->removeReceiveRequest(QStringLiteral("1")));
+    QVERIFY(RemoveReceiveRequestAndWait(*model, QStringLiteral("1")));
     QCOMPARE(wallet->set_address_receive_request_calls, 2);
     QCOMPARE(wallet->receive_request_ids.back(), std::string{"1"});
     QTRY_COMPARE(model->transactionActivityModel()->rowCount(), 0);
@@ -2509,7 +2572,7 @@ void WalletQmlModelTests::editedReceiveRequestNameShownInActivityMetadata()
     wallet->get_address_label = "address book label";
 
     model->currentPaymentRequest()->setLabel(QStringLiteral("Old label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
 
     TransactionActivityModel* activity = model->transactionActivityModel();
     QTRY_COMPARE(activity->rowCount(), 1);
@@ -2519,11 +2582,11 @@ void WalletQmlModelTests::editedReceiveRequestNameShownInActivityMetadata()
 
     // Editing the label commits an update for the same request id.
     model->currentPaymentRequest()->setLabel(QStringLiteral("New label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
 
+    QTRY_COMPARE(activity->data(activity->index(0), TransactionActivityModel::PaymentRequestsRole).toList().first().toMap().value("label").toString(),
+                 QStringLiteral("New label"));
     QCOMPARE(activity->rowCount(), 1);
-    QCOMPARE(activity->data(activity->index(0), TransactionActivityModel::PaymentRequestsRole).toList().first().toMap().value("label").toString(),
-             QStringLiteral("New label"));
 }
 
 void WalletQmlModelTests::editedRequestSyncsAddressBookLabel()
@@ -2536,25 +2599,25 @@ void WalletQmlModelTests::editedRequestSyncsAddressBookLabel()
     model->currentPaymentRequest()->setLabel(QStringLiteral("Public name"));
     model->currentPaymentRequest()->setMessage(QStringLiteral("Lunch split"));
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Old label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->last_set_address_book_label, std::string{"Old label"});
     const int public_edit_calls = wallet->set_address_book_calls;
-    QVERIFY(model->updatePaymentRequest(model->currentPaymentRequest()->id(), 0,
-                                       "New public name", "Dinner split", "Old label"));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, model->currentPaymentRequest()->id(), 0,
+                                        "New public name", "Dinner split", "Old label"));
     QCOMPARE(wallet->set_address_book_calls, public_edit_calls);
 
     // Editing the label writes the new label back to the address book, so the
     // Addresses page reflects it instead of keeping the stale label.
     const int calls_before = wallet->set_address_book_calls;
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("New label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QVERIFY(wallet->set_address_book_calls > calls_before);
     QCOMPARE(wallet->last_set_address_book_label, std::string{"New label"});
     // Clearing the private note clears its matching address label, but leaves
     // the public fields intact and present in the payment URI.
     wallet->get_address_label = "New label";
-    QVERIFY(model->updatePaymentRequest(model->currentPaymentRequest()->id(), 0,
-                                       "New public name", "Dinner split", ""));
+    QVERIFY(UpdatePaymentRequestAndWait(*model, model->currentPaymentRequest()->id(), 0,
+                                        "New public name", "Dinner split", ""));
     QVERIFY(wallet->last_set_address_book_label.empty());
     QCOMPARE(model->currentPaymentRequest()->label(), QStringLiteral("New public name"));
 }
@@ -2567,13 +2630,13 @@ void WalletQmlModelTests::requestSaveLeavesUneditedAddressBookLabelAlone()
     wallet->get_address_label = "Book label";
 
     // Saving a request whose note is empty must not clear the book label.
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->set_address_book_calls, 0);
 
     // Saving with an unchanged note (e.g. an amount-only edit) must not
     // rewrite the book label either.
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Book label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->set_address_book_calls, 0);
 }
 
@@ -2584,7 +2647,7 @@ void WalletQmlModelTests::amountOnlyRequestEditPreservesAddressBookLabel()
 
     // Creating the request labels its address.
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Request label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->last_set_address_book_label, std::string{"Request label"});
 
     // The address is then relabeled independently on the Addresses page.
@@ -2594,12 +2657,12 @@ void WalletQmlModelTests::amountOnlyRequestEditPreservesAddressBookLabel()
     // Editing only the amount must not re-assert the request note over the
     // independent one; the save changed no label.
     model->currentPaymentRequest()->amount()->setSatoshi(12'345);
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->set_address_book_calls, calls_before);
 
     // Editing the request note itself still writes it back.
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Renamed request"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QVERIFY(wallet->set_address_book_calls > calls_before);
     QCOMPARE(wallet->last_set_address_book_label, std::string{"Renamed request"});
 }
@@ -2611,7 +2674,7 @@ void WalletQmlModelTests::editedAddressBookLabelSyncsRequestNote()
 
     // Create a request; its address carries the private note.
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Old label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString address = model->currentPaymentRequest()->address();
     QVERIFY(!address.isEmpty());
 
@@ -2624,9 +2687,10 @@ void WalletQmlModelTests::editedAddressBookLabelSyncsRequestNote()
     // request, so the request record and its Activity row do not diverge from
     // the address book (the reverse of editedRequestSyncsAddressBookLabel).
     QVERIFY(model->setAddressLabel(address, QStringLiteral("New label")));
+    DrainWalletCoreStrand(*model);
 
-    QCOMPARE(activity->data(activity->index(0), TransactionActivityModel::PaymentRequestsRole).toList().first().toMap().value("noteSelf").toString(),
-             QStringLiteral("New label"));
+    QTRY_COMPARE(activity->data(activity->index(0), TransactionActivityModel::PaymentRequestsRole).toList().first().toMap().value("noteSelf").toString(),
+                 QStringLiteral("New label"));
     const QVariantList matches = model->receiveRequests()->matchingEntriesForAddress(address);
     QCOMPARE(matches.size(), 1);
     QCOMPARE(matches.at(0).toMap().value(QStringLiteral("noteSelf")).toString(),
@@ -2645,13 +2709,13 @@ void WalletQmlModelTests::requestSaveLeavesSiblingRequestNotesAlone()
     // Two requests on the same address (the fake wallet hands out one
     // destination), with their own labels.
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Request A"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString request_a_id = model->currentPaymentRequest()->id();
     const QString address = model->currentPaymentRequest()->address();
 
     model->currentPaymentRequest()->clear();
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Request B"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString request_b_id = model->currentPaymentRequest()->id();
     QVERIFY(request_a_id != request_b_id);
     QCOMPARE(model->currentPaymentRequest()->address(), address);
@@ -2663,7 +2727,7 @@ void WalletQmlModelTests::requestSaveLeavesSiblingRequestNotesAlone()
     const int b_writes_before = static_cast<int>(
         std::count(wallet->receive_request_ids.begin(), wallet->receive_request_ids.end(),
                    request_b_id.toStdString()));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     QCOMPARE(wallet->last_set_address_book_label, std::string{"Edited A"});
 
     const int b_writes_after = static_cast<int>(
@@ -2684,12 +2748,13 @@ void WalletQmlModelTests::labelSyncSkipsInMemoryUpdateWhenPersistFails()
     wallet->get_address_result = true;
 
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Old label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString request_id = model->currentPaymentRequest()->id();
     const QString address = model->currentPaymentRequest()->address();
 
     wallet->set_address_receive_request_result = false;
     QVERIFY(model->setAddressLabel(address, QStringLiteral("New label")));
+    DrainWalletCoreStrand(*model);
 
     const auto entry = model->receiveRequests()->entryById(request_id);
     QVERIFY(entry.has_value());
@@ -2706,7 +2771,7 @@ void WalletQmlModelTests::editedAddressBookLabelUpdatesHeldRequestObjects()
     wallet->get_address_result = true;
 
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Old label"));
-    QVERIFY(model->commitPaymentRequest());
+    QVERIFY(CommitPaymentRequestAndWait(*model));
     const QString address = model->currentPaymentRequest()->address();
     const QString request_id = model->currentPaymentRequest()->id();
     QVERIFY(!address.isEmpty());
@@ -2717,7 +2782,7 @@ void WalletQmlModelTests::editedAddressBookLabelUpdatesHeldRequestObjects()
     // so an Addresses page label edit must refresh them too, not only the
     // stored request and its Activity row.
     QVERIFY(model->setAddressLabel(address, QStringLiteral("New label")));
-    QCOMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("New label"));
+    QTRY_COMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("New label"));
     QCOMPARE(model->currentPaymentRequest()->noteSelf(), QStringLiteral("New label"));
     QCOMPARE(model->detailPaymentRequest()->qrPayload(), public_uri);
     QVERIFY(model->detailPaymentRequest()->label().isEmpty());
@@ -2727,8 +2792,8 @@ void WalletQmlModelTests::editedAddressBookLabelUpdatesHeldRequestObjects()
     model->currentPaymentRequest()->edit();
     model->currentPaymentRequest()->setNoteSelf(QStringLiteral("Unsaved draft"));
     QVERIFY(model->setAddressLabel(address, QStringLiteral("Renamed again")));
+    QTRY_COMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Renamed again"));
     QCOMPARE(model->currentPaymentRequest()->noteSelf(), QStringLiteral("Unsaved draft"));
-    QCOMPARE(model->detailPaymentRequest()->noteSelf(), QStringLiteral("Renamed again"));
 }
 
 void WalletQmlModelTests::prepareTransactionOnLockedWalletRequiresPassword()

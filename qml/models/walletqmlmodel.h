@@ -230,13 +230,7 @@ public:
     bool available() const { return m_session && !m_unload_requested->load(); }
     void beginShutdown(bool remove_wallet = false);
 
-    QString getAddressLabel(const QString& address) const;
     bool setAddressLabel(const QString& address, const QString& label);
-    // Write a label to the address book only, without touching any payment
-    // request saved for the address. This is the request-save direction: a
-    // request's label is its own, so saving one request must not rewrite the
-    // labels of sibling requests on the same address.
-    bool writeAddressBookLabel(const QString& address, const QString& label);
     // Propagate an edited address book label to any payment request saved for
     // that address (the reverse of the request-save address book sync).
     void syncPaymentRequestNoteToAddress(const QString& address, const QString& label);
@@ -290,6 +284,10 @@ Q_SIGNALS:
     void maximumRecipientChanged();
     void walletIsLoadedChanged();
     void receiveRequestReconciliationPendingChanged();
+    void receivingAddressFinished(bool success, bool needsUnlock, const QString& error);
+    void paymentRequestCommitted(bool success, const QString& requestId, bool needsUnlock, const QString& error);
+    void paymentRequestUpdated(const QString& requestId, bool success);
+    void paymentRequestRemoved(const QString& requestId, bool success);
     void externalSignerApprovalSucceeded();
     void externalSignerApprovalPartiallySucceeded();
     void externalSignerApprovalFailed(const QString& message, bool signerNotFound);
@@ -328,17 +326,16 @@ private:
     void subscribeToWalletSignals();
     void refreshSecurityState();
     bool prepareTransactionInternal(std::optional<SecureString> passphrase);
-    bool ensurePaymentRequestDestination();
-    bool savePaymentRequest(PaymentRequest* request);
+    bool ensureReceivingAddressInternal(std::optional<SecureString> passphrase, bool next, const QString& address_type);
+    bool commitPaymentRequestInternal(std::optional<SecureString> passphrase, bool from_receiving);
     void refreshReceiveRequestPayments();
-    void recordReceiveRequestPayment(const interfaces::WalletTx& tx);
     void removeReceiveRequestPayment(const Txid& txid);
-    void markReceiveRequestPayment(const QString& address);
-    void recheckReceiveRequestPayments(const Txid& changed_txid);
+    void handleReceiveTransactionUpdate(const Txid& id, ChangeType change, std::shared_ptr<std::atomic<int>> pending);
     void pollUnconfirmedReceiveRequestPayments();
     void updateReceivePaymentPollTimer();
     CAmount receivedPaymentRequestAmount(const QString& address) const;
     void updateReceivedPaymentRequestAmounts();
+    void applyPersistedPaymentRequestNoteUpdates(const std::vector<QmlRecentRequestEntry>& updated_entries);
     bool sendTransactionInternal(std::optional<SecureString> passphrase = std::nullopt);
     void saveSentRecipientLabels();
     bool unlockForAction(std::optional<SecureString>& passphrase, bool& relock);
@@ -357,6 +354,7 @@ private:
     std::unique_ptr<execution::AsyncTask> m_balance_task;
     std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;
     std::unique_ptr<execution::AsyncTask> m_external_signer_task;
+    std::unique_ptr<execution::AsyncTask> m_receive_reload_task;
     CAmount m_cached_balance{0};
     CAmount m_cached_available_balance{0};
     CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
@@ -391,7 +389,6 @@ private:
     bool m_receive_reconciliation_pending{false};
     bool m_receive_reconciliation_applying{false};
     bool m_receive_reconciliation_requested{false};
-    std::map<Txid, bool> m_receive_reconciliation_updates;
     std::shared_ptr<std::atomic<int>> m_receive_request_notifications_pending{std::make_shared<std::atomic<int>>(0)};
     WalletQmlModelTransaction* m_current_transaction{nullptr};
     wallet::CCoinControl m_coin_control;

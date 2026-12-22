@@ -233,6 +233,7 @@ struct Fixture {
         auto session = WalletSession::Create(pool, std::move(backend));
         wallet = std::make_unique<WalletQmlModel>(std::move(session));
         QTRY_COMPARE(wallet->balanceSatoshi(), 10 * COIN);
+        QTRY_VERIFY(!wallet->receiveRequestReconciliationPending());
         // Scope the thread assertion to activity operations, after the existing
         // address-book model has loaded during wallet construction.
         state->blocking_read_on_gui = false;
@@ -694,12 +695,13 @@ void TransactionActivityModelTests::loadsFlowLazilyAndRefreshesOutputAssociation
     QVERIFY(output.value("amount").toString().endsWith(" sats"));
     QCOMPARE(f.state->parent_reads, 1);
     QCOMPARE(f.state->address_writes, 0);
+    const int changed_before_notify = changed.size();
     f.state->notify(tx, CT_UPDATED);
-    QTRY_VERIFY(changed.size() > 2);
+    QTRY_VERIFY(changed.size() > changed_before_notify);
     QCoreApplication::processEvents();
     Wait(model);
     model->transactionDetails(Id(tx), true);
-    QCOMPARE(f.state->parent_reads, 2);
+    QTRY_COMPARE(f.state->parent_reads, 2);
     QVERIFY(model->transactionDetails("not a txid", true).isEmpty());
 }
 
