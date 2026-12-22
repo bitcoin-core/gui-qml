@@ -505,7 +505,7 @@ WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::unique_ptr<inte
     }
 
     const QString loaded_wallet_name = QString::fromStdString(wallet->getWalletName());
-    auto session = WalletSession::Create(m_session.pool(), std::move(wallet), &m_session);
+    auto session = WalletSession::Create(m_session.pool(), std::move(wallet), &m_session, &m_preferences);
     auto wallet_model = new WalletQmlModel(std::move(session));
     wallet_model->moveToThread(this->thread());
     registerWalletModel(wallet_model);
@@ -1172,7 +1172,7 @@ void WalletQmlController::initialize()
     loaded_wallet_names.reserve(static_cast<qsizetype>(wallets.size()));
     for (auto& wallet : wallets) {
         loaded_wallet_names.append(QString::fromStdString(wallet->getWalletName()));
-        auto session = WalletSession::Create(m_session.pool(), std::move(wallet), &m_session);
+        auto session = WalletSession::Create(m_session.pool(), std::move(wallet), &m_session, &m_preferences);
         auto* wallet_model = new WalletQmlModel(std::move(session));
         registerWalletModel(wallet_model);
         applyWalletDisplayName(wallet_model);

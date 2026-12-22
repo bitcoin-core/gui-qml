@@ -45,7 +45,7 @@ NODE_ALLOWED = {
     "qml/models/sendrecipient.cpp",
 }
 
-# Sole owners allowed to construct QSettings directly.
+# Sole owners allowed to include <QSettings> or construct QSettings directly.
 QSETTINGS_ALLOWED = {
     "qml/bitcoin.cpp",
     "qml/datadir.cpp",
@@ -58,10 +58,6 @@ QSETTINGS_ALLOWED = {
     "qml/models/settings_keys.h",
     "qml/models/options_model.cpp",
     "qml/models/desktopwindowbehaviormodel.cpp",
-    "qml/models/walletlistmodel.cpp",
-    "qml/walletqmlcontroller.cpp",
-    # Wallet files still being migrated in Phase 4:
-    "qml/models/walletqmlmodel.cpp",
 }
 
 # Sole owners allowed to hold or invoke interfaces::Wallet.
@@ -70,13 +66,16 @@ WALLET_ALLOWED = {
     "qml/walletsession.cpp",
     "qml/walletqmlcontroller.h",
     "qml/walletqmlcontroller.cpp",
-    # Wallet models still being migrated in Phases 4-6:
+    "qml/models/addresslistmodel.h",
+    "qml/models/addresslistmodel.cpp",
+    "qml/models/coinslistmodel.cpp",
+    "qml/models/transactionactivitymodel.h",
+    "qml/models/transactionactivitymodel.cpp",
+    # Wallet models still being migrated in Phases 5-6:
     "qml/models/walletqmlmodel.h",
     "qml/models/walletqmlmodel.cpp",
     "qml/models/walletunlock.h",
     "qml/models/walletunlock.cpp",
-    "qml/models/transactionactivitymodel.h",
-    "qml/models/transactionactivitymodel.cpp",
     "qml/models/bumptransactionmodel.h",
     "qml/models/bumptransactionmodel.cpp",
     "qml/models/signverifymessagemodel.h",
@@ -87,7 +86,7 @@ WALLET_ALLOWED = {
 
 NODE_MEMBER_RE = re.compile(r"\binterfaces::(?:Node|Chain)\s*[&*]")
 WALLET_MEMBER_RE = re.compile(r"\binterfaces::Wallet\s*[&*]")
-QSETTINGS_RE = re.compile(r"\bQSettings\b")
+QSETTINGS_RE = re.compile(r"#include\s*<QSettings>|\bQSettings\s*(?!&)")
 
 
 def main() -> int:

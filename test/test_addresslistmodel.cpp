@@ -133,10 +133,11 @@ void AddressListModelTests::receiveAddressesHideUsedUntilEnabled()
     TestAddressWallet* wallet_ptr{wallet.get()};
     WalletQmlModel wallet_model{std::move(wallet)};
     AddressListModel* model{wallet_model.addressListModel()};
+    QTRY_COMPARE(model->rowCount(), 2);
     wallet_ptr->m_txs.insert(WalletTxFor({used}, {COIN}, {false}));
     model->refresh();
 
-    QCOMPARE(model->rowCount(), 1);
+    QTRY_COMPARE(model->rowCount(), 1);
     QCOMPARE(model->data(model->index(0), AddressListModel::LabelRole).toString(), QStringLiteral("unused"));
     QCOMPARE(model->data(model->index(0), AddressListModel::DisplayAmountRole).toString(), QStringLiteral("₿ 0"));
     QCOMPARE(model->data(model->index(0), AddressListModel::HasAmountRole).toBool(), false);
@@ -157,11 +158,11 @@ void AddressListModelTests::labelsCanBeEdited()
     model->refresh();
 
     const QString address{QString::fromStdString(EncodeDestination(dest))};
-    QCOMPARE(model->rowCount(), 1);
+    QTRY_COMPARE(model->rowCount(), 1);
     QCOMPARE(model->data(model->index(0), AddressListModel::LabelRole).toString(), QStringLiteral("first label"));
 
     QVERIFY(model->setAddressLabel(address, QStringLiteral("updated label")));
-    QCOMPARE(model->data(model->index(0), AddressListModel::LabelRole).toString(), QStringLiteral("updated label"));
+    QTRY_COMPARE(model->data(model->index(0), AddressListModel::LabelRole).toString(), QStringLiteral("updated label"));
 }
 
 void AddressListModelTests::changeAddressesComeFromUnspentChangeOutputs()
@@ -183,11 +184,13 @@ void AddressListModelTests::changeAddressesComeFromUnspentChangeOutputs()
     TestAddressWallet* wallet_ptr{wallet.get()};
     WalletQmlModel wallet_model{std::move(wallet)};
     AddressListModel* model{wallet_model.addressListModel()};
+    QTRY_COMPARE(model->rowCount(), 1);
     wallet_ptr->m_txs.insert(change_tx);
     wallet_ptr->m_coins[receive].push_back({COutPoint{txid, 1}, change_out});
     model->setCategory(AddressListModel::Change);
+    model->refresh();
 
-    QCOMPARE(model->rowCount(), 1);
+    QTRY_COMPARE(model->rowCount(), 1);
     QCOMPARE(model->data(model->index(0), AddressListModel::AddressRole).toString(), QString::fromStdString(EncodeDestination(change)));
     QCOMPARE(model->data(model->index(0), AddressListModel::CategoryRole).toString(), QStringLiteral("change"));
     QCOMPARE(model->data(model->index(0), AddressListModel::DisplayAmountRole).toString(), QStringLiteral("₿ 2.25"));

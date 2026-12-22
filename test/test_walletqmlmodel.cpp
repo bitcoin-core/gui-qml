@@ -976,10 +976,12 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     QVERIFY(model->ensureReceivingAddress());
     const auto address = model->receivingAddress()->address();
     QCOMPARE(model->receiveRequests()->count(), 0);
+    QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
     // Reopening the wallet restores its unused receiving address without
     // consuming another key or saving a payment request.
     auto [restored_wallet, restored_model] = MakePasswordWalletModel();
     restored_wallet->get_address_result = true;
+    QTest::qWait(50);
     QVERIFY(restored_model->ensureReceivingAddress());
     QCOMPARE(restored_model->receivingAddress()->address(), address);
     QCOMPARE(restored_wallet->get_new_destination_calls, 0);
@@ -987,7 +989,7 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     wallet->set_address_receive_request_result = false;
     QVERIFY(!model->commitReceivingPaymentRequest());
     QCOMPARE(model->receivingAddress()->address(), address);
-    QVERIFY(settings.contains("receiveAddressTypes/fake-wallet/address"));
+    QTRY_VERIFY((settings.sync(), settings.contains("receiveAddressTypes/fake-wallet/address")));
     wallet->set_address_receive_request_result = true;
     QVERIFY(model->commitReceivingPaymentRequest());
     QCOMPARE(model->currentPaymentRequest()->address(), address);
@@ -999,7 +1001,7 @@ void WalletQmlModelTests::receivingAddressCreationAndRequestPersistenceAreSepara
     QCOMPARE(model->currentPaymentRequest()->noteSelf(), note);
     QVERIFY(!model->commitReceivingPaymentRequest());
     QVERIFY(model->receivingAddress()->address().isEmpty());
-    QVERIFY(!settings.contains("receiveAddressTypes/fake-wallet/address"));
+    QTRY_VERIFY((settings.sync(), !settings.contains("receiveAddressTypes/fake-wallet/address")));
     model->currentPaymentRequest()->clear();
     QVERIFY(model->ensureReceivingAddress());
     QCOMPARE(wallet->get_new_destination_calls, 2);

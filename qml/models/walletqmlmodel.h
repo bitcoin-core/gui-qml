@@ -10,6 +10,7 @@
 #include <qml/models/bumptransactionmodel.h>
 #include <qml/models/coinslistmodel.h>
 #include <qml/models/paymentrequest.h>
+#include <qml/models/preferencesstore.h>
 #include <qml/models/receiverequesthistorymodel.h>
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
@@ -368,13 +369,16 @@ private:
     void setTransactionStatus(const QString& error, bool needs_unlock = false);
     void setSettingsError(const QString& error);
     QString persistedReceiveAddressTypeKey() const;
+    void savePersistedReceiveAddress(const QString& address);
     bool tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason);
 
-    // Fallback pool only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
+    // Fallback pool/preferences only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
     std::unique_ptr<execution::ThreadPool> m_owned_pool;
+    std::unique_ptr<PreferencesStore> m_owned_preferences;
     std::shared_ptr<WalletSession> m_session;
     std::unique_ptr<execution::AsyncTask> m_balance_task;
     CAmount m_cached_balance{0};
+    QString m_persisted_receive_address;
     bool m_stopping{false};
     // Non-owning transitional pointer into m_session; cleared in beginShutdown().
     // Removed as remaining submodels move to WalletSession in Phases 4-6.

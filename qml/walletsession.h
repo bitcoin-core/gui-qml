@@ -22,6 +22,7 @@ class Wallet;
 } // namespace interfaces
 
 class NodeSession;
+class PreferencesStore;
 
 // Sole owner and single-writer gateway for one open interfaces::Wallet.
 // All Core wallet access is serialized FIFO on m_core_strand; file I/O (backup,
@@ -34,7 +35,8 @@ public:
     static std::shared_ptr<WalletSession> Create(
         execution::Executor& pool,
         std::unique_ptr<interfaces::Wallet> wallet,
-        NodeSession* node_session = nullptr);
+        NodeSession* node_session = nullptr,
+        PreferencesStore* preferences = nullptr);
 
     ~WalletSession();
 
@@ -65,6 +67,7 @@ public:
     execution::Strand& ioStrand() noexcept { return m_io_strand; }
     execution::Executor& pool() noexcept { return m_pool; }
     NodeSession* nodeSession() noexcept { return m_node_session; }
+    PreferencesStore* preferences() noexcept { return m_preferences; }
 
     // Debug/TSan assertion helper: true iff running on this session's core strand.
     bool onCoreStrand() const noexcept { return m_core_strand.onCurrentThread(); }
@@ -78,10 +81,12 @@ public:
 private:
     WalletSession(execution::Executor& pool,
                   std::unique_ptr<interfaces::Wallet> wallet,
-                  NodeSession* node_session);
+                  NodeSession* node_session,
+                  PreferencesStore* preferences);
 
     execution::Executor& m_pool;
     NodeSession* m_node_session{nullptr};
+    PreferencesStore* m_preferences{nullptr};
     execution::Strand m_core_strand;
     execution::Strand m_io_strand;
     std::unique_ptr<interfaces::Wallet> m_wallet;

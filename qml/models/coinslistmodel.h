@@ -4,11 +4,19 @@
 #ifndef BITCOIN_QML_MODELS_COINSLISTMODEL_H
 #define BITCOIN_QML_MODELS_COINSLISTMODEL_H
 
-#include <interfaces/wallet.h>
+#include <qml/asynctask.h>
+#include <qml/walletsession.h>
+
+#include <consensus/amount.h>
+#include <primitives/transaction.h>
+
 #include <QAbstractListModel>
 #include <QDateTime>
 #include <QStringList>
+
+#include <memory>
 #include <optional>
+#include <vector>
 
 class WalletQmlModel;
 
@@ -36,6 +44,7 @@ class CoinsListModel : public QAbstractListModel
     Q_PROPERTY(qint64 maxAmount READ maxAmount WRITE setMaxAmount NOTIFY viewChanged)
 public:
     explicit CoinsListModel(WalletQmlModel* parent = nullptr);
+    ~CoinsListModel() override;
     enum CoinsRoles {
         AddressRole = Qt::UserRole + 1, AmountRole, DateTimeRole, LabelRole,
         LockedRole, SelectedRole, AmountSatoshiRole, CoinIdRole, GroupRole,
@@ -69,6 +78,7 @@ public:
     void setGroupBy(const QString& value);
     void setMinAmount(qint64 value);
     void setMaxAmount(qint64 value);
+    void stop();
     Q_INVOKABLE void update();
     Q_INVOKABLE void refreshSelection();
     Q_INVOKABLE void toggleCoinSelection(int index);
@@ -91,12 +101,15 @@ private:
         QDateTime date;
         bool locked;
         QString id() const;
+        bool operator==(const Coin&) const = default;
     };
     void rebuildView();
     QString groupTitle(const Coin& coin) const;
     WalletQmlModel* m_wallet_model;
+    std::shared_ptr<WalletSession> m_session;
+    std::unique_ptr<execution::AsyncTask> m_update_task;
     std::vector<Coin> m_coins;
-    std::vector<size_t> m_visible;
+    std::vector<Coin> m_visible;
     std::optional<std::vector<COutPoint>> m_previous_selection;
     QString m_search;
     QString m_sort{"date"};
@@ -105,5 +118,6 @@ private:
     qint64 m_min_amount{-1};
     qint64 m_max_amount{-1};
     bool m_descending{true};
+    bool m_stopped{false};
 };
 #endif

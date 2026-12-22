@@ -13,17 +13,20 @@
 std::shared_ptr<WalletSession> WalletSession::Create(
     execution::Executor& pool,
     std::unique_ptr<interfaces::Wallet> wallet,
-    NodeSession* node_session)
+    NodeSession* node_session,
+    PreferencesStore* preferences)
 {
     if (!wallet) return {};
-    return std::shared_ptr<WalletSession>(new WalletSession(pool, std::move(wallet), node_session));
+    return std::shared_ptr<WalletSession>(new WalletSession(pool, std::move(wallet), node_session, preferences));
 }
 
 WalletSession::WalletSession(execution::Executor& pool,
                              std::unique_ptr<interfaces::Wallet> wallet,
-                             NodeSession* node_session)
+                             NodeSession* node_session,
+                             PreferencesStore* preferences)
     : m_pool(pool),
       m_node_session(node_session),
+      m_preferences(preferences),
       m_core_strand(pool),
       m_io_strand(pool),
       m_wallet(std::move(wallet))

@@ -43,6 +43,7 @@ private Q_SLOTS:
         wallet->add(1, 2000, 1700000010, 2, "Second");
         WalletQmlModel model{std::move(wallet)};
         auto* coins = model.coinsListModel();
+        QTRY_COMPARE(coins->rowCount(), 2);
         coins->setSortBy("amount");
         coins->setSortDescending(false);
         const QString coin_id = coins->data(coins->index(0), CoinsListModel::CoinIdRole).toString();
@@ -54,6 +55,7 @@ private Q_SLOTS:
 
         source->coins.clear();
         coins->update();
+        QTRY_COMPARE(coins->rowCount(), 0);
         QVERIFY(!coins->toggleCoinSelectionById(coin_id));
         QCOMPARE(coins->selectedCoinsCount(), 0);
     }
@@ -64,6 +66,7 @@ private Q_SLOTS:
         wallet->add(1, 2000, 1700000010, 2, "Savings");
         WalletQmlModel model{std::move(wallet)};
         auto* coins = model.coinsListModel();
+        QTRY_COMPARE(coins->rowCount(), 2);
         coins->setSortDescending(false);
         QCOMPARE(coins->data(coins->index(0), CoinsListModel::AddressRole).toString(), QString::fromStdString(EncodeDestination(CoinDestination(1))));
         coins->toggleCoinSelection(0);
@@ -97,6 +100,7 @@ private Q_SLOTS:
         wallet->add(2, 2000, 1700000020, 2, "Alpha");
         WalletQmlModel model{std::move(wallet)};
         auto* coins = model.coinsListModel();
+        QTRY_COMPARE(coins->rowCount(), 3);
         coins->setGroupBy("date");
         coins->setSortBy("amount"); coins->setSortDescending(false);
         QCOMPARE(coins->data(coins->index(0), CoinsListModel::AmountSatoshiRole).toLongLong(), 1000);
@@ -115,12 +119,12 @@ private Q_SLOTS:
         coins->toggleCoinSelection(0);
         const auto id = coins->data(coins->index(0), CoinsListModel::CoinIdRole).toString();
         QVERIFY(coins->setCoinsLocked({id}, true));
-        QCOMPARE(coins->selectedCoinsCount(), 0);
-        coins->setFilter("locked"); QCOMPARE(coins->rowCount(), 1);
+        QTRY_COMPARE(coins->selectedCoinsCount(), 0);
+        coins->setFilter("locked"); QTRY_COMPARE(coins->rowCount(), 1);
         coins->toggleCoinSelection(0); QCOMPARE(coins->selectedCoinsCount(), 1);
         QCOMPARE(coins->data(coins->index(0), CoinsListModel::CoinIdRole).toString(), id);
         QVERIFY(coins->setCoinsLocked({id}, false));
-        QCOMPARE(coins->rowCount(), 0);
+        QTRY_COMPARE(coins->rowCount(), 0);
         coins->setFilter("spendable"); QCOMPARE(coins->rowCount(), 3);
         coins->setMinAmount(1500); QCOMPARE(coins->rowCount(), 2);
         coins->setMaxAmount(2500); QCOMPARE(coins->rowCount(), 1);
@@ -129,8 +133,8 @@ private Q_SLOTS:
         QVERIFY(!coins->data(coins->index(0), CoinsListModel::GroupRole).toString().isEmpty());
         coins->toggleCoinSelection(0);
         source->coins.clear(); coins->update();
+        QTRY_COMPARE(coins->totalSatoshi(), 0);
         QCOMPARE(coins->selectedCoinsCount(), 0);
-        QCOMPARE(coins->totalSatoshi(), 0);
     }
 };
 BITCOINQML_REGISTER_QT_TEST(CoinsListModelTests)

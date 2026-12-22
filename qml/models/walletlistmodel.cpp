@@ -9,7 +9,6 @@
 #include <qml/guithread.h>
 #include <qml/models/sortedlistdiff.h>
 
-#include <QSettings>
 
 #include <algorithm>
 #include <utility>
