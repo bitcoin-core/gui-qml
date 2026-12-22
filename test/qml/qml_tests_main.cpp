@@ -1167,6 +1167,8 @@ class MockWalletQmlModel : public QObject
     Q_PROPERTY(QObject* transactionActivityModel READ transactionActivityModel CONSTANT)
     Q_PROPERTY(QString historyRecovery MEMBER m_history_recovery NOTIFY historyRecoveryChanged)
     Q_PROPERTY(int historyRecoveryProgress MEMBER m_history_recovery_progress NOTIFY historyRecoveryChanged)
+    Q_PROPERTY(bool newAddressesPaused READ newAddressesPaused NOTIFY historyRecoveryChanged)
+    Q_PROPERTY(int ensureReceivingAddressCalls MEMBER m_ensure_receiving_address_calls)
     Q_PROPERTY(QObject* bumpModel READ bumpModel CONSTANT)
     Q_PROPERTY(QObject* recipients READ recipients CONSTANT)
     Q_PROPERTY(QObject* coinsListModel READ coinsListModel CONSTANT)
@@ -1281,8 +1283,14 @@ public:
     QObject* receivingAddress() { return &m_receiving_address; }
     int m_receiving_sequence{0};
     bool m_ensure_receiving_address_result{true};
+    int m_ensure_receiving_address_calls{0};
+    bool newAddressesPaused() const
+    {
+        return m_history_recovery == QStringLiteral("running") || m_history_recovery == QStringLiteral("failed");
+    }
     Q_INVOKABLE bool ensureReceivingAddress(bool next = false, const QString& type = {})
     {
+        ++m_ensure_receiving_address_calls;
         if (!m_ensure_receiving_address_result) return false;
         const QString selected = type.isEmpty() ? m_default_receive_address_type : type;
         if (next || m_receiving_address.m_address.isEmpty() || m_receiving_address.m_payment_received || selected != m_receiving_address.m_address_type) {

@@ -814,6 +814,7 @@ private Q_SLOTS:
     void encryptWalletUpdatesSecurityState();
     void changeWalletPassphraseForwardsPasswords();
     void backupWalletForwardsPath();
+    void newAddressesPausedWhileImportRecovers();
     void signVerifyMessageRejectsNonP2PKHAddress();
     void signVerifyMessageSignsWithLegacyP2PKHAddress();
     void signVerifyMessageSignsEmptyMessage();
@@ -914,6 +915,38 @@ void WalletQmlModelTests::backupWalletForwardsPath()
         QVERIFY(model->backupWallet("/tmp/fake-wallet.bak"));
     }
     QCOMPARE(wallet->backup_calls, 3);
+}
+
+void WalletQmlModelTests::newAddressesPausedWhileImportRecovers()
+{
+    QSettings settings;
+    settings.remove("receiveAddressTypes/fake-wallet");
+    auto [wallet, model] = MakePasswordWalletModel();
+    QSignalSpy paused_spy(model.get(), &WalletQmlModel::historyRecoveryChanged);
+
+    // The rescan may not have reached an address that was already used.
+    for (const QString& state : {QStringLiteral("running"), QStringLiteral("failed")}) {
+        model->setHistoryRecovery(state);
+        QVERIFY(model->newAddressesPaused());
+        QVERIFY(!model->ensureReceivingAddress());
+        QVERIFY(!model->ensureReceivingAddress(true));
+        QVERIFY(!model->commitPaymentRequest());
+        QVERIFY(!model->prepareTransaction());
+        QVERIFY(model->transactionError().contains("hasn't finished"));
+        QVERIFY(!model->transactionNeedsUnlock());
+    }
+    QCOMPARE(wallet->get_new_destination_calls, 0);
+    QCOMPARE(paused_spy.count(), 2);
+
+    // Nothing is left to rescan.
+    for (const QString& state : {QStringLiteral("incomplete"), QString{}}) {
+        model->setHistoryRecovery(state);
+        QVERIFY(!model->newAddressesPaused());
+    }
+    QVERIFY(model->ensureReceivingAddress());
+    QCOMPARE(wallet->get_new_destination_calls, 1);
+    QVERIFY(!model->prepareTransaction());
+    QVERIFY(!model->transactionError().contains("hasn't finished"));
 }
 
 void WalletQmlModelTests::availableReceiveAddressTypesHideUnavailableTaproot()

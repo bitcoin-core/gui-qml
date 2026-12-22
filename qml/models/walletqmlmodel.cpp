@@ -1100,6 +1100,12 @@ bool WalletQmlModel::backupWallet(const QString& path)
     return true;
 }
 
+bool WalletQmlModel::newAddressesPaused() const
+{
+    // An incomplete import has no rescan to wait for.
+    return m_history_recovery == QStringLiteral("running") || m_history_recovery == QStringLiteral("failed");
+}
+
 void WalletQmlModel::setHistoryRecovery(const QString& state, int progress)
 {
     if (m_history_recovery == state && m_history_recovery_progress == progress) return;
@@ -1238,7 +1244,7 @@ bool WalletQmlModel::setCurrentPaymentRequestAddress(QString address)
 
 bool WalletQmlModel::ensureReceivingAddress(bool next, const QString& address_type)
 {
-    if (!available() || !m_receiving_address) return false;
+    if (!available() || !m_receiving_address || newAddressesPaused()) return false;
     auto* receiving = m_receiving_address;
     const QString type = address_type.isEmpty() ? defaultReceiveAddressType() : address_type;
     const auto available = availableReceiveAddressTypes();
@@ -1311,7 +1317,7 @@ bool WalletQmlModel::commitReceivingPaymentRequest()
 
 bool WalletQmlModel::ensurePaymentRequestDestination()
 {
-    if (!m_wallet || !m_current_payment_request) {
+    if (!m_wallet || !m_current_payment_request || newAddressesPaused()) {
         return false;
     }
     if (!m_current_payment_request->address().isEmpty()) {
@@ -1437,7 +1443,7 @@ bool WalletQmlModel::savePaymentRequest(PaymentRequest* request)
 
 bool WalletQmlModel::commitPaymentRequest()
 {
-    if (!available() || !m_current_payment_request) {
+    if (!available() || !m_current_payment_request || newAddressesPaused()) {
         return false;
     }
 
@@ -1453,7 +1459,7 @@ bool WalletQmlModel::commitPaymentRequest()
 
 bool WalletQmlModel::commitPaymentRequestWithPassphrase(const QString& passphrase)
 {
-    if (!available() || !m_current_payment_request) {
+    if (!available() || !m_current_payment_request || newAddressesPaused()) {
         return false;
     }
 
@@ -2328,6 +2334,15 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
             passphrase.reset();
         }
         setTransactionStatus(tr("This wallet is closing."));
+        return false;
+    }
+    // Change could go to an address the rescan hasn't reached.
+    if (newAddressesPaused()) {
+        if (passphrase.has_value()) {
+            QmlUtil::ClearSecureString(*passphrase);
+            passphrase.reset();
+        }
+        setTransactionStatus(tr("This wallet's import hasn't finished, so it can't send yet."));
         return false;
     }
     if (!m_wallet || !m_send_recipients || m_send_recipients->recipients().empty()) {

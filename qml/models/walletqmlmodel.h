@@ -136,6 +136,8 @@ private:
     Q_PROPERTY(QString historyRecovery READ historyRecovery NOTIFY historyRecoveryChanged)
     //! Percent done while running, or -1.
     Q_PROPERTY(int historyRecoveryProgress READ historyRecoveryProgress NOTIFY historyRecoveryChanged)
+    //! Until the rescan ends, an address it hasn't reached may have been used.
+    Q_PROPERTY(bool newAddressesPaused READ newAddressesPaused NOTIFY historyRecoveryChanged)
 
 public:
     WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr, QObject* parent = nullptr);
@@ -295,6 +297,7 @@ public:
     QString settingsError() const { return m_settings_error; }
     QString historyRecovery() const { return m_history_recovery; }
     int historyRecoveryProgress() const { return m_history_recovery_progress; }
+    bool newAddressesPaused() const;
     void setHistoryRecovery(const QString& state, int progress = -1);
     void setNode(interfaces::Node* node);
 
