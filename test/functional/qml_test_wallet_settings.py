@@ -125,7 +125,9 @@ def prepare_managed_wallet(harness, wallet_name, password):
 
 def prepare_wallet_funded_before_encryption(harness, wallet_name, password):
     harness.bitcoind_binary = harness.bitcoind_binary or find_bitcoind()
-    process = start_node(harness.bitcoind_binary, harness.gui_datadir, harness.gui_rpc_port)
+    # Encrypting an existing wallet over RPC is deprecated (bitcoin/bitcoin#36387).
+    process = start_node(harness.bitcoind_binary, harness.gui_datadir, harness.gui_rpc_port,
+                         extra_args=["-deprecatedrpc=encryptwallet"])
     try:
         rpc_call(harness.gui_rpc_port, "createwallet", {"wallet_name": wallet_name})
         address = rpc_call(harness.gui_rpc_port, "getnewaddress", [], wallet=wallet_name)
