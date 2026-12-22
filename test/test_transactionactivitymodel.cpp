@@ -780,7 +780,12 @@ void TransactionActivityModelTests::savesBatchRecipientNotesWhenSending()
         recipient->setLabel(notes[i]);
         recipient->amount()->setSatoshi(batch.tx->vout[i].nValue);
     }
-    QVERIFY2(f.wallet->prepareTransaction(), qPrintable(f.wallet->transactionError()));
+    {
+        QSignalSpy prep_spy(f.wallet.get(), &WalletQmlModel::prepareTransactionFinished);
+        QVERIFY2(f.wallet->prepareTransaction(), qPrintable(f.wallet->transactionError()));
+        QTRY_COMPARE(prep_spy.count(), 1);
+        QVERIFY2(prep_spy.last().at(0).toBool(), qPrintable(f.wallet->transactionError()));
+    }
     QCOMPARE(f.state->address_writes, 0); // Reviewing/cancelling must not save notes.
     if (externalSigner) {
         QSignalSpy approved(f.wallet.get(), &WalletQmlModel::externalSignerApprovalSucceeded);
@@ -789,7 +794,12 @@ void TransactionActivityModelTests::savesBatchRecipientNotesWhenSending()
     }
     // The committed notes belong to the reviewed transaction, not a new draft.
     recipients->clear();
-    QVERIFY(f.wallet->sendTransaction());
+    {
+        QSignalSpy send_spy(f.wallet.get(), &WalletQmlModel::sendTransactionFinished);
+        QVERIFY(f.wallet->sendTransaction());
+        QTRY_COMPARE(send_spy.count(), 1);
+        QVERIFY(send_spy.last().at(0).toBool());
+    }
     QCOMPARE(f.state->commits, 1);
     QCOMPARE(f.state->address_writes, 2);
     QCOMPARE(f.state->labels.at(Address(batch).toStdString()), notes[0].toStdString());

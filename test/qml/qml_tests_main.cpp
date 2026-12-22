@@ -1512,6 +1512,7 @@ public:
                 ? QStringLiteral("Selected inputs do not cover the amount plus fee")
                 : QStringLiteral("Amount plus fee exceeds available balance"), false);
         }
+        Q_EMIT prepareTransactionFinished(m_prepare_transaction_result, m_transaction_needs_unlock, m_transaction_error);
         return m_prepare_transaction_result;
     }
     Q_INVOKABLE bool prepareTransactionWithPassphrase(const QString&)
@@ -1546,12 +1547,16 @@ public:
         if (m_send_transaction_result) {
             setTransactionStatus({}, false);
         }
+        const QString txid = m_current_transaction ? m_current_transaction->property("txid").toString() : QString{};
+        Q_EMIT sendTransactionFinished(m_send_transaction_result, txid, m_transaction_needs_unlock, m_transaction_error);
         return m_send_transaction_result;
     }
     Q_INVOKABLE bool sendTransactionWithPassphrase(const QString&)
     {
         ++m_send_transaction_with_passphrase_calls;
         Q_EMIT sendTransactionCallsChanged();
+        const QString txid = m_current_transaction ? m_current_transaction->property("txid").toString() : QString{};
+        Q_EMIT sendTransactionFinished(m_send_transaction_result, txid, m_transaction_needs_unlock, m_transaction_error);
         return m_send_transaction_result;
     }
     /** Stand in for a new review or PSBT import replacing the transaction. */
@@ -1564,13 +1569,16 @@ public:
     {
         ++m_broadcast_current_transaction_calls;
         Q_EMIT broadcastCurrentTransactionCallsChanged();
+        const QString txid = m_current_transaction ? m_current_transaction->property("txid").toString() : QString{};
+        Q_EMIT broadcastTransactionFinished(m_current_transaction_can_broadcast, txid, {});
         return m_current_transaction_can_broadcast;
     }
-    Q_INVOKABLE QString saveCurrentTransactionAsPsbt(const QString& path)
+    Q_INVOKABLE bool saveCurrentTransactionAsPsbt(const QString& path)
     {
         m_last_saved_psbt_path = path;
         Q_EMIT lastSavedPsbtPathChanged();
-        return {};
+        Q_EMIT psbtSaveFinished({});
+        return true;
     }
     Q_INVOKABLE void discardCurrentTransaction()
     {
@@ -1738,6 +1746,10 @@ Q_SIGNALS:
     void paymentRequestCommitted(bool success, const QString& requestId, bool needsUnlock, const QString& error);
     void paymentRequestUpdated(const QString& requestId, bool success);
     void paymentRequestRemoved(const QString& requestId, bool success);
+    void prepareTransactionFinished(bool success, bool needsUnlock, const QString& error);
+    void sendTransactionFinished(bool success, const QString& txid, bool needsUnlock, const QString& error);
+    void broadcastTransactionFinished(bool success, const QString& txid, const QString& error);
+    void psbtSaveFinished(const QString& error);
 
 private:
     void setTransactionStatus(const QString& error, bool needs_unlock)

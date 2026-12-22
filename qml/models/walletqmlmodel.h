@@ -219,8 +219,8 @@ public:
     Q_INVOKABLE void clearSettingsError();
     Q_INVOKABLE void setDefaultReceiveAddressType(const QString& address_type);
     Q_INVOKABLE QString receiveAddressTypeLabel(const QString& address_type) const;
-    Q_INVOKABLE PsbtImportResult importPsbtFromFile(const QString& path);
-    Q_INVOKABLE QString saveCurrentTransactionAsPsbt(const QString& path);
+    Q_INVOKABLE bool importPsbtFromFile(const QString& path);
+    Q_INVOKABLE bool saveCurrentTransactionAsPsbt(const QString& path);
     Q_INVOKABLE void discardCurrentTransaction();
     PsbtQmlModel* importedPsbt() const { return m_imported_psbt_model; }
     std::shared_ptr<WalletSession> walletSession() const { return m_session; }
@@ -288,6 +288,11 @@ Q_SIGNALS:
     void paymentRequestCommitted(bool success, const QString& requestId, bool needsUnlock, const QString& error);
     void paymentRequestUpdated(const QString& requestId, bool success);
     void paymentRequestRemoved(const QString& requestId, bool success);
+    void prepareTransactionFinished(bool success, bool needsUnlock, const QString& error);
+    void sendTransactionFinished(bool success, const QString& txid, bool needsUnlock, const QString& error);
+    void broadcastTransactionFinished(bool success, const QString& txid, const QString& error);
+    void psbtImportFinished(WalletQmlModel::PsbtImportResult result);
+    void psbtSaveFinished(const QString& error);
     void externalSignerApprovalSucceeded();
     void externalSignerApprovalPartiallySucceeded();
     void externalSignerApprovalFailed(const QString& message, bool signerNotFound);
@@ -312,6 +317,8 @@ private:
 
     void initializeBackend();
     void refreshBalance();
+    void refreshSelectedBalance();
+    CAmount availableBalanceForCurrentControl() const;
     void initializeFeeEstimator();
     void setMaximumRecipient(SendRecipient* recipient);
     void updateMaximumAmount();
@@ -337,14 +344,11 @@ private:
     void updateReceivedPaymentRequestAmounts();
     void applyPersistedPaymentRequestNoteUpdates(const std::vector<QmlRecentRequestEntry>& updated_entries);
     bool sendTransactionInternal(std::optional<SecureString> passphrase = std::nullopt);
-    void saveSentRecipientLabels();
-    bool unlockForAction(std::optional<SecureString>& passphrase, bool& relock);
     void clearTransactionStatus();
     void setTransactionStatus(const QString& error, bool needs_unlock = false);
     void setSettingsError(const QString& error);
     QString persistedReceiveAddressTypeKey() const;
     void savePersistedReceiveAddress(const QString& address);
-    bool tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason);
 
     // Fallback pool/preferences/node session only used by the legacy (unique_ptr<Wallet>, Node*) test constructor.
     std::unique_ptr<execution::ThreadPool> m_owned_pool;
@@ -355,15 +359,18 @@ private:
     std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;
     std::unique_ptr<execution::AsyncTask> m_external_signer_task;
     std::unique_ptr<execution::AsyncTask> m_receive_reload_task;
+    std::unique_ptr<execution::AsyncTask> m_send_task;
+    std::unique_ptr<execution::AsyncTask> m_psbt_save_task;
     CAmount m_cached_balance{0};
     CAmount m_cached_available_balance{0};
+    std::optional<CAmount> m_cached_selected_available_balance;
+    quint64 m_selected_balance_revision{0};
+    quint64 m_custom_fee_lookup_id{0};
+    bool m_broadcast_pending{false};
     CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
     QString m_saved_receive_address_type;
     QString m_persisted_receive_address;
     bool m_stopping{false};
-    // Non-owning transitional pointer into m_session; cleared in beginShutdown().
-    // Removed in Steps 4-5 once Receive/Send/PSBT move to WalletSession.
-    interfaces::Wallet* m_wallet{nullptr};
     NodeSession* m_node_session{nullptr};
     TransactionActivityModel* m_transaction_activity_model{nullptr};
     AddressListModel* m_address_list_model{nullptr};
@@ -397,6 +404,7 @@ private:
     QMetaObject::Connection m_maximum_recipient_destroyed_connection;
     bool m_updating_maximum{false};
     std::unique_ptr<PartiallySignedTransaction> m_current_psbt;
+    QVariantMap m_current_transaction_raw_flow;
     CurrentTransactionSource m_current_transaction_source{CurrentTransactionSource::None};
     bool m_current_transaction_can_send{false};
     bool m_current_transaction_sweeps_wallet{false};

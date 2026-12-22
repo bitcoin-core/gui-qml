@@ -51,15 +51,48 @@ PageStack {
         else root.prepareTransactionForReview()
     }
 
+    property bool pendingPrepare: false
+    property bool pendingPreparePassphrase: false
+
     function prepareTransactionForReview() {
+        if (!root.wallet) return
         root.clearPrepareTransactionError()
-        if (root.wallet.prepareTransaction()) root.openTransactionReview()
-        else if (root.wallet.transactionNeedsUnlock) {
-            reviewPassphrasePopup.errorText = ""
-            reviewPassphrasePopup.open()
-        } else root.prepareTransactionErrorText = root.wallet.transactionError.length > 0
-            ? root.displayTransactionError(root.wallet.transactionError)
-            : root.selectedInputsActive ? root.selectedInputsBalanceErrorText : root.availableBalanceErrorText
+        root.pendingPrepare = true
+        root.pendingPreparePassphrase = false
+        root.wallet.prepareTransaction()
+    }
+
+    Connections {
+        target: root.wallet
+        function onPrepareTransactionFinished(success, needsUnlock, error) {
+            if (!root.pendingPrepare) return
+            const fromPassphrase = root.pendingPreparePassphrase
+            root.pendingPrepare = false
+            root.pendingPreparePassphrase = false
+            if (fromPassphrase) {
+                reviewPassphrasePopup.busy = false
+                if (success) {
+                    reviewPassphrasePopup.close()
+                    root.openTransactionReview()
+                } else {
+                    reviewPassphrasePopup.errorText = error
+                }
+                return
+            }
+            if (success) {
+                root.openTransactionReview()
+            } else if (needsUnlock) {
+                reviewPassphrasePopup.errorText = ""
+                reviewPassphrasePopup.open()
+            } else {
+                root.prepareTransactionErrorText = error.length > 0
+                    ? root.displayTransactionError(error)
+                    : root.selectedInputsActive ? root.selectedInputsBalanceErrorText : root.availableBalanceErrorText
+            }
+        }
+        function onPsbtImportFinished(result) {
+            sendPage.handlePsbtImportResult(result)
+        }
     }
 
     function openTransactionReview() {
@@ -435,7 +468,7 @@ PageStack {
                 const wallet = targetWallet
                 targetWallet = null
                 if (wallet && wallet === root.wallet) {
-                    sendPage.handlePsbtImportResult(wallet.importPsbtFromFile(selectedFile.toString()))
+                    wallet.importPsbtFromFile(selectedFile.toString())
                 }
             }
             onRejected: targetWallet = null
@@ -886,7 +919,7 @@ PageStack {
                                     if (psbtAutomationPathField.text.length > 0) {
                                         const automatedPath = psbtAutomationPathField.text
                                         psbtAutomationPathField.text = ""
-                                        sendPage.handlePsbtImportResult(root.wallet.importPsbtFromFile(automatedPath))
+                                        root.wallet.importPsbtFromFile(automatedPath)
                                     } else sendPage.openPsbtFileImport()
                                 }
                             }
@@ -1227,14 +1260,9 @@ PageStack {
         busyConfirmText: qsTr("Unlocking…")
         onSubmitted: (passphrase) => {
             reviewPassphrasePopup.busy = true
-            if (root.wallet.prepareTransactionWithPassphrase(passphrase)) {
-                reviewPassphrasePopup.busy = false
-                reviewPassphrasePopup.close()
-                root.openTransactionReview()
-                return
-            }
-            reviewPassphrasePopup.busy = false
-            reviewPassphrasePopup.errorText = root.wallet.transactionError
+            root.pendingPrepare = true
+            root.pendingPreparePassphrase = true
+            root.wallet.prepareTransactionWithPassphrase(passphrase)
         }
     }
 }

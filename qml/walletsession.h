@@ -87,9 +87,6 @@ public:
     // Direct access strictly for AsyncTasks running on m_core_strand (asserts onCoreStrand()).
     interfaces::Wallet* unsafeWalletForCoreStrand() noexcept;
 
-    // Transitional bridge strictly for WalletQmlModel sub-paths migrated in Phases 4-6.
-    interfaces::Wallet* transitionalWallet() noexcept { return m_wallet.get(); }
-
 private:
     WalletSession(execution::Executor& pool,
                   std::unique_ptr<interfaces::Wallet> wallet,

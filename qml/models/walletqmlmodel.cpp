@@ -648,12 +648,83 @@ QString OutputTypeDescription(OutputType type)
     return {};
 }
 
+void SaveSentRecipientLabelsOnStrand(interfaces::Wallet& wallet, const QMap<QString, QString>& recipient_labels)
+{
+    // Activity resolves outgoing notes through the address book, as the Qt
+    // wallet does. Persist only user-provided notes after the transaction is
+    // committed; do not relabel payment requests or write generated headings.
+    for (auto it = recipient_labels.cbegin(); it != recipient_labels.cend(); ++it) {
+        const CTxDestination destination{DecodeDestination(it.key().toStdString())};
+        if (!IsValidDestination(destination)) continue;
+        std::string old_label;
+        const bool exists = wallet.getAddress(destination, &old_label, nullptr);
+        const std::string label{it.value().toStdString()};
+        if (exists && old_label == label) continue;
+        // Preserve an existing address's purpose, including owned recipients.
+        wallet.setAddressBook(destination, label,
+            exists ? std::nullopt : std::optional{wallet::AddressPurpose::SEND});
+    }
+}
+
+QVariantMap BuildRawTransactionFlowOnStrand(
+    interfaces::Wallet& wallet,
+    const CTransactionRef& tx,
+    const PartiallySignedTransaction* psbt,
+    const QSet<QString>& reviewed_recipients)
+{
+    if (!tx) return {};
+    interfaces::WalletTx preview{};
+    preview.tx = tx;
+    preview.debit = 0;
+    std::vector<std::optional<CTxOut>> prevouts;
+    prevouts.reserve(tx->vin.size());
+    for (size_t i = 0; i < tx->vin.size(); ++i) {
+        const auto& input = tx->vin[i];
+        preview.txin_is_mine.push_back(wallet.txinIsMine(input));
+        preview.debit += wallet.getDebit(input);
+        const auto parent = wallet.getTx(input.prevout.hash);
+        if (parent && input.prevout.n < parent->vout.size()) {
+            prevouts.emplace_back(parent->vout[input.prevout.n]);
+        } else if (psbt && i < psbt->inputs.size()
+                   && !psbt->inputs[i].witness_utxo.IsNull()) {
+            prevouts.emplace_back(psbt->inputs[i].witness_utxo);
+        } else if (psbt && i < psbt->inputs.size()
+                   && psbt->inputs[i].non_witness_utxo
+                   && input.prevout.n < psbt->inputs[i].non_witness_utxo->vout.size()) {
+            prevouts.emplace_back(psbt->inputs[i].non_witness_utxo->vout[input.prevout.n]);
+        } else {
+            prevouts.emplace_back(std::nullopt);
+        }
+    }
+    for (const auto& output : tx->vout) {
+        const bool owned = wallet.txoutIsMine(output);
+        preview.txout_is_mine.push_back(owned);
+        CTxDestination destination;
+        const QString address = ExtractDestination(output.scriptPubKey, destination)
+            ? QString::fromStdString(EncodeDestination(destination)) : QString{};
+        const bool reviewed_recipient = reviewed_recipients.contains(address);
+        preview.txout_is_change.push_back(owned && !reviewed_recipient);
+    }
+    QVariantMap flow = BuildTransactionFlow(preview, prevouts);
+    if (flow.isEmpty()) return flow;
+    QVariantList inputs = flow.value(QStringLiteral("inputs")).toList();
+    for (QVariant& value : inputs) {
+        QVariantMap entry = value.toMap();
+        if (entry.value(QStringLiteral("ownership")).toString() == QStringLiteral("wallet")) {
+            const QString label = GetAddressLabelOnStrand(wallet, entry.value(QStringLiteral("address")).toString());
+            if (!label.isEmpty()) entry.insert(QStringLiteral("label"), label);
+        }
+        value = entry;
+    }
+    flow.insert(QStringLiteral("inputs"), inputs);
+    return flow;
+}
+
 } // namespace
 
 WalletQmlModel::WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent)
     : QObject(parent)
     , m_session(std::move(session))
-    , m_wallet(m_session ? m_session->transitionalWallet() : nullptr)
     , m_node_session(m_session ? m_session->nodeSession() : nullptr)
 {
     m_receive_requests = new ReceiveRequestHistoryModel(this);
@@ -700,7 +771,6 @@ WalletQmlModel::WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, inter
     , m_owned_preferences(std::make_unique<PreferencesStore>(*m_owned_pool))
     , m_owned_node_session(node ? std::make_unique<NodeSession>(*m_owned_pool, *node) : nullptr)
     , m_session(wallet ? WalletSession::Create(*m_owned_pool, std::move(wallet), m_owned_node_session.get(), m_owned_preferences.get()) : nullptr)
-    , m_wallet(m_session ? m_session->transitionalWallet() : nullptr)
     , m_node_session(m_owned_node_session.get())
 {
     m_receive_requests = new ReceiveRequestHistoryModel(this);
@@ -805,6 +875,10 @@ void WalletQmlModel::initializeBackend()
             m_session->coreStrand(), execution::SingleFlightPolicy::RejectIfBusy);
         m_receive_reload_task = std::make_unique<execution::AsyncTask>(
             m_session->coreStrand(), execution::SingleFlightPolicy::Coalesce);
+        m_send_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::RejectIfBusy);
+        m_psbt_save_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::RejectIfBusy);
         if (auto* prefs = m_session->preferences()) {
             const QString key = persistedReceiveAddressTypeKey() + QStringLiteral("/address");
             const QPointer<WalletQmlModel> guard{this};
@@ -836,20 +910,93 @@ void WalletQmlModel::refreshBalance()
 {
     if (m_stopping || !m_session || !m_balance_task) return;
     auto session = m_session;
-    m_balance_task->run([session]() -> std::pair<CAmount, CAmount> {
+    const bool has_selected = m_coin_control.HasSelected();
+    wallet::CCoinControl selected_control{m_coin_control};
+    ApplySelectedInputsPolicy(selected_control);
+    const quint64 selected_revision = m_selected_balance_revision;
+
+    struct BalanceSnapshot {
+        CAmount balance{0};
+        CAmount available_balance{0};
+        std::optional<CAmount> selected_available_balance;
+    };
+
+    m_balance_task->run([session, has_selected, selected_control]() -> BalanceSnapshot {
+        BalanceSnapshot snap;
         if (auto* wallet = session->unsafeWalletForCoreStrand()) {
-            return {wallet->getBalance(), wallet->getAvailableBalance(wallet::CCoinControl{})};
+            snap.balance = wallet->getBalance();
+            snap.available_balance = wallet->getAvailableBalance(wallet::CCoinControl{});
+            if (has_selected) {
+                snap.selected_available_balance = wallet->getAvailableBalance(selected_control);
+            }
         }
-        return {0, 0};
-    }, [this](std::pair<CAmount, CAmount> balances) {
+        return snap;
+    }, [this, selected_revision](BalanceSnapshot snap) {
         if (m_stopping) return;
-        if (m_cached_balance != balances.first || m_cached_available_balance != balances.second) {
-            m_cached_balance = balances.first;
-            m_cached_available_balance = balances.second;
+        const bool balances_changed = (m_cached_balance != snap.balance || m_cached_available_balance != snap.available_balance);
+        bool selected_changed{false};
+        if (selected_revision == m_selected_balance_revision && snap.selected_available_balance.has_value()) {
+            selected_changed = (m_cached_selected_available_balance != snap.selected_available_balance);
+            m_cached_selected_available_balance = snap.selected_available_balance;
+        }
+        if (balances_changed) {
+            m_cached_balance = snap.balance;
+            m_cached_available_balance = snap.available_balance;
             Q_EMIT balanceChanged();
+        }
+        if (balances_changed || selected_changed) {
             Q_EMIT sendAmountExhaustsBalanceChanged();
         }
     });
+}
+
+void WalletQmlModel::refreshSelectedBalance()
+{
+    if (m_stopping || !m_session) return;
+    const quint64 revision = ++m_selected_balance_revision;
+    const bool has_selected = m_coin_control.HasSelected();
+    wallet::CCoinControl coin_control{m_coin_control};
+    ApplySelectedInputsPolicy(coin_control);
+    if (!has_selected) {
+        m_cached_selected_available_balance.reset();
+    }
+    const QPointer<WalletQmlModel> guard{this};
+    m_session->postCore([guard, revision, has_selected, coin_control](interfaces::Wallet& wallet) {
+        const CAmount available = wallet.getAvailableBalance(coin_control);
+        guithread::PostToGui([guard, revision, has_selected, available] {
+            if (!guard || guard->m_stopping || revision != guard->m_selected_balance_revision) return;
+            bool changed{false};
+            if (has_selected) {
+                changed = (guard->m_cached_selected_available_balance != available);
+                guard->m_cached_selected_available_balance = available;
+            } else {
+                changed = (guard->m_cached_available_balance != available);
+                guard->m_cached_available_balance = available;
+            }
+            if (changed) {
+                Q_EMIT guard->sendAmountExhaustsBalanceChanged();
+                if (guard->m_maximum_recipient && guard->m_maximum_recipient->address()->address().isEmpty()) {
+                    CAmount remainder = available;
+                    for (const auto* recipient : guard->m_send_recipients->recipients()) {
+                        if (recipient != guard->m_maximum_recipient) remainder -= recipient->cAmount();
+                    }
+                    QScopedValueRollback<bool> updating{guard->m_updating_maximum, true};
+                    guard->m_maximum_recipient->amount()->setSatoshi(std::max(CAmount{0}, remainder));
+                }
+            }
+        });
+    });
+}
+
+CAmount WalletQmlModel::availableBalanceForCurrentControl() const
+{
+    if (!m_coin_control.HasSelected()) {
+        return m_cached_available_balance;
+    }
+    if (m_cached_selected_available_balance.has_value()) {
+        return *m_cached_selected_available_balance;
+    }
+    return m_coins_list_model ? m_coins_list_model->totalSelectedSatoshi() : 0;
 }
 
 void WalletQmlModel::beginShutdown(bool remove_wallet)
@@ -868,11 +1015,12 @@ void WalletQmlModel::beginShutdown(bool remove_wallet)
     if (m_fee_estimate_task) m_fee_estimate_task->stop();
     if (m_external_signer_task) m_external_signer_task->stop();
     if (m_receive_reload_task) m_receive_reload_task->stop();
+    if (m_send_task) m_send_task->stop();
+    if (m_psbt_save_task) m_psbt_save_task->stop();
     if (m_bump_transaction_model) m_bump_transaction_model->detachWallet();
     if (m_security_model) m_security_model->stop();
     if (m_backup_model) m_backup_model->stop();
     if (m_imported_psbt_model) m_imported_psbt_model->detachWallet();
-    m_wallet = nullptr;
     m_sign_verify_message_model->detachWallet();
     m_sign_verify_message_model->setSecurityStateChangedFn({});
     if (m_session) {
@@ -976,7 +1124,7 @@ bool WalletQmlModel::sendDraftSweepsWallet() const
 
 void WalletQmlModel::useMaximum()
 {
-    if (!m_wallet || !m_send_recipients || !m_send_recipients->currentRecipient()) return;
+    if (!m_session || !m_send_recipients || !m_send_recipients->currentRecipient()) return;
     setMaximumRecipient(m_send_recipients->currentRecipient());
     scheduleFeeEstimates();
 }
@@ -1010,19 +1158,52 @@ void WalletQmlModel::updateMaximumAmount()
 
 void WalletQmlModel::setCustomFeeTarget(unsigned int target)
 {
-    if (!m_wallet || target < 1 || target > 1008) return;
+    if (!m_session || target < 1 || target > 1008) return;
     wallet::CCoinControl control{m_coin_control};
     control.m_feerate.reset();
     control.m_confirm_target = target;
     ApplyRegtestStaticFeeOverride(control);
-    const CAmount rate = control.m_feerate ? control.m_feerate->GetFeePerK()
-        : m_wallet->getMinimumFee(FEE_RATE_BASIS_VBYTES, control, nullptr, nullptr);
     setCustomFeeEnabled(true);
-    // Leave an unavailable estimate blank instead of suggesting a zero fee.
-    setCustomFeeRate(rate > 0 ? QString::number(rate / 1000.0, 'f', 3) : QString{});
     // Explicit slider selection takes precedence over an inferred target when
     // several targets currently have the same estimated fee rate.
     setFeeTargetBlocks(target);
+    if (control.m_feerate) {
+        const CAmount rate = control.m_feerate->GetFeePerK();
+        ++m_custom_fee_lookup_id;
+        const bool was_valid = customFeeRateValid();
+        const QString formatted = rate > 0 ? QString::number(rate / 1000.0, 'f', 3) : QString{};
+        if (m_custom_fee_rate != formatted) {
+            m_custom_fee_rate = formatted;
+            m_custom_fee_estimate.reset();
+            Q_EMIT customFeeRateChanged();
+            if (was_valid != customFeeRateValid()) Q_EMIT customFeeRateValidChanged();
+            Q_EMIT estimatedFeeChanged();
+            Q_EMIT sendAmountExhaustsBalanceChanged();
+            scheduleFeeEstimates();
+        }
+        return;
+    }
+
+    const quint64 lookup_id = ++m_custom_fee_lookup_id;
+    const QPointer<WalletQmlModel> guard{this};
+    m_session->postCore([guard, lookup_id, control](interfaces::Wallet& wallet) {
+        const CAmount rate = wallet.getMinimumFee(FEE_RATE_BASIS_VBYTES, control, nullptr, nullptr);
+        guithread::PostToGui([guard, lookup_id, rate] {
+            if (!guard || guard->m_stopping || lookup_id != guard->m_custom_fee_lookup_id) return;
+            const bool was_valid = guard->customFeeRateValid();
+            // Leave an unavailable estimate blank instead of suggesting a zero fee.
+            const QString formatted = rate > 0 ? QString::number(rate / 1000.0, 'f', 3) : QString{};
+            if (guard->m_custom_fee_rate != formatted) {
+                guard->m_custom_fee_rate = formatted;
+                guard->m_custom_fee_estimate.reset();
+                Q_EMIT guard->customFeeRateChanged();
+                if (was_valid != guard->customFeeRateValid()) Q_EMIT guard->customFeeRateValidChanged();
+                Q_EMIT guard->estimatedFeeChanged();
+                Q_EMIT guard->sendAmountExhaustsBalanceChanged();
+                guard->scheduleFeeEstimates();
+            }
+        });
+    });
 }
 
 CFeeRate WalletQmlModel::dustRelayFee() const
@@ -1032,14 +1213,11 @@ CFeeRate WalletQmlModel::dustRelayFee() const
 
 bool WalletQmlModel::sendAmountExhaustsBalance() const
 {
-    if (!m_wallet || !m_send_recipients || !m_send_recipients->allValid()) {
+    if (!m_session || !m_send_recipients || !m_send_recipients->allValid()) {
         return false;
     }
 
-    wallet::CCoinControl coin_control{m_coin_control};
-    ApplySelectedInputsPolicy(coin_control);
-
-    const CAmount balance{m_wallet->getAvailableBalance(coin_control)};
+    const CAmount balance{availableBalanceForCurrentControl()};
     const CAmount total_amount{m_send_recipients->totalAmountSatoshi()};
     if (total_amount > balance) {
         return true;
@@ -2413,10 +2591,8 @@ void WalletQmlModel::scheduleFeeEstimates()
 
     // Until a destination is entered, show the gross remainder. A valid
     // address enables the sendall preview, which replaces it with the net amount.
-    if (m_wallet && m_maximum_recipient && m_maximum_recipient->address()->address().isEmpty()) {
-        wallet::CCoinControl control{m_coin_control};
-        ApplySelectedInputsPolicy(control);
-        CAmount remainder = m_wallet->getAvailableBalance(control);
+    if (m_session && m_maximum_recipient && m_maximum_recipient->address()->address().isEmpty()) {
+        CAmount remainder = availableBalanceForCurrentControl();
         for (const auto* recipient : m_send_recipients->recipients()) {
             if (recipient != m_maximum_recipient) remainder -= recipient->cAmount();
         }
@@ -2424,7 +2600,7 @@ void WalletQmlModel::scheduleFeeEstimates()
         m_maximum_recipient->amount()->setSatoshi(std::max(CAmount{0}, remainder));
     }
 
-    if (!m_wallet || !m_send_recipients || !BuildRecipients(*m_send_recipients, m_maximum_recipient).has_value()) {
+    if (!m_session || !m_send_recipients || !BuildRecipients(*m_send_recipients, m_maximum_recipient).has_value()) {
         clearFeeEstimates();
         return;
     }
@@ -2460,7 +2636,7 @@ void WalletQmlModel::scheduleFeeEstimates()
 
 void WalletQmlModel::requestFeeEstimatesNow()
 {
-    if (!m_wallet || !m_send_recipients) {
+    if (!m_session || !m_send_recipients) {
         clearFeeEstimates();
         return;
     }
@@ -2601,54 +2777,34 @@ bool WalletQmlModel::prepareTransactionWithPassphrase(const QString& passphrase)
 
 bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> passphrase)
 {
-    clearTransactionStatus();
-    if (m_wallet && !available()) {
+    auto clear_passphrase = [&passphrase] {
         if (passphrase.has_value()) {
             QmlUtil::ClearSecureString(*passphrase);
             passphrase.reset();
         }
-        setTransactionStatus(tr("This wallet is closing."));
+    };
+    auto fail_sync = [this, &clear_passphrase](const QString& error, bool needs_unlock = false) {
+        clear_passphrase();
+        setTransactionStatus(error, needs_unlock);
+        Q_EMIT prepareTransactionFinished(false, needs_unlock, error);
         return false;
-    }
-    if (!m_wallet || !m_send_recipients || m_send_recipients->recipients().empty()) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        setTransactionStatus(tr("Enter at least one valid recipient to continue."));
-        return false;
-    }
+    };
 
+    clearTransactionStatus();
+    if (m_session && !available()) {
+        return fail_sync(tr("This wallet is closing."));
+    }
+    if (!m_session || !m_send_task || !m_send_recipients || m_send_recipients->recipients().empty()) {
+        return fail_sync(tr("Enter at least one valid recipient to continue."));
+    }
     if (!m_send_recipients->allValid()) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        setTransactionStatus(m_send_recipients->validationError());
-        return false;
+        return fail_sync(m_send_recipients->validationError());
     }
 
     const auto vec_send = BuildRecipients(*m_send_recipients, m_maximum_recipient);
     if (!vec_send.has_value()) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        setTransactionStatus(tr("Enter at least one valid recipient to continue."));
-        return false;
+        return fail_sync(tr("Enter at least one valid recipient to continue."));
     }
-
-    if (!m_wallet->privateKeysDisabled() && m_wallet->isCrypted() && m_wallet->isLocked() && !passphrase.has_value()) {
-        refreshSecurityState();
-        setTransactionStatus(tr("Enter your wallet password to prepare this transaction."), true);
-        return false;
-    }
-
-    bool relock{false};
-    if (!unlockForAction(passphrase, relock)) {
-        return false;
-    }
-    WalletRelockGuard relock_guard{*m_wallet, [this] { refreshSecurityState(); }, relock};
 
     CAmount total = 0;
     for (const auto& recipient : *vec_send) {
@@ -2660,7 +2816,7 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
     if (m_custom_fee_enabled) {
         const auto custom_fee_rate_per_kvb = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_session.get()));
         if (!custom_fee_rate_per_kvb.has_value()) {
-            return false;
+            return fail_sync(QString{});
         }
         coin_control.m_confirm_target.reset();
         coin_control.m_feerate = CFeeRate{*custom_fee_rate_per_kvb};
@@ -2673,61 +2829,163 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
         ApplyRegtestStaticFeeOverride(coin_control);
     }
 
-    CAmount balance = m_wallet->getAvailableBalance(coin_control);
-    if (!m_maximum_recipient && balance < total) {
-        relock_guard.relock();
-        setTransactionStatus(coin_control.HasSelected()
-            ? tr("Selected inputs do not cover the amount plus fee")
-            : tr("The wallet does not have enough balance for this transaction."));
+    const int maximum_index = m_maximum_recipient ? m_send_recipients->recipients().indexOf(m_maximum_recipient) : -1;
+    QSet<QString> reviewed_addresses;
+    for (const auto* recipient : m_send_recipients->recipients()) {
+        if (recipient) reviewed_addresses.insert(recipient->address()->address());
+    }
+    const unsigned int review_target_blocks = feeTargetBlocks();
+    const QString review_fee_rate = estimatedFeeRate();
+
+    struct PrepareResult {
+        bool ok{false};
+        bool needs_unlock{false};
+        bool refresh_security{false};
+        QString error;
+        CTransactionRef tx;
+        CAmount fee{0};
+        std::optional<unsigned int> change_pos;
+        bool sweeps_wallet{false};
+        QVariantMap raw_flow;
+    };
+
+    auto session = m_session;
+    const QPointer<WalletQmlModel> guard{this};
+    auto secret = std::make_shared<std::optional<SecureString>>(std::move(passphrase));
+    const bool accepted = m_send_task->run(
+        [session, guard, vec_send = *vec_send, coin_control, total, maximum_index,
+         reviewed_addresses = std::move(reviewed_addresses), secret]() mutable -> PrepareResult {
+            PrepareResult out;
+            auto clear_secret = [&secret] {
+                if (secret && secret->has_value()) {
+                    QmlUtil::ClearSecureString(**secret);
+                    secret->reset();
+                }
+            };
+            auto* wallet = session->unsafeWalletForCoreStrand();
+            if (!wallet) {
+                clear_secret();
+                out.error = tr("This wallet is closing.");
+                return out;
+            }
+            if (!wallet->privateKeysDisabled() && wallet->isCrypted() && wallet->isLocked() && !secret->has_value()) {
+                out.needs_unlock = true;
+                out.refresh_security = true;
+                out.error = tr("Enter your wallet password to prepare this transaction.");
+                return out;
+            }
+
+            bool relock{false};
+            if (secret->has_value()) {
+                const auto unlock_res = TryUnlockWithPassphrase(*wallet, **secret);
+                secret->reset();
+                if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
+                    out.error = tr("The wallet password you entered was incorrect.");
+                    return out;
+                }
+                if (unlock_res == WalletUnlockResult::UnlockedNowRelockRequired) {
+                    relock = true;
+                    out.refresh_security = true;
+                }
+            }
+            WalletRelockGuard relock_guard{*wallet, [guard] {
+                guithread::PostToGui([guard] {
+                    if (guard && !guard->m_stopping) guard->refreshSecurityState();
+                });
+            }, relock};
+
+            const CAmount balance = wallet->getAvailableBalance(coin_control);
+            if (maximum_index < 0 && balance < total) {
+                relock_guard.relock();
+                out.error = coin_control.HasSelected()
+                    ? tr("Selected inputs do not cover the amount plus fee")
+                    : tr("The wallet does not have enough balance for this transaction.");
+                return out;
+            }
+
+            const bool sign = !wallet->privateKeysDisabled();
+            const auto result = maximum_index >= 0
+                ? CreateSendAllTransaction(*wallet, vec_send, coin_control, maximum_index, sign)
+                : wallet->createTransaction(vec_send, coin_control, sign, /*change_pos=*/std::nullopt);
+            if (!result) {
+                relock_guard.relock();
+                out.error = LocalizedString(util::ErrorString(result));
+                return out;
+            }
+
+            out.ok = true;
+            out.tx = result->tx;
+            out.fee = result->fee;
+            out.change_pos = result->change_pos;
+            out.sweeps_wallet = !result->change_pos && TransactionSweepsAvailableFunds(*wallet, *result->tx, coin_control);
+            out.raw_flow = BuildRawTransactionFlowOnStrand(*wallet, result->tx, /*psbt=*/nullptr, reviewed_addresses);
+            relock_guard.relock();
+            return out;
+        },
+        [this, maximum_index, review_target_blocks, review_fee_rate](PrepareResult out) {
+            if (m_stopping) return;
+            if (out.refresh_security) refreshSecurityState();
+            if (!out.ok || !out.tx) {
+                setTransactionStatus(out.error, out.needs_unlock);
+                Q_EMIT prepareTransactionFinished(false, out.needs_unlock, out.error);
+                return;
+            }
+            if (maximum_index >= 0 && m_maximum_recipient && m_send_recipients &&
+                maximum_index < m_send_recipients->recipients().size() &&
+                static_cast<size_t>(maximum_index) < out.tx->vout.size()) {
+                // Fee estimates can change between editing and opening review.
+                // Show the recipient's actual output amount in the review as well.
+                QScopedValueRollback<bool> updating{m_updating_maximum, true};
+                m_maximum_recipient->amount()->setSatoshi(out.tx->vout[maximum_index].nValue);
+            }
+            delete m_current_transaction;
+            m_current_transaction = new WalletQmlModelTransaction(m_send_recipients, this);
+            m_current_psbt.reset();
+            m_current_transaction_raw_flow = std::move(out.raw_flow);
+            m_current_transaction_source = CurrentTransactionSource::SendDraft;
+            m_current_transaction_sweeps_wallet = out.sweeps_wallet;
+            m_current_transaction_can_send = true;
+            m_current_transaction_can_broadcast = false;
+            m_current_transaction_review_message.clear();
+            m_current_transaction->setWtx(out.tx);
+            if (!m_current_transaction->captureReviewedRecipients(*m_send_recipients)) {
+                delete m_current_transaction;
+                m_current_transaction = nullptr;
+                m_current_transaction_raw_flow.clear();
+                m_current_transaction_can_send = false;
+                const QString err = tr("Unable to match the prepared transaction's recipients.");
+                setTransactionStatus(err);
+                Q_EMIT prepareTransactionFinished(false, false, err);
+                return;
+            }
+            m_current_transaction->setTransactionFee(out.fee);
+            m_current_transaction->setReviewFeeDetails(review_target_blocks, review_fee_rate);
+            if (maximum_index >= 0) {
+                m_current_transaction->reassignAmounts(
+                    out.change_pos ? static_cast<int>(*out.change_pos) : -1);
+            }
+            m_current_transaction->setDisplayUnit(m_display_unit);
+            Q_EMIT currentTransactionChanged();
+            Q_EMIT prepareTransactionFinished(true, false, {});
+        },
+        [this](std::exception_ptr) {
+            if (m_stopping) return;
+            const QString err = tr("Failed to prepare transaction.");
+            setTransactionStatus(err);
+            Q_EMIT prepareTransactionFinished(false, false, err);
+        });
+
+    if (!accepted) {
+        if (secret && secret->has_value()) {
+            QmlUtil::ClearSecureString(**secret);
+            secret->reset();
+        }
+        const QString err = tr("Another transaction operation is already in progress.");
+        setTransactionStatus(err);
+        Q_EMIT prepareTransactionFinished(false, false, err);
         return false;
     }
-
-    const bool sign = !m_wallet->privateKeysDisabled();
-    const auto result = m_maximum_recipient
-        ? CreateSendAllTransaction(*m_wallet, *vec_send, coin_control, m_send_recipients->recipients().indexOf(m_maximum_recipient), sign)
-        : m_wallet->createTransaction(*vec_send, coin_control, sign, /*change_pos=*/std::nullopt);
-    if (result) {
-        const CTransactionRef& newTx = result->tx;
-        if (m_maximum_recipient) {
-            // Fee estimates can change between editing and opening review.
-            // Show the recipient's actual output amount in the review as well.
-            QScopedValueRollback<bool> updating{m_updating_maximum, true};
-            const int index = m_send_recipients->recipients().indexOf(m_maximum_recipient);
-            m_maximum_recipient->amount()->setSatoshi(newTx->vout[index].nValue);
-        }
-        if (m_current_transaction) {
-            delete m_current_transaction;
-        }
-        m_current_transaction = new WalletQmlModelTransaction(m_send_recipients, this);
-        m_current_psbt.reset();
-        m_current_transaction_source = CurrentTransactionSource::SendDraft;
-        m_current_transaction_sweeps_wallet = !result->change_pos && TransactionSweepsAvailableFunds(*m_wallet, *newTx, coin_control);
-        m_current_transaction_can_send = true;
-        m_current_transaction_can_broadcast = false;
-        m_current_transaction_review_message.clear();
-        m_current_transaction->setWtx(newTx);
-        if (!m_current_transaction->captureReviewedRecipients(*m_send_recipients)) {
-            delete m_current_transaction;
-            m_current_transaction = nullptr;
-            m_current_transaction_can_send = false;
-            setTransactionStatus(tr("Unable to match the prepared transaction's recipients."));
-            return false;
-        }
-        m_current_transaction->setTransactionFee(result->fee);
-        m_current_transaction->setReviewFeeDetails(feeTargetBlocks(), estimatedFeeRate());
-        if (m_maximum_recipient) {
-            m_current_transaction->reassignAmounts(
-                result->change_pos ? static_cast<int>(*result->change_pos) : -1);
-        }
-        m_current_transaction->setDisplayUnit(m_display_unit);
-        relock_guard.relock();
-        Q_EMIT currentTransactionChanged();
-        return true;
-    }
-
-    relock_guard.relock();
-    setTransactionStatus(LocalizedString(util::ErrorString(result)));
-    return false;
+    return true;
 }
 
 void WalletQmlModel::approveExternalSignerTransaction()
@@ -2854,452 +3112,588 @@ bool WalletQmlModel::sendTransactionWithPassphrase(const QString& passphrase)
 
 bool WalletQmlModel::broadcastCurrentTransaction()
 {
-    clearTransactionStatus();
-    if (m_wallet && !available()) {
-        setTransactionStatus(tr("This wallet is closing."));
+    auto fail_sync = [this](const QString& error) {
+        setTransactionStatus(error);
+        Q_EMIT broadcastTransactionFinished(false, {}, error);
         return false;
+    };
+
+    clearTransactionStatus();
+    if (m_session && !available()) {
+        return fail_sync(tr("This wallet is closing."));
+    }
+    if (m_broadcast_pending) {
+        return fail_sync(tr("A transaction broadcast is already in progress."));
     }
     if (!m_node_session || !m_current_transaction || !m_current_psbt || !m_current_transaction_can_broadcast) {
-        setTransactionStatus(tr("This transaction is not ready to broadcast."));
-        return false;
+        return fail_sync(tr("This transaction is not ready to broadcast."));
     }
 
     PartiallySignedTransaction psbt{*m_current_psbt};
     const node::PSBTAnalysis analysis{node::AnalyzePSBT(psbt)};
     if (!analysis.fee || *analysis.fee < 0) {
-        setTransactionStatus(tr("The transaction fee is missing or invalid."));
-        return false;
+        return fail_sync(tr("The transaction fee is missing or invalid."));
     }
 
     CMutableTransaction mutable_tx;
     if (!FinalizeAndExtractPSBT(psbt, mutable_tx)) {
-        setTransactionStatus(tr("This transaction is not fully signed."));
-        return false;
+        return fail_sync(tr("This transaction is not fully signed."));
     }
 
     const CTransactionRef tx{MakeTransactionRef(std::move(mutable_tx))};
-    std::string error_string;
-    const node::TransactionError error{
-        m_node_session->unsafeNodeForStrand().broadcastTransaction(tx, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFeePerK(), node::DEFAULT_MAX_RAW_TX_FEE_RATE, error_string)};
-    if (error != node::TransactionError::OK) {
-        QString message{QString::fromStdString(common::TransactionErrorString(error).translated)};
-        if (!error_string.empty()) {
-            message += QStringLiteral(": ") + QString::fromStdString(error_string);
+    m_broadcast_pending = true;
+    const QPointer<WalletQmlModel> guard{this};
+    const bool posted = m_node_session->postNode([guard, tx](interfaces::Node& node) {
+        std::string error_string;
+        const node::TransactionError error{
+            node.broadcastTransaction(tx, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFeePerK(), node::DEFAULT_MAX_RAW_TX_FEE_RATE, error_string)};
+        QString error_message;
+        if (error != node::TransactionError::OK) {
+            error_message = QString::fromStdString(common::TransactionErrorString(error).translated);
+            if (!error_string.empty()) {
+                error_message += QStringLiteral(": ") + QString::fromStdString(error_string);
+            }
+            error_message = tr("Transaction broadcast failed: %1").arg(error_message);
         }
-        setTransactionStatus(tr("Transaction broadcast failed: %1").arg(message));
-        return false;
+        guithread::PostToGui([guard, tx, error, error_message] {
+            if (!guard) return;
+            guard->m_broadcast_pending = false;
+            if (guard->m_stopping) return;
+            if (error != node::TransactionError::OK) {
+                guard->setTransactionStatus(error_message);
+                Q_EMIT guard->broadcastTransactionFinished(false, {}, error_message);
+                return;
+            }
+            const QString txid = QString::fromStdString(tx->GetHash().GetHex());
+            if (guard->m_current_transaction) {
+                guard->m_current_transaction->setWtx(tx);
+            }
+            guard->m_current_psbt.reset();
+            guard->m_current_transaction_source = CurrentTransactionSource::None;
+            guard->m_current_transaction_can_send = false;
+            guard->m_current_transaction_can_broadcast = false;
+            guard->m_current_transaction_review_message.clear();
+            guard->clearTransactionStatus();
+            guard->clearSelectedCoins();
+            Q_EMIT guard->currentTransactionChanged();
+            Q_EMIT guard->broadcastTransactionFinished(true, txid, {});
+        });
+    });
+    if (!posted) {
+        m_broadcast_pending = false;
+        return fail_sync(tr("Node is shutting down."));
     }
-
-    m_current_transaction->setWtx(tx);
-    m_current_psbt.reset();
-    m_current_transaction_source = CurrentTransactionSource::None;
-    m_current_transaction_can_send = false;
-    m_current_transaction_can_broadcast = false;
-    m_current_transaction_review_message.clear();
-    clearTransactionStatus();
-    clearSelectedCoins();
-    Q_EMIT currentTransactionChanged();
     return true;
 }
 
 bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphrase)
 {
+    auto clear_passphrase = [&passphrase] {
+        if (passphrase.has_value()) {
+            QmlUtil::ClearSecureString(*passphrase);
+            passphrase.reset();
+        }
+    };
+    auto fail_sync = [this, &clear_passphrase](const QString& error, bool needs_unlock = false) {
+        clear_passphrase();
+        setTransactionStatus(error, needs_unlock);
+        Q_EMIT sendTransactionFinished(false, {}, needs_unlock, error);
+        return false;
+    };
+
     clearTransactionStatus();
-    if (m_wallet && !available()) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        setTransactionStatus(tr("This wallet is closing."));
-        return false;
+    if (m_session && !available()) {
+        return fail_sync(tr("This wallet is closing."));
     }
-    if (!m_wallet || !m_current_transaction) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        setTransactionStatus(tr("Review a transaction before sending it."));
-        return false;
+    if (!m_session || !m_send_task || !m_current_transaction) {
+        return fail_sync(tr("Review a transaction before sending it."));
     }
 
-    if (m_current_psbt) {
-        if (!m_current_transaction_can_send) {
-            if (passphrase.has_value()) {
-                QmlUtil::ClearSecureString(*passphrase);
-                passphrase.reset();
-            }
-            setTransactionStatus(m_current_transaction_review_message.isEmpty()
-                ? tr("This transaction cannot be sent from this wallet.")
-                : m_current_transaction_review_message);
-            return false;
+    const bool has_psbt = m_current_psbt != nullptr;
+    if (has_psbt && !m_current_transaction_can_send) {
+        return fail_sync(m_current_transaction_review_message.isEmpty()
+            ? tr("This transaction cannot be sent from this wallet.")
+            : m_current_transaction_review_message);
+    }
+
+    CTransactionRef prepared_tx;
+    std::unique_ptr<PartiallySignedTransaction> psbt_copy;
+    if (has_psbt) {
+        psbt_copy = std::make_unique<PartiallySignedTransaction>(*m_current_psbt);
+    } else {
+        clear_passphrase();
+        prepared_tx = m_current_transaction->getWtx();
+        if (!prepared_tx) {
+            return fail_sync(tr("Review a transaction before sending it."));
         }
+    }
 
-        PartiallySignedTransaction psbt{*m_current_psbt};
-        CMutableTransaction mutable_tx;
-        PartiallySignedTransaction finalized_psbt{psbt};
-        bool complete{FinalizeAndExtractPSBT(finalized_psbt, mutable_tx)};
+    const QMap<QString, QString> recipient_labels =
+        (m_current_transaction_source == CurrentTransactionSource::SendDraft)
+            ? m_current_transaction->recipientLabels()
+            : QMap<QString, QString>{};
 
-        if (!complete) {
-            if (m_wallet->privateKeysDisabled() && !m_wallet->hasExternalSigner()) {
-                if (passphrase.has_value()) {
-                    QmlUtil::ClearSecureString(*passphrase);
-                    passphrase.reset();
+    struct SendResult {
+        bool ok{false};
+        bool needs_unlock{false};
+        bool refresh_security{false};
+        bool from_psbt{false};
+        QString error;
+        CTransactionRef signed_tx;
+    };
+
+    auto session = m_session;
+    const QPointer<WalletQmlModel> guard{this};
+    auto secret = std::make_shared<std::optional<SecureString>>(std::move(passphrase));
+    auto psbt_shared = std::shared_ptr<PartiallySignedTransaction>(std::move(psbt_copy));
+
+    const bool accepted = m_send_task->run(
+        [session, guard, has_psbt, prepared_tx, psbt_shared, recipient_labels, secret]() mutable -> SendResult {
+            SendResult out;
+            out.from_psbt = has_psbt;
+            auto clear_secret = [&secret] {
+                if (secret && secret->has_value()) {
+                    QmlUtil::ClearSecureString(**secret);
+                    secret->reset();
                 }
-                setTransactionStatus(tr("This wallet cannot sign transactions."));
-                return false;
-            }
-            if (!m_wallet->privateKeysDisabled() && m_wallet->isCrypted() && m_wallet->isLocked() && !passphrase.has_value()) {
-                setTransactionStatus(tr("Enter your wallet password to send this transaction."), true);
-                return false;
+            };
+            auto* wallet = session->unsafeWalletForCoreStrand();
+            if (!wallet) {
+                clear_secret();
+                out.error = tr("This wallet is closing.");
+                return out;
             }
 
-            bool relock{false};
-            if (!unlockForAction(passphrase, relock)) {
-                return false;
-            }
-            WalletRelockGuard relock_guard{*m_wallet, [this] { refreshSecurityState(); }, relock};
+            if (has_psbt && psbt_shared) {
+                PartiallySignedTransaction psbt{*psbt_shared};
+                CMutableTransaction mutable_tx;
+                PartiallySignedTransaction finalized_psbt{psbt};
+                bool complete{FinalizeAndExtractPSBT(finalized_psbt, mutable_tx)};
 
-            size_t signed_inputs{0};
-            const std::optional<common::PSBTError> fill_error{
-                m_wallet->fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
-            if (fill_error) {
-                setTransactionStatus(PsbtQmlModel::PsbtErrorText(*fill_error));
-                return false;
+                if (!complete) {
+                    if (wallet->privateKeysDisabled() && !wallet->hasExternalSigner()) {
+                        clear_secret();
+                        out.error = tr("This wallet cannot sign transactions.");
+                        return out;
+                    }
+                    if (!wallet->privateKeysDisabled() && wallet->isCrypted() && wallet->isLocked() && !secret->has_value()) {
+                        out.needs_unlock = true;
+                        out.refresh_security = true;
+                        out.error = tr("Enter your wallet password to send this transaction.");
+                        return out;
+                    }
+
+                    bool relock{false};
+                    if (secret->has_value()) {
+                        const auto unlock_res = TryUnlockWithPassphrase(*wallet, **secret);
+                        secret->reset();
+                        if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
+                            out.error = tr("The wallet password you entered was incorrect.");
+                            return out;
+                        }
+                        if (unlock_res == WalletUnlockResult::UnlockedNowRelockRequired) {
+                            relock = true;
+                            out.refresh_security = true;
+                        }
+                    }
+                    WalletRelockGuard relock_guard{*wallet, [guard] {
+                        guithread::PostToGui([guard] {
+                            if (guard && !guard->m_stopping) guard->refreshSecurityState();
+                        });
+                    }, relock};
+
+                    size_t signed_inputs{0};
+                    const std::optional<common::PSBTError> fill_error{
+                        wallet->fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
+                    if (fill_error) {
+                        out.error = PsbtQmlModel::PsbtErrorText(*fill_error);
+                        return out;
+                    }
+                    if (!complete || !FinalizeAndExtractPSBT(psbt, mutable_tx)) {
+                        out.error = tr("Only PSBTs this wallet can fully sign are supported right now.");
+                        return out;
+                    }
+                    relock_guard.relock();
+                } else {
+                    clear_secret();
+                }
+
+                const CTransactionRef signed_tx{MakeTransactionRef(std::move(mutable_tx))};
+                wallet->commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
+                SaveSentRecipientLabelsOnStrand(*wallet, recipient_labels);
+                out.ok = true;
+                out.signed_tx = signed_tx;
+                return out;
             }
-            if (!complete || !FinalizeAndExtractPSBT(psbt, mutable_tx)) {
-                setTransactionStatus(tr("Only PSBTs this wallet can fully sign are supported right now."));
-                return false;
+
+            clear_secret();
+            if (wallet->privateKeysDisabled() && !wallet->hasExternalSigner()) {
+                out.error = tr("This wallet cannot sign transactions.");
+                return out;
             }
-            relock_guard.relock();
-        } else if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
+
+            wallet->commitTransaction(/*tx=*/prepared_tx, /*messages=*/{});
+            SaveSentRecipientLabelsOnStrand(*wallet, recipient_labels);
+            out.ok = true;
+            out.signed_tx = prepared_tx;
+            return out;
+        },
+        [this](SendResult out) {
+            if (m_stopping) return;
+            if (out.refresh_security) refreshSecurityState();
+            if (!out.ok || !out.signed_tx) {
+                setTransactionStatus(out.error, out.needs_unlock);
+                Q_EMIT sendTransactionFinished(false, {}, out.needs_unlock, out.error);
+                return;
+            }
+            const QString txid = QString::fromStdString(out.signed_tx->GetHash().GetHex());
+            if (out.from_psbt) {
+                if (m_current_transaction) {
+                    m_current_transaction->setWtx(out.signed_tx);
+                }
+                m_current_psbt.reset();
+                m_current_transaction_source = CurrentTransactionSource::None;
+                m_current_transaction_can_send = true;
+                m_current_transaction_can_broadcast = false;
+                m_current_transaction_review_message.clear();
+            } else {
+                m_current_transaction_source = CurrentTransactionSource::None;
+            }
+            clearTransactionStatus();
+            clearSelectedCoins();
+            Q_EMIT sendTransactionFinished(true, txid, false, {});
+        },
+        [this](std::exception_ptr) {
+            if (m_stopping) return;
+            const QString err = tr("Failed to send transaction.");
+            setTransactionStatus(err);
+            Q_EMIT sendTransactionFinished(false, {}, false, err);
+        });
+
+    if (!accepted) {
+        if (secret && secret->has_value()) {
+            QmlUtil::ClearSecureString(**secret);
+            secret->reset();
         }
-
-        const CTransactionRef signed_tx{MakeTransactionRef(std::move(mutable_tx))};
-        m_wallet->commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
-        saveSentRecipientLabels();
-        m_current_transaction->setWtx(signed_tx);
-        m_current_psbt.reset();
-        m_current_transaction_source = CurrentTransactionSource::None;
-        m_current_transaction_can_send = true;
-        m_current_transaction_can_broadcast = false;
-        m_current_transaction_review_message.clear();
-        clearTransactionStatus();
-        clearSelectedCoins();
-        return true;
-    }
-
-    if (passphrase.has_value()) {
-        QmlUtil::ClearSecureString(*passphrase);
-        passphrase.reset();
-    }
-
-    CTransactionRef signed_tx = m_current_transaction->getWtx();
-    if (!signed_tx) {
-        setTransactionStatus(tr("Review a transaction before sending it."));
+        const QString err = tr("Another transaction operation is already in progress.");
+        setTransactionStatus(err);
+        Q_EMIT sendTransactionFinished(false, {}, false, err);
         return false;
     }
-
-    if (m_wallet->privateKeysDisabled() && !m_wallet->hasExternalSigner()) {
-        setTransactionStatus(tr("This wallet cannot sign transactions."));
-        return false;
-    }
-
-    m_wallet->commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
-    saveSentRecipientLabels();
-    m_current_transaction_source = CurrentTransactionSource::None;
-
-    clearTransactionStatus();
-    clearSelectedCoins();
     return true;
 }
 
-void WalletQmlModel::saveSentRecipientLabels()
+bool WalletQmlModel::importPsbtFromFile(const QString& path)
 {
-    if (m_current_transaction_source != CurrentTransactionSource::SendDraft) return;
+    auto fail_sync = [this](const QString& error) {
+        if (m_imported_psbt_model && !error.isEmpty()) {
+            m_imported_psbt_model->setError(error);
+        }
+        Q_EMIT psbtImportFinished(PsbtImportResult::PsbtUnsupported);
+        return false;
+    };
 
-    // Activity resolves outgoing notes through the address book, as the Qt
-    // wallet does. Persist only user-provided notes after the transaction is
-    // committed; do not relabel payment requests or write generated headings.
-    for (auto it = m_current_transaction->recipientLabels().cbegin();
-         it != m_current_transaction->recipientLabels().cend(); ++it) {
-        const CTxDestination destination{DecodeDestination(it.key().toStdString())};
-        if (!IsValidDestination(destination)) continue;
-        std::string old_label;
-        const bool exists = m_wallet->getAddress(destination, &old_label, nullptr);
-        const std::string label{it.value().toStdString()};
-        if (exists && old_label == label) continue;
-        // Preserve an existing address's purpose, including owned recipients.
-        m_wallet->setAddressBook(destination, label,
-            exists ? std::nullopt : std::optional{wallet::AddressPurpose::SEND});
-    }
-}
-
-WalletQmlModel::PsbtImportResult WalletQmlModel::importPsbtFromFile(const QString& path)
-{
     clearTransactionStatus();
     if (!m_imported_psbt_model) {
-        return PsbtImportResult::PsbtUnsupported;
-    }
-    if (m_wallet && !available()) {
-        m_imported_psbt_model->setError(tr("This wallet is closing."));
-        return PsbtImportResult::PsbtUnsupported;
-    }
-
-    CMutableTransaction empty_tx;
-    PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
-    const QString load_err{PsbtQmlModel::LoadPsbtFromFile(path, psbt)};
-    if (!load_err.isEmpty()) {
-        m_imported_psbt_model->setError(load_err);
-        return PsbtImportResult::PsbtUnsupported;
-    }
-
-    const auto unsigned_tx{psbt.GetUnsignedTx()};
-    if (m_wallet && unsigned_tx) {
-        const Txid psbt_txid{unsigned_tx->GetHash()};
-        interfaces::WalletTxStatus tx_status;
-        int num_blocks{0};
-        int64_t block_time{0};
-        if (m_wallet->tryGetTxStatus(psbt_txid, tx_status, num_blocks, block_time)) {
-            m_imported_psbt_model->setMatchedTxid(QString::fromStdString(psbt_txid.GetHex()));
-            return PsbtImportResult::TransactionAlreadyKnown;
-        }
-    }
-
-    PsbtImportResult result{PsbtImportResult::PsbtUnsupported};
-    QString reason;
-    if (tryImportPsbtToReview(psbt, result, reason)) {
-        m_imported_psbt_model->clear();
-        return result;
-    }
-
-    m_imported_psbt_model->setError(reason.isEmpty() ? tr("This PSBT is not supported yet.") : reason);
-    return PsbtImportResult::PsbtUnsupported;
-}
-
-QString WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
-{
-    if (m_wallet && !available()) {
-        return tr("This wallet is closing.");
-    }
-    if (!m_wallet || !m_current_transaction) {
-        return tr("No transaction is prepared.");
-    }
-    CTransactionRef& current_tx = m_current_transaction->getWtx();
-    if (!current_tx) {
-        return tr("No transaction is prepared.");
-    }
-
-    CMutableTransaction empty_tx;
-    PartiallySignedTransaction psbtx{empty_tx, /*version=*/2};
-    try {
-        if (m_current_psbt) {
-            psbtx = *m_current_psbt;
-            if (m_current_transaction_source == CurrentTransactionSource::ImportedPsbt) {
-                return PsbtQmlModel::SavePsbtToFile(psbtx, path);
-            }
-            if (!m_current_transaction_can_send) {
-                return PsbtQmlModel::SavePsbtToFile(psbtx, path);
-            }
-        } else {
-            CMutableTransaction mtx{*current_tx};
-            ClearTransactionInputScripts(mtx);
-            psbtx = PartiallySignedTransaction{mtx, /*version=*/2};
-        }
-
-        bool complete{false};
-        const auto err{m_wallet->fillPSBT({.sign = false, .bip32_derivs = true},
-                                          /*n_signed=*/nullptr, psbtx, complete)};
-        if (err) {
-            return PsbtQmlModel::PsbtErrorText(*err);
-        }
-    } catch (const std::runtime_error& err) {
-        return QString::fromStdString(err.what());
-    }
-
-    return PsbtQmlModel::SavePsbtToFile(psbtx, path);
-}
-
-bool WalletQmlModel::tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason)
-{
-    if (!m_wallet) {
-        reason = tr("No wallet is loaded.");
+        Q_EMIT psbtImportFinished(PsbtImportResult::PsbtUnsupported);
         return false;
     }
-    const auto unsigned_tx{psbt.GetUnsignedTx()};
-    if (!unsigned_tx) {
-        reason = tr("The PSBT does not contain an unsigned transaction.");
-        return false;
+    if (m_session && !available()) {
+        return fail_sync(tr("This wallet is closing."));
     }
-    if (unsigned_tx->vin.empty() || unsigned_tx->vout.empty()) {
-        reason = tr("The PSBT has no inputs or outputs.");
-        return false;
+    if (!m_session || !m_send_task) {
+        return fail_sync(tr("No wallet is loaded."));
     }
-    if (psbt.inputs.size() != unsigned_tx->vin.size() || psbt.outputs.size() != unsigned_tx->vout.size()) {
-        reason = tr("The PSBT is malformed.");
-        return false;
-    }
-
-    const bool spends_only_wallet_inputs{std::all_of(unsigned_tx->vin.begin(), unsigned_tx->vin.end(), [this](const CTxIn& input) {
-        return m_wallet->txinIsMine(input);
-    })};
-
-    PartiallySignedTransaction analysis_psbt{psbt};
-    bool complete{FinalizePSBT(analysis_psbt)};
-    size_t could_sign{0};
-    const std::optional<common::PSBTError> fill_error{
-        m_wallet->fillPSBT({.sign = false, .bip32_derivs = false}, &could_sign, analysis_psbt, complete)};
-    if (fill_error) {
-        reason = PsbtQmlModel::PsbtErrorText(*fill_error);
-        return false;
-    }
-    complete = FinalizePSBT(analysis_psbt);
-    const auto analysis_tx{analysis_psbt.GetUnsignedTx()};
-    if (!analysis_tx) {
-        reason = tr("The PSBT does not contain an unsigned transaction.");
-        return false;
-    }
-    std::optional<std::pair<int, int>> multisig_sig_info;
-    if (!complete) {
-        for (size_t i{0}; i < analysis_psbt.inputs.size(); ++i) {
-            if (auto info{PsbtQmlModel::MultisigPsbtInputSigInfo(analysis_psbt, i)}) {
-                multisig_sig_info = info;
-                break;
-            }
-        }
-    }
-
-    const node::PSBTAnalysis analysis{node::AnalyzePSBT(analysis_psbt)};
-    const bool fee_is_known{analysis.fee && *analysis.fee >= 0};
-    const size_t unsigned_inputs{CountPSBTUnsignedInputs(analysis_psbt)};
-    const bool wallet_has_signer{!m_wallet->privateKeysDisabled() || m_wallet->hasExternalSigner()};
-    const bool can_send{fee_is_known && !multisig_sig_info && spends_only_wallet_inputs && (complete || (wallet_has_signer && unsigned_inputs > 0 && could_sign >= unsigned_inputs))};
-    const bool can_broadcast{fee_is_known && complete};
-    const QString review_message{
-        !fee_is_known
-            ? tr("The transaction fee is missing or invalid. Add valid input information before broadcasting.")
-            : multisig_sig_info
-                ? tr("This transaction requires %1 of %2 signatures.").arg(multisig_sig_info->first).arg(multisig_sig_info->second)
-                : can_send || can_broadcast
-                    ? QString{}
-                    : tr("This wallet does not have the keys to sign this transaction.")};
 
     struct DraftRecipient {
         QString address;
         QString label;
         CAmount amount;
     };
-    std::vector<DraftRecipient> draft_recipients;
-    CAmount recipient_total{0};
-    for (const CTxOut& output : analysis_tx->vout) {
-        CTxDestination destination;
-        if (!ExtractDestination(output.scriptPubKey, destination)) {
-            if (output.nValue == 0 && output.scriptPubKey.IsUnspendable()) {
-                continue;
+    struct ImportResult {
+        PsbtImportResult status{PsbtImportResult::PsbtUnsupported};
+        QString error;
+        QString matched_txid;
+        std::vector<DraftRecipient> recipients;
+        CTransactionRef analysis_tx;
+        std::optional<CAmount> fee;
+        std::unique_ptr<PartiallySignedTransaction> psbt;
+        bool can_send{false};
+        bool can_broadcast{false};
+        QString review_message;
+        QVariantMap raw_flow;
+    };
+
+    auto session = m_session;
+    const bool accepted = m_send_task->run(
+        [session, path]() -> ImportResult {
+            ImportResult out;
+            auto* wallet = session->unsafeWalletForCoreStrand();
+            if (!wallet) {
+                out.error = tr("No wallet is loaded.");
+                return out;
             }
-            reason = tr("Only PSBTs with standard address outputs are supported right now.");
-            return false;
-        }
-        if (can_send && m_wallet->txoutIsMine(output)) {
-            continue;
-        }
-        const QString address{QString::fromStdString(EncodeDestination(destination))};
-        draft_recipients.push_back({address, GetAddressLabelOnStrand(*m_wallet, address), output.nValue});
-        recipient_total += output.nValue;
+
+            CMutableTransaction empty_tx;
+            PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
+            const QString load_err{PsbtQmlModel::LoadPsbtFromFile(path, psbt)};
+            if (!load_err.isEmpty()) {
+                out.error = load_err;
+                return out;
+            }
+
+            const auto unsigned_tx{psbt.GetUnsignedTx()};
+            if (!unsigned_tx) {
+                out.error = tr("The PSBT does not contain an unsigned transaction.");
+                return out;
+            }
+            const Txid psbt_txid{unsigned_tx->GetHash()};
+            interfaces::WalletTxStatus tx_status;
+            int num_blocks{0};
+            int64_t block_time{0};
+            if (wallet->tryGetTxStatus(psbt_txid, tx_status, num_blocks, block_time)) {
+                out.status = PsbtImportResult::TransactionAlreadyKnown;
+                out.matched_txid = QString::fromStdString(psbt_txid.GetHex());
+                return out;
+            }
+
+            if (unsigned_tx->vin.empty() || unsigned_tx->vout.empty()) {
+                out.error = tr("The PSBT has no inputs or outputs.");
+                return out;
+            }
+            if (psbt.inputs.size() != unsigned_tx->vin.size() || psbt.outputs.size() != unsigned_tx->vout.size()) {
+                out.error = tr("The PSBT is malformed.");
+                return out;
+            }
+
+            const bool spends_only_wallet_inputs{std::all_of(unsigned_tx->vin.begin(), unsigned_tx->vin.end(), [wallet](const CTxIn& input) {
+                return wallet->txinIsMine(input);
+            })};
+
+            PartiallySignedTransaction analysis_psbt{psbt};
+            bool complete{FinalizePSBT(analysis_psbt)};
+            size_t could_sign{0};
+            const std::optional<common::PSBTError> fill_error{
+                wallet->fillPSBT({.sign = false, .bip32_derivs = false}, &could_sign, analysis_psbt, complete)};
+            if (fill_error) {
+                out.error = PsbtQmlModel::PsbtErrorText(*fill_error);
+                return out;
+            }
+            complete = FinalizePSBT(analysis_psbt);
+            const auto analysis_tx{analysis_psbt.GetUnsignedTx()};
+            if (!analysis_tx) {
+                out.error = tr("The PSBT does not contain an unsigned transaction.");
+                return out;
+            }
+
+            std::optional<std::pair<int, int>> multisig_sig_info;
+            if (!complete) {
+                for (size_t i{0}; i < analysis_psbt.inputs.size(); ++i) {
+                    if (auto info{PsbtQmlModel::MultisigPsbtInputSigInfo(analysis_psbt, i)}) {
+                        multisig_sig_info = info;
+                        break;
+                    }
+                }
+            }
+
+            const node::PSBTAnalysis analysis{node::AnalyzePSBT(analysis_psbt)};
+            const bool fee_is_known{analysis.fee && *analysis.fee >= 0};
+            const size_t unsigned_inputs{CountPSBTUnsignedInputs(analysis_psbt)};
+            const bool wallet_has_signer{!wallet->privateKeysDisabled() || wallet->hasExternalSigner()};
+            const bool can_send{fee_is_known && !multisig_sig_info && spends_only_wallet_inputs && (complete || (wallet_has_signer && unsigned_inputs > 0 && could_sign >= unsigned_inputs))};
+            const bool can_broadcast{fee_is_known && complete};
+            const QString review_message{
+                !fee_is_known
+                    ? tr("The transaction fee is missing or invalid. Add valid input information before broadcasting.")
+                    : multisig_sig_info
+                        ? tr("This transaction requires %1 of %2 signatures.").arg(multisig_sig_info->first).arg(multisig_sig_info->second)
+                        : can_send || can_broadcast
+                            ? QString{}
+                            : tr("This wallet does not have the keys to sign this transaction.")};
+
+            CAmount recipient_total{0};
+            QSet<QString> reviewed_addresses;
+            for (const CTxOut& output : analysis_tx->vout) {
+                CTxDestination destination;
+                if (!ExtractDestination(output.scriptPubKey, destination)) {
+                    if (output.nValue == 0 && output.scriptPubKey.IsUnspendable()) {
+                        continue;
+                    }
+                    out.error = tr("Only PSBTs with standard address outputs are supported right now.");
+                    return out;
+                }
+                if (can_send && wallet->txoutIsMine(output)) {
+                    continue;
+                }
+                const QString address{QString::fromStdString(EncodeDestination(destination))};
+                reviewed_addresses.insert(address);
+                out.recipients.push_back({address, GetAddressLabelOnStrand(*wallet, address), output.nValue});
+                recipient_total += output.nValue;
+            }
+
+            if (out.recipients.empty()) {
+                out.error = tr("The PSBT does not have any recipient outputs to review.");
+                return out;
+            }
+            if (out.recipients.size() > 25) {
+                out.error = tr("The PSBT has more recipients than this send flow supports.");
+                return out;
+            }
+            if (recipient_total <= 0) {
+                out.error = tr("The PSBT does not send a positive amount.");
+                return out;
+            }
+
+            out.analysis_tx = MakeTransactionRef(*analysis_tx);
+            out.fee = analysis.fee;
+            out.psbt = std::make_unique<PartiallySignedTransaction>(psbt);
+            out.can_send = can_send;
+            out.can_broadcast = can_broadcast;
+            out.review_message = review_message;
+            out.raw_flow = BuildRawTransactionFlowOnStrand(*wallet, out.analysis_tx, out.psbt.get(), reviewed_addresses);
+            out.status = can_send ? PsbtImportResult::WalletCanSign : PsbtImportResult::WalletCannotSign;
+            return out;
+        },
+        [this](ImportResult out) {
+            if (m_stopping || !m_imported_psbt_model) return;
+            if (out.status == PsbtImportResult::TransactionAlreadyKnown) {
+                m_imported_psbt_model->setMatchedTxid(out.matched_txid);
+                Q_EMIT psbtImportFinished(PsbtImportResult::TransactionAlreadyKnown);
+                return;
+            }
+            if (out.status == PsbtImportResult::PsbtUnsupported || !out.analysis_tx || !out.psbt) {
+                m_imported_psbt_model->setError(out.error.isEmpty() ? tr("This PSBT is not supported yet.") : out.error);
+                Q_EMIT psbtImportFinished(PsbtImportResult::PsbtUnsupported);
+                return;
+            }
+
+            m_send_recipients->clear();
+            for (size_t i{0}; i < out.recipients.size(); ++i) {
+                if (i > 0) {
+                    m_send_recipients->add();
+                }
+                SendRecipient* recipient{m_send_recipients->currentRecipient()};
+                recipient->setAddress(out.recipients[i].address);
+                recipient->setLabel(out.recipients[i].label);
+                recipient->amount()->setSatoshi(out.recipients[i].amount);
+                recipient->setMessage(QString());
+            }
+            m_send_recipients->setCurrentIndex(0);
+
+            delete m_current_transaction;
+            m_current_transaction = new WalletQmlModelTransaction(m_send_recipients, this);
+            m_current_transaction->setWtx(out.analysis_tx);
+            if (!m_current_transaction->captureReviewedRecipients(*m_send_recipients)) {
+                delete m_current_transaction;
+                m_current_transaction = nullptr;
+                m_current_transaction_raw_flow.clear();
+                m_imported_psbt_model->setError(tr("Unable to match the imported transaction's recipients."));
+                Q_EMIT psbtImportFinished(PsbtImportResult::PsbtUnsupported);
+                return;
+            }
+            if (out.fee) {
+                m_current_transaction->setTransactionFee(*out.fee);
+            }
+            m_current_transaction->setDisplayUnit(m_display_unit);
+            m_current_psbt = std::move(out.psbt);
+            m_current_transaction_raw_flow = std::move(out.raw_flow);
+            m_current_transaction_source = CurrentTransactionSource::ImportedPsbt;
+            m_current_transaction_can_send = out.can_send;
+            m_current_transaction_can_broadcast = out.can_broadcast;
+            m_current_transaction_review_message = out.review_message;
+            m_imported_psbt_model->clear();
+            Q_EMIT currentTransactionChanged();
+            Q_EMIT psbtImportFinished(out.status);
+        },
+        [this](std::exception_ptr) {
+            if (m_stopping || !m_imported_psbt_model) return;
+            m_imported_psbt_model->setError(tr("This PSBT is not supported yet."));
+            Q_EMIT psbtImportFinished(PsbtImportResult::PsbtUnsupported);
+        });
+
+    if (!accepted) {
+        return fail_sync(tr("Another transaction operation is already in progress."));
+    }
+    return true;
+}
+
+bool WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
+{
+    auto fail_sync = [this](const QString& error) {
+        Q_EMIT psbtSaveFinished(error);
+        return false;
+    };
+
+    if (m_session && !available()) {
+        return fail_sync(tr("This wallet is closing."));
+    }
+    if (!m_session || !m_psbt_save_task || !m_current_transaction) {
+        return fail_sync(tr("No transaction is prepared."));
+    }
+    CTransactionRef current_tx = m_current_transaction->getWtx();
+    if (!current_tx) {
+        return fail_sync(tr("No transaction is prepared."));
     }
 
-    if (draft_recipients.empty()) {
-        reason = tr("The PSBT does not have any recipient outputs to review.");
-        return false;
-    }
-    if (draft_recipients.size() > 25) {
-        reason = tr("The PSBT has more recipients than this send flow supports.");
-        return false;
-    }
-    if (recipient_total <= 0) {
-        reason = tr("The PSBT does not send a positive amount.");
-        return false;
-    }
+    const bool has_psbt = m_current_psbt != nullptr;
+    const bool skip_fill = has_psbt &&
+        (m_current_transaction_source == CurrentTransactionSource::ImportedPsbt || !m_current_transaction_can_send);
+    std::shared_ptr<PartiallySignedTransaction> psbt_copy =
+        has_psbt ? std::make_shared<PartiallySignedTransaction>(*m_current_psbt) : nullptr;
 
-    m_send_recipients->clear();
-    for (size_t i{0}; i < draft_recipients.size(); ++i) {
-        if (i > 0) {
-            m_send_recipients->add();
-        }
-        SendRecipient* recipient{m_send_recipients->currentRecipient()};
-        recipient->setAddress(draft_recipients[i].address);
-        recipient->setLabel(draft_recipients[i].label);
-        recipient->amount()->setSatoshi(draft_recipients[i].amount);
-        recipient->setMessage(QString());
-    }
-    m_send_recipients->setCurrentIndex(0);
+    auto session = m_session;
+    const bool accepted = m_psbt_save_task->run(
+        [session, path, current_tx, psbt_copy, skip_fill]() -> QString {
+            auto* wallet = session->unsafeWalletForCoreStrand();
+            if (!wallet) {
+                return tr("This wallet is closing.");
+            }
+            CMutableTransaction empty_tx;
+            PartiallySignedTransaction psbtx{empty_tx, /*version=*/2};
+            try {
+                if (psbt_copy) {
+                    psbtx = *psbt_copy;
+                    if (skip_fill) {
+                        return PsbtQmlModel::SavePsbtToFile(psbtx, path);
+                    }
+                } else {
+                    CMutableTransaction mtx{*current_tx};
+                    ClearTransactionInputScripts(mtx);
+                    psbtx = PartiallySignedTransaction{mtx, /*version=*/2};
+                }
 
-    if (m_current_transaction) {
-        delete m_current_transaction;
-    }
-    m_current_transaction = new WalletQmlModelTransaction(m_send_recipients, this);
-    m_current_transaction->setWtx(MakeTransactionRef(*analysis_tx));
-    if (!m_current_transaction->captureReviewedRecipients(*m_send_recipients)) {
-        delete m_current_transaction;
-        m_current_transaction = nullptr;
-        reason = tr("Unable to match the imported transaction's recipients.");
-        return false;
-    }
-    if (analysis.fee) {
-        m_current_transaction->setTransactionFee(*analysis.fee);
-    }
-    m_current_transaction->setDisplayUnit(m_display_unit);
-    m_current_psbt = std::make_unique<PartiallySignedTransaction>(psbt);
-    m_current_transaction_source = CurrentTransactionSource::ImportedPsbt;
-    m_current_transaction_can_send = can_send;
-    m_current_transaction_can_broadcast = can_broadcast;
-    m_current_transaction_review_message = review_message;
-    Q_EMIT currentTransactionChanged();
+                bool complete{false};
+                const auto err{wallet->fillPSBT({.sign = false, .bip32_derivs = true},
+                                                /*n_signed=*/nullptr, psbtx, complete)};
+                if (err) {
+                    return PsbtQmlModel::PsbtErrorText(*err);
+                }
+            } catch (const std::runtime_error& err) {
+                return QString::fromStdString(err.what());
+            }
 
-    result = can_send ? PsbtImportResult::WalletCanSign : PsbtImportResult::WalletCannotSign;
+            return PsbtQmlModel::SavePsbtToFile(psbtx, path);
+        },
+        [this](QString error) {
+            if (m_stopping) return;
+            Q_EMIT psbtSaveFinished(error);
+        },
+        [this](std::exception_ptr) {
+            if (m_stopping) return;
+            Q_EMIT psbtSaveFinished(tr("Failed to save PSBT."));
+        });
+
+    if (!accepted) {
+        return fail_sync(tr("Another PSBT save is already in progress."));
+    }
     return true;
 }
 
 QVariantMap WalletQmlModel::currentTransactionFlow() const
 {
-    if (!m_wallet || !m_current_transaction || !m_current_transaction->getWtx()) return {};
+    if (m_current_transaction_raw_flow.isEmpty()) return {};
 
-    const auto& tx = m_current_transaction->getWtx();
-    interfaces::WalletTx preview{};
-    preview.tx = tx;
-    preview.debit = 0;
-    std::vector<std::optional<CTxOut>> prevouts;
-    prevouts.reserve(tx->vin.size());
-    for (size_t i = 0; i < tx->vin.size(); ++i) {
-        const auto& input = tx->vin[i];
-        preview.txin_is_mine.push_back(m_wallet->txinIsMine(input));
-        preview.debit += m_wallet->getDebit(input);
-        const auto parent = m_wallet->getTx(input.prevout.hash);
-        if (parent && input.prevout.n < parent->vout.size()) {
-            prevouts.emplace_back(parent->vout[input.prevout.n]);
-        } else if (m_current_psbt && i < m_current_psbt->inputs.size()
-                   && !m_current_psbt->inputs[i].witness_utxo.IsNull()) {
-            prevouts.emplace_back(m_current_psbt->inputs[i].witness_utxo);
-        } else if (m_current_psbt && i < m_current_psbt->inputs.size()
-                   && m_current_psbt->inputs[i].non_witness_utxo
-                   && input.prevout.n < m_current_psbt->inputs[i].non_witness_utxo->vout.size()) {
-            prevouts.emplace_back(m_current_psbt->inputs[i].non_witness_utxo->vout[input.prevout.n]);
-        } else {
-            prevouts.emplace_back(std::nullopt);
-        }
-    }
-    for (const auto& output : tx->vout) {
-        const bool owned = m_wallet->txoutIsMine(output);
-        preview.txout_is_mine.push_back(owned);
-        CTxDestination destination;
-        const QString address = ExtractDestination(output.scriptPubKey, destination)
-            ? QString::fromStdString(EncodeDestination(destination)) : QString{};
-        const bool reviewed_recipient = m_current_transaction->isReviewedRecipient(address);
-        preview.txout_is_change.push_back(owned && !reviewed_recipient);
-    }
-    QVariantMap flow = BuildTransactionFlow(preview, prevouts);
-    if (flow.isEmpty()) return flow;
+    QVariantMap flow = m_current_transaction_raw_flow;
     const auto unit = QmlBitcoinUnits::fromDisplayUnit(m_display_unit);
     const auto format_amount = [unit](CAmount amount) -> QString {
         return QmlBitcoinUnits::formatForDisplay(unit, amount) + QLatin1Char(' ')
@@ -3311,10 +3705,6 @@ QVariantMap WalletQmlModel::currentTransactionFlow() const
             QVariantMap entry = value.toMap();
             if (entry.value(QStringLiteral("amountKnown")).toBool()) {
                 entry.insert(QStringLiteral("amount"), format_amount(entry.value(QStringLiteral("amountSat")).toLongLong()));
-            }
-            if (side == QStringLiteral("inputs") && entry.value(QStringLiteral("ownership")).toString() == QStringLiteral("wallet")) {
-                const QString label = GetAddressLabelOnStrand(*m_wallet, entry.value(QStringLiteral("address")).toString());
-                if (!label.isEmpty()) entry.insert(QStringLiteral("label"), label);
             }
             value = entry;
         }
@@ -3338,6 +3728,7 @@ void WalletQmlModel::discardCurrentTransaction()
     delete m_current_transaction;
     m_current_transaction = nullptr;
     m_current_psbt.reset();
+    m_current_transaction_raw_flow.clear();
     m_current_transaction_source = CurrentTransactionSource::None;
     m_current_transaction_can_send = false;
     m_current_transaction_can_broadcast = false;
@@ -3355,7 +3746,9 @@ void WalletQmlModel::selectCoin(const COutPoint& output)
     const bool was_selected{m_coin_control.IsSelected(output)};
     m_coin_control.Select(output);
     if (!was_selected) {
+        m_cached_selected_available_balance.reset();
         Q_EMIT sendAmountExhaustsBalanceChanged();
+        refreshSelectedBalance();
     }
     scheduleFeeEstimates();
 }
@@ -3365,7 +3758,9 @@ void WalletQmlModel::unselectCoin(const COutPoint& output)
     const bool was_selected{m_coin_control.IsSelected(output)};
     m_coin_control.UnSelect(output);
     if (was_selected) {
+        m_cached_selected_available_balance.reset();
         Q_EMIT sendAmountExhaustsBalanceChanged();
+        refreshSelectedBalance();
     }
     scheduleFeeEstimates();
 }
@@ -3391,8 +3786,10 @@ void WalletQmlModel::setSelectedCoins(const std::vector<COutPoint>& outputs)
     // Restoring a cancelled coin-picker edit preserves the maximum recipient.
     m_coin_control.UnSelectAll();
     for (const auto& output : outputs) m_coin_control.Select(output);
+    m_cached_selected_available_balance.reset();
     if (m_coins_list_model) m_coins_list_model->refreshSelection();
     Q_EMIT sendAmountExhaustsBalanceChanged();
+    refreshSelectedBalance();
     scheduleFeeEstimates();
 }
 
@@ -3434,31 +3831,40 @@ void WalletQmlModel::setCustomFeeRate(const QString& fee_rate)
 
     m_custom_fee_rate = trimmed_fee_rate;
     m_custom_fee_estimate.reset();
+    const quint64 lookup_id = ++m_custom_fee_lookup_id;
 
-    if (m_wallet) {
+    if (m_session) {
         if (const auto requested_rate = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_session.get()))) {
-            std::array<CAmount, CUSTOM_FEE_TARGETS.size()> target_rates{};
-            for (size_t i = 0; i < CUSTOM_FEE_TARGETS.size(); ++i) {
-                wallet::CCoinControl control{m_coin_control};
-                control.m_feerate.reset();
-                control.m_confirm_target = CUSTOM_FEE_TARGETS[i];
-                target_rates[i] = m_wallet->getMinimumFee(FEE_RATE_BASIS_VBYTES, control, nullptr, nullptr);
-            }
+            const wallet::CCoinControl base_control{m_coin_control};
+            const QPointer<WalletQmlModel> guard{this};
+            m_session->postCore([guard, lookup_id, base_control, requested = *requested_rate](interfaces::Wallet& wallet) {
+                std::array<CAmount, CUSTOM_FEE_TARGETS.size()> target_rates{};
+                for (size_t i = 0; i < CUSTOM_FEE_TARGETS.size(); ++i) {
+                    wallet::CCoinControl control{base_control};
+                    control.m_feerate.reset();
+                    control.m_confirm_target = CUSTOM_FEE_TARGETS[i];
+                    target_rates[i] = wallet.getMinimumFee(FEE_RATE_BASIS_VBYTES, control, nullptr, nullptr);
+                }
 
-            // When the estimator has no target-specific data, moving the thumb
-            // would imply a confirmation estimate we do not actually have.
-            if (std::any_of(target_rates.begin() + 1, target_rates.end(), [&](CAmount rate) {
-                    return rate != target_rates.front();
-                })) {
+                // When the estimator has no target-specific data, moving the thumb
+                // would imply a confirmation estimate we do not actually have.
+                if (!std::any_of(target_rates.begin() + 1, target_rates.end(), [&](CAmount rate) {
+                        return rate != target_rates.front();
+                    })) {
+                    return;
+                }
                 unsigned int inferred_target = CUSTOM_FEE_TARGETS.back();
                 for (size_t i = 0; i < CUSTOM_FEE_TARGETS.size(); ++i) {
-                    if (target_rates[i] > 0 && *requested_rate >= target_rates[i]) {
+                    if (target_rates[i] > 0 && requested >= target_rates[i]) {
                         inferred_target = CUSTOM_FEE_TARGETS[i];
                         break;
                     }
                 }
-                setFeeTargetBlocks(inferred_target);
-            }
+                guithread::PostToGui([guard, lookup_id, inferred_target] {
+                    if (!guard || guard->m_stopping || lookup_id != guard->m_custom_fee_lookup_id) return;
+                    guard->setFeeTargetBlocks(inferred_target);
+                });
+            });
         }
     }
 
@@ -3536,39 +3942,6 @@ void WalletQmlModel::subscribeToWalletSignals()
 void WalletQmlModel::refreshSecurityState()
 {
     if (m_security_model) m_security_model->refreshState();
-}
-
-bool WalletQmlModel::unlockForAction(std::optional<SecureString>& passphrase, bool& relock)
-{
-    relock = false;
-    if (!m_wallet) {
-        if (passphrase.has_value()) {
-            QmlUtil::ClearSecureString(*passphrase);
-            passphrase.reset();
-        }
-        return true;
-    }
-    if (!passphrase.has_value()) {
-        // Either the wallet is unlocked already (action proceeds), or it isn't
-        // and the caller asked for an unlock-less attempt — let the action fail
-        // downstream rather than blocking here.
-        return true;
-    }
-
-    const auto result{TryUnlockWithPassphrase(*m_wallet, *passphrase)};
-    passphrase.reset();
-    switch (result) {
-    case WalletUnlockResult::IncorrectPassphrase:
-        setTransactionStatus(tr("The wallet password you entered was incorrect."));
-        return false;
-    case WalletUnlockResult::AlreadyUnlocked:
-        return true;
-    case WalletUnlockResult::UnlockedNowRelockRequired:
-        relock = true;
-        refreshSecurityState();
-        return true;
-    }
-    return false;
 }
 
 void WalletQmlModel::clearTransactionStatus()
