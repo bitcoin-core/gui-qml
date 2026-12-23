@@ -526,7 +526,9 @@ def case_close_loaded_wallet_from_selector(harness, checkpoints):
 
     for wallet_name in wallet_names:
         rpc_call(harness.gui_rpc_port, "loadwallet", [wallet_name])
-    gui.wait_for_property("walletBadge", "text", wallet_names[-1], timeout_ms=20000)
+    # External RPC loads select the first wallet when none is active and preserve
+    # that selection when additional wallets are loaded externally.
+    gui.wait_for_property("walletBadge", "text", wallet_names[0], timeout_ms=20000)
 
     loaded_wallets = rpc_call(harness.gui_rpc_port, "listwallets")
     assert set(loaded_wallets) == set(wallet_names), f"Expected both wallets loaded, got {loaded_wallets}"

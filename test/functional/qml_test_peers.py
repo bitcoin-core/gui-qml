@@ -565,6 +565,7 @@ def test_unban_peer(gui, harness):
     gui.wait_for_property("bannedPeersPopup", "opened", True, timeout_ms=8000)
     print("  Opened Banned Peers popup")
 
+    gui.wait_for_property("unbanButton_0", "visible", True, timeout_ms=8000)
     gui.click("unbanButton_0")
     harness.wait_for_no_banned()
 

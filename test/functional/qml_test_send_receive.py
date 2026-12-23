@@ -309,6 +309,7 @@ def run_test(*, custom_fee_rate=None, save_screenshots=False, screenshot_root=No
                 gui.wait_for_property("coinSelectionPopup", "opened", True)
                 for coin in inputs[1:]:
                     gui.set_text("coinBrowserSearch", f"{coin['txid']}:{coin['vout']}")
+                    gui.wait_for_property("coinSelectionListView", "count", 1)
                     gui.click_list_item("coinSelectionListView", 0, "coinSelectionCheckbox")
                 gui.set_text("coinBrowserSearch", "")
                 gui.click("coinSelectionDoneButton")
@@ -667,18 +668,9 @@ def run_test(*, custom_fee_rate=None, save_screenshots=False, screenshot_root=No
         rpc_call(harness.gui_rpc_port, "createwallet", {"wallet_name": funding_wallet})
         funding_address = rpc_call(harness.gui_rpc_port, "getnewaddress", wallet=funding_wallet)
         rpc_call(harness.gui_rpc_port, "generatetoaddress", [101, funding_address])
-        gui.wait_for_property("walletBadge", "text", funding_wallet, timeout_ms=20000)
-        gui.click("walletBadge")
-        gui.wait_for_property("walletSelectPopup", "opened", True)
-        gui.wait_for_property("walletSelectList", "count", 2)
-        for row_index in range(2):
-            if gui.get_list_item_property(view_object_name="walletSelectList", row_index=row_index, prop="name") == GUI_WALLET_NAME:
-                gui.click_list_item(view_object_name="walletSelectList", row_index=row_index)
-                break
-        else:
-            raise AssertionError(f"Wallet {GUI_WALLET_NAME!r} missing from wallet picker")
-        gui.wait_for_property("walletBadge", "text", GUI_WALLET_NAME, timeout_ms=20000)
-        gui.wait_for_property("walletSelectPopup", "opened", False)
+        # External RPC wallet creation must not hijack the active GUI wallet.
+        gui.settle()
+        assert gui.get_property("walletBadge", "text") == GUI_WALLET_NAME
         rpc_call(harness.gui_rpc_port, "lockunspent", [True, [locked_input]], wallet=GUI_WALLET_NAME)
         rpc_call(harness.gui_rpc_port, "walletpassphrase", [review_password, 600], wallet=GUI_WALLET_NAME)
         gui.set_text("sendAddressInput", receiver_address)

@@ -133,9 +133,11 @@ def build_fixtures(harness):
     review_only_wallet = "psbt-review-only"
     source_wallet = "psbt-source"
 
+    # Create source_wallet first so it becomes the active GUI wallet and stays
+    # selected when the auxiliary fixture wallets are created via RPC.
+    create_wallet(harness.gui_rpc_port, source_wallet)
     create_wallet(harness.gui_rpc_port, recipient_wallet)
     create_wallet(harness.gui_rpc_port, review_only_wallet)
-    create_wallet(harness.gui_rpc_port, source_wallet)
 
     recipient_address_1 = rpc_call(
         harness.gui_rpc_port, "getnewaddress", ["psbt-destination-1"], wallet=recipient_wallet
