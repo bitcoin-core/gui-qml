@@ -269,8 +269,8 @@ bool BumpTransactionModel::confirmFeeBumpInternal(std::optional<SecureString> pa
             m_security_state_changed_fn();
         }
         if (out.outcome == CommitResult::Outcome::NeedsUnlock) {
-            setState(NeedsConfirmation);
             setUnlockRequired(out.error);
+            setState(NeedsConfirmation);
             return;
         }
         if (out.outcome == CommitResult::Outcome::Failed) {

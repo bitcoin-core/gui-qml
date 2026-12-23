@@ -85,12 +85,25 @@ SettingsPage {
         }
     }
 
+    property bool awaitingSave: false
+
     Connections {
         target: root.wallet
 
         function onSettingsErrorChanged() {
             root.successText = ""
             root.errorText = root.wallet ? root.wallet.settingsError : ""
+        }
+
+        function onSecurityStateChanged() {
+            if (!root.awaitingSave || !root.wallet) return
+            if (root.wallet.securityState === WalletQmlModel.SecuritySucceeded) {
+                root.awaitingSave = false
+                root.handleSaveResult(true)
+            } else if (root.wallet.securityState === WalletQmlModel.SecurityFailed) {
+                root.awaitingSave = false
+                root.handleSaveResult(false)
+            }
         }
     }
 
@@ -190,10 +203,14 @@ SettingsPage {
                         : acknowledgement.checked)
                 onClicked: {
                     root.clearResult()
-                    const ok = root.updating
+                    root.awaitingSave = true
+                    const accepted = root.updating
                         ? root.wallet.changeWalletPassphrase(currentPassword.text, newPassword.text)
                         : root.wallet.encryptWallet(newPassword.text)
-                    root.handleSaveResult(ok)
+                    if (!accepted) {
+                        root.awaitingSave = false
+                        root.handleSaveResult(false)
+                    }
                 }
             }
         }

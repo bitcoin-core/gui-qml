@@ -918,6 +918,14 @@ void WalletQmlModel::refreshBalance()
         }
         if (balances_changed || selected_changed) {
             Q_EMIT sendAmountExhaustsBalanceChanged();
+            if (m_maximum_recipient && m_maximum_recipient->address()->address().isEmpty()) {
+                CAmount remainder = availableBalanceForCurrentControl();
+                for (const auto* recipient : m_send_recipients->recipients()) {
+                    if (recipient != m_maximum_recipient) remainder -= recipient->cAmount();
+                }
+                QScopedValueRollback<bool> updating{m_updating_maximum, true};
+                m_maximum_recipient->amount()->setSatoshi(std::max(CAmount{0}, remainder));
+            }
         }
     });
 }
@@ -1098,6 +1106,7 @@ void WalletQmlModel::useMaximum()
 {
     if (!m_session || !m_send_recipients || !m_send_recipients->currentRecipient()) return;
     setMaximumRecipient(m_send_recipients->currentRecipient());
+    refreshBalance();
     scheduleFeeEstimates();
 }
 
@@ -2577,6 +2586,7 @@ void WalletQmlModel::scheduleFeeEstimates()
         }
         QScopedValueRollback<bool> updating{m_updating_maximum, true};
         m_maximum_recipient->amount()->setSatoshi(std::max(CAmount{0}, remainder));
+        refreshBalance();
     }
 
     if (!m_session || !m_send_recipients || !BuildRecipients(*m_send_recipients, m_maximum_recipient).has_value()) {
@@ -2642,12 +2652,26 @@ void WalletQmlModel::requestFeeEstimatesNow()
         Q_EMIT feeEstimateRevisionChanged();
     }
 
-    m_session->run(*m_fee_estimate_task, [remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb](interfaces::Wallet& wallet, const std::atomic_bool& cancelled) {
+    struct FeeEstimateResult {
         QHash<unsigned int, SendFeePreview> estimates;
         std::optional<SendFeePreview> custom_estimate;
+        CAmount balance{0};
+        CAmount available_balance{0};
+        std::optional<CAmount> selected_available_balance;
+    };
+
+    const quint64 selected_revision = m_selected_balance_revision;
+    m_session->run(*m_fee_estimate_task, [remainder_index, recipients = *recipients, base_coin_control, preview_change_type, custom_fee_enabled, custom_fee_rate_per_kvb](interfaces::Wallet& wallet, const std::atomic_bool& cancelled) {
+        FeeEstimateResult out;
 
         if (cancelled.load(std::memory_order_acquire)) {
-            return std::pair{std::move(estimates), std::move(custom_estimate)};
+            return out;
+        }
+
+        out.balance = wallet.getBalance();
+        out.available_balance = wallet.getAvailableBalance(wallet::CCoinControl{});
+        if (base_coin_control.HasSelected()) {
+            out.selected_available_balance = wallet.getAvailableBalance(base_coin_control);
         }
 
         for (const unsigned int target : STANDARD_FEE_TARGETS) {
@@ -2657,7 +2681,7 @@ void WalletQmlModel::requestFeeEstimatesNow()
                                                          base_coin_control,
                                                          preview_change_type,
                                                          target, remainder_index)) {
-                estimates.insert(target, *estimate);
+                out.estimates.insert(target, *estimate);
             }
         }
 
@@ -2667,13 +2691,32 @@ void WalletQmlModel::requestFeeEstimatesNow()
                                                                base_coin_control,
                                                                preview_change_type,
                                                                *custom_fee_rate_per_kvb, remainder_index)) {
-                custom_estimate = *estimate;
+                out.custom_estimate = *estimate;
             }
         }
 
-        return std::pair{std::move(estimates), std::move(custom_estimate)};
-    }, [this, request_id](std::pair<QHash<unsigned int, SendFeePreview>, std::optional<SendFeePreview>> result) {
-        applyFeeEstimates(result.first, result.second, request_id);
+        return out;
+    }, [this, request_id, selected_revision](FeeEstimateResult result) {
+        bool balances_changed{false};
+        bool selected_changed{false};
+        if (request_id == m_fee_estimate_request_id) {
+            balances_changed = (m_cached_balance != result.balance || m_cached_available_balance != result.available_balance);
+            if (selected_revision == m_selected_balance_revision && result.selected_available_balance.has_value()) {
+                selected_changed = (m_cached_selected_available_balance != result.selected_available_balance);
+                m_cached_selected_available_balance = result.selected_available_balance;
+            }
+            if (balances_changed) {
+                m_cached_balance = result.balance;
+                m_cached_available_balance = result.available_balance;
+            }
+        }
+        applyFeeEstimates(result.estimates, result.custom_estimate, request_id);
+        if (balances_changed) {
+            Q_EMIT balanceChanged();
+        }
+        if (balances_changed || selected_changed) {
+            Q_EMIT sendAmountExhaustsBalanceChanged();
+        }
     }, [this, request_id](std::exception_ptr) {
         applyFeeEstimates({}, {}, request_id);
     });
