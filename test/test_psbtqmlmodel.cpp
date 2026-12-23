@@ -18,9 +18,12 @@
 #include <psbt.h>
 #include <script/script.h>
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QThread>
 
+#include <atomic>
 #include <optional>
 #include <span>
 #include <string>
@@ -34,12 +37,16 @@ class PsbtTestWallet : public StubWallet
 public:
     bool private_keys_disabled{false};
     std::vector<bool> sign_args;
+    std::atomic<bool> saw_gui_thread{false};
 
     std::optional<common::PSBTError> fillPSBT(const common::PSBTFillOptions& options,
                                               size_t* n_signed,
                                               PartiallySignedTransaction&,
                                               bool& complete) override
     {
+        if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+            saw_gui_thread.store(true);
+        }
         sign_args.push_back(options.sign);
         if (n_signed) {
             *n_signed = 1;
@@ -188,6 +195,7 @@ void PsbtQmlModelTests::signUsesInjectedWallet()
     model.sign();
     QTRY_VERIFY(model.status().contains(QStringLiteral("Signed 1 input")));
     QCOMPARE(wallet->sign_args, std::vector<bool>({false, true, false}));
+    QVERIFY(!wallet->saw_gui_thread.load());
     model.detachWallet();
     session->close();
 }
@@ -219,7 +227,11 @@ void PsbtQmlModelTests::savePreservesPsbtMetadata()
 void PsbtQmlModelTests::broadcastsCompletePsbt()
 {
     MockNode node;
-    node.broadcast_transaction_fn = [](CTransactionRef, CAmount, CFeeRate, std::string&) {
+    std::atomic<bool> broadcast_on_gui{false};
+    node.broadcast_transaction_fn = [&broadcast_on_gui](CTransactionRef, CAmount, CFeeRate, std::string&) {
+        if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+            broadcast_on_gui.store(true);
+        }
         return node::TransactionError::OK;
     };
     TestNodeSession ts{node};
@@ -237,6 +249,7 @@ void PsbtQmlModelTests::broadcastsCompletePsbt()
     model.broadcast();
     QTRY_VERIFY(model.status().startsWith(QStringLiteral("Transaction broadcast successfully.")));
     QCOMPARE(node.calls.broadcastTransaction.load(), 1);
+    QVERIFY(!broadcast_on_gui.load());
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

@@ -9,8 +9,11 @@
 #include <qml/walletsession.h>
 #include <test/mocks/mockwallet.h>
 
+#include <QCoreApplication>
 #include <QSignalSpy>
+#include <QThread>
 
+#include <atomic>
 #include <memory>
 
 namespace {
@@ -124,15 +127,23 @@ private Q_SLOTS:
 
     void confirmFeeBump_signsAndCommits()
     {
+        std::atomic<bool> saw_gui_thread{false};
+        const auto check_off_gui = [&saw_gui_thread] {
+            if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+                saw_gui_thread.store(true);
+            }
+        };
         auto wallet = MakeBumpableWallet();
-        wallet->create_bump_transaction_fn = [](const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&,
+        wallet->create_bump_transaction_fn = [check_off_gui](const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&,
                                                 CAmount& old_fee, CAmount& new_fee, CMutableTransaction&) {
+            check_off_gui();
             old_fee = 500;
             new_fee = 1000;
             return true;
         };
-        wallet->sign_bump_transaction_fn = [](CMutableTransaction&) { return true; };
-        wallet->commit_bump_transaction_fn = [](const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid& bumped_txid) {
+        wallet->sign_bump_transaction_fn = [check_off_gui](CMutableTransaction&) { check_off_gui(); return true; };
+        wallet->commit_bump_transaction_fn = [check_off_gui](const Txid&, CMutableTransaction&&, std::vector<bilingual_str>&, Txid& bumped_txid) {
+            check_off_gui();
             bumped_txid = Txid::FromUint256(*uint256::FromHex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
             return true;
         };
@@ -145,6 +156,7 @@ private Q_SLOTS:
 
         QTRY_COMPARE(h.model.state(), BumpTransactionModel::Succeeded);
         QVERIFY(!h.model.newTxid().isEmpty());
+        QVERIFY(!saw_gui_thread.load());
     }
 
     void confirmFeeBump_signFailureDoesNotCommit()
