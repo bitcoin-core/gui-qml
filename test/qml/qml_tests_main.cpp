@@ -2571,6 +2571,23 @@ public:
     Q_INVOKABLE QString validateProxyLocation(const QString& location) const { return location.length() > 0 ? QString{} : QStringLiteral("Proxy location is required."); }
     Q_INVOKABLE bool commitProxyLocation(const QString&) { return true; }
     Q_INVOKABLE bool commitTorLocation(const QString&) { return true; }
+    Q_INVOKABLE bool commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                      bool tor_enabled, const QString& tor_address) {
+        auto* proxy_entry = qobject_cast<MockCoreSettingEntryModel*>(m_core_settings.entry(QStringLiteral("proxy")));
+        auto* onion_entry = qobject_cast<MockCoreSettingEntryModel*>(m_core_settings.entry(QStringLiteral("onion")));
+        if (proxy_entry && proxy_entry->canEdit()) {
+            const QString trimmed = proxy_address.trimmed();
+            if (!trimmed.isEmpty()) proxy_entry->commitAddress(trimmed);
+            proxy_entry->setEnabled(proxy_enabled);
+        }
+        if (onion_entry && onion_entry->canEdit()) {
+            const QString trimmed = tor_address.trimmed();
+            if (!trimmed.isEmpty()) onion_entry->commitAddress(trimmed);
+            onion_entry->setEnabled(tor_enabled);
+        }
+        Q_EMIT proxyDraftSaved(true);
+        return true;
+    }
     Q_INVOKABLE QString defaultProxyAddress() const { return QStringLiteral("127.0.0.1:9050"); }
     Q_INVOKABLE QString externalSignerPathValidationError(const QString&) const { return {}; }
     QObject* coreSettings() { return &m_core_settings; }
@@ -2698,6 +2715,7 @@ public:
 
 Q_SIGNALS:
     void settingsReadyChanged();
+    void proxyDraftSaved(bool ok);
     void settingsPendingChanged();
     void settingsErrorChanged();
     void validationPendingChanged();
