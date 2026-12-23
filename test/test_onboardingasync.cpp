@@ -3,11 +3,11 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <QtTest/QtTest>
+#include <qml/threadpool.h>
 
 #include <chainparams.h>
 #include <common/args.h>
 #include <init.h>
-#include <qml/backendexecutor.h>
 #include <qml/guiargs.h>
 #include <qml/models/onboardingoptionsmodel.h>
 #include <qml/onboarding_settings.h>
@@ -76,7 +76,8 @@ void OnboardingAsyncTests::prepareAfterShutdownReportsFailure()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     ArgsManager args;
-    OnboardingOptionsModel model(Arguments(directory.path()), false);
+    execution::ThreadPool test_pool;
+    OnboardingOptionsModel model(test_pool, Arguments(directory.path()), false);
     if (wait_for_preview) QTRY_VERIFY(!model.validationPending());
     QSignalSpy prepared(&model, &OnboardingOptionsModel::nodePrepared);
     QSignalSpy shutdown(&model, &OnboardingOptionsModel::shutdownFinished);
@@ -120,12 +121,10 @@ void OnboardingAsyncTests::shutdownDuringPreparationPreservesCompletion()
     QVERIFY2(args.ParseParameters(static_cast<int>(raw.size()), raw.data(), error), error.c_str());
     QSemaphore entered, release;
     std::atomic_int calls{0};
-    OnboardingOptionsModel model(argv, false);
+    execution::ThreadPool test_pool;
+    OnboardingOptionsModel model(test_pool, argv, false);
     const auto drain = qScopeGuard([&] {
         release.release();
-        bool drained{false};
-        BackendExecutor::shutdownAll(this, [&] { drained = true; });
-        QVERIFY(QTest::qWaitFor([&] { return drained; }, 5000));
     });
     QSignalSpy prepared(&model, &OnboardingOptionsModel::nodePrepared);
     QSignalSpy shutdown(&model, &OnboardingOptionsModel::shutdownFinished);
@@ -176,13 +175,12 @@ void OnboardingAsyncTests::shutdownObserverCanDestroyPreparedModel()
     args.ForceSetArg("-regtest", "1");
     args.ForceSetArg("-datadir", directory.path().toStdString());
     QSemaphore entered, release;
-    QPointer<OnboardingOptionsModel> model = new OnboardingOptionsModel(Arguments(directory.path()), false);
+    execution::ThreadPool test_pool;
+    QPointer<OnboardingOptionsModel> model = new OnboardingOptionsModel(test_pool, Arguments(directory.path()), false);
     const auto cleanup = qScopeGuard([&] {
         release.release();
-        bool drained{false};
-        BackendExecutor::shutdownAll(this, [&] { drained = true; });
-        QVERIFY(QTest::qWaitFor([&] { return drained; }, 5000));
         delete model.data();
+        test_pool.stopAndJoin();
     });
     int prepared{0};
     int shutdown{0};
@@ -268,7 +266,9 @@ void OnboardingAsyncTests::reselectCustomDataDirAfterRepair()
         }
     }
 
-    OnboardingOptionsModel model(Arguments(directory.path()), false);
+    execution::ThreadPool test_pool;
+
+    OnboardingOptionsModel model(test_pool, Arguments(directory.path()), false);
     QTRY_VERIFY(model.canFinish());
     QSignalSpy finished(&model, &OnboardingOptionsModel::dataDirSelectionFinished);
     QSignalSpy directory_changed(&model, &OnboardingOptionsModel::dataDirChanged);
@@ -312,7 +312,8 @@ void OnboardingAsyncTests::reselectCustomDataDirReloadsConfig()
     QVERIFY(directory.isValid());
     const QString config = directory.filePath("bitcoin.conf");
     QVERIFY(WriteFile(config, "listen=0\n"));
-    OnboardingOptionsModel model(Arguments(directory.path()), false);
+    execution::ThreadPool test_pool;
+    OnboardingOptionsModel model(test_pool, Arguments(directory.path()), false);
     QTRY_VERIFY(model.canFinish());
     QVERIFY(model.selectCustomDataDir(directory.path()));
     QTRY_VERIFY(model.canFinish());
@@ -338,7 +339,8 @@ void OnboardingAsyncTests::reselectDefaultDataDirRefreshesPreview()
 {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
-    OnboardingOptionsModel model(Arguments(directory.path()), false);
+    execution::ThreadPool test_pool;
+    OnboardingOptionsModel model(test_pool, Arguments(directory.path()), false);
     QTRY_VERIFY(model.canFinish());
     model.useDefaultDataDir();
     QTRY_VERIFY(!model.validationPending());
@@ -395,7 +397,8 @@ void OnboardingAsyncTests::blockedConfigReadKeepsGuiResponsiveAndRejectsStaleSel
         release.release();
         writer.join();
     });
-    OnboardingOptionsModel model(Arguments(first.path()), false);
+    execution::ThreadPool test_pool;
+    OnboardingOptionsModel model(test_pool, Arguments(first.path()), false);
     QVERIFY(model.validationPending());
     QTRY_VERIFY(entered.available() > 0);
     entered.acquire();

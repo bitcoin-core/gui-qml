@@ -311,8 +311,9 @@ def case_selector_skips_load_for_already_open_wallet(harness, checkpoints):
     dismiss_create_wallet_wizard(gui)
     wait_for_wallet_ready(harness, gui)
 
-    # Load both wallets via RPC so they become Open in the model.
-    for name in (wallet_a, wallet_b):
+    # Load both wallets via RPC so they become Open in the model. Load wallet_b
+    # first so it becomes the active wallet while wallet_a opens in the background.
+    for name in (wallet_b, wallet_a):
         rpc_call(harness.gui_rpc_port, "loadwallet", [name])
     gui.wait_for_property("walletBadge", "text", wallet_b, timeout_ms=20000)
     checkpoints.checkpoint("both wallets open via RPC", gui)

@@ -27,7 +27,6 @@
 #include <QFontDatabase>
 #include <QLocale>
 #include <QRegularExpression>
-#include <QSettings>
 #include <QSet>
 #include <QStringList>
 #include <QUrl>
@@ -53,7 +52,7 @@ QString FirstCommandToken(const QString& command)
         return {};
     }
     for (int i = 1; i <= 3; ++i) {
-        const QString captured = match.captured(i);
+        QString captured = match.captured(i);
         if (!captured.isEmpty()) {
             return captured;
         }
@@ -129,7 +128,7 @@ struct OptionsQmlModel::Snapshot {
     bool hide_amounts;
 };
 
-OptionsQmlModel::Snapshot OptionsQmlModel::readSnapshot(interfaces::Node& node, ArgsManager& args)
+OptionsQmlModel::Snapshot OptionsQmlModel::readSnapshot(interfaces::Node& node, ArgsManager& args, QSettings& settings)
 {
     Snapshot result;
     result.core = QmlCoreSettings::LoadDisplayValues(node, args);
@@ -161,7 +160,6 @@ OptionsQmlModel::Snapshot OptionsQmlModel::readSnapshot(interfaces::Node& node, 
         (QmlDataDir::HasExplicitDataDirArg(args) || QmlDataDir::IsDefaultDataDir(gui_data_dir))
         ? active_data_dir : gui_data_dir;
     if (!QmlDataDir::IsDefaultDataDir(result.data_dir)) result.custom_data_dir = result.data_dir;
-    QSettings settings;
     result.language = QString::fromStdString(SettingToString(QmlCoreSettings::DisplaySettingValue(node, args, QStringLiteral("lang"))).value_or(""));
     if (result.language.isEmpty() && !QmlCoreSettings::IsCommandLineOverridden(args, QStringLiteral("lang"))) {
         result.language = settings.value(SettingsKeys::LANGUAGE,
@@ -178,39 +176,55 @@ OptionsQmlModel::Snapshot OptionsQmlModel::readSnapshot(interfaces::Node& node, 
     return result;
 }
 
-OptionsQmlModel::OptionsQmlModel(interfaces::Node& node, ArgsManager& args)
-    : m_node{node}, m_args{args}
+OptionsQmlModel::OptionsQmlModel(NodeSession& session, PreferencesStore& preferences, ArgsManager& args)
+    : m_session{session},
+      m_preferences{preferences},
+      m_args{args},
+      m_alive{std::make_shared<std::atomic<OptionsQmlModel*>>(this)},
+      m_signer_task{preferences.strand(), execution::SingleFlightPolicy::CancelPrevious},
+      m_datadir_task{preferences.strand(), execution::SingleFlightPolicy::RejectIfBusy}
 {
     buildAvailableLanguages();
     resetDirtySnapshots();
     refreshCoreSettingStatuses();
-    connect(&m_executor, &BackendExecutor::drained, this, &OptionsQmlModel::shutdownFinished);
     m_core_settings.setBeforeChangeHandler([this](CoreSettingsModel::ChangeOrigin) {
         m_core_change_dirty_snapshot = dirtySnapshot();
     });
     m_core_settings.setAfterChangeHandler([this](const QmlCoreSettings::Change& change, CoreSettingsModel::ChangeOrigin) {
         if (!m_applying_snapshot) applyRuntimeCoreChange(change, m_core_change_dirty_snapshot);
     });
-    runCommand([](interfaces::Node&, ArgsManager&) { return QString{}; });
+    runCommand([](interfaces::Node&, ArgsManager&, QSettings&) { return QString{}; });
 }
 
 OptionsQmlModel::~OptionsQmlModel()
 {
-    // Normal application shutdown enrolls this worker before interrupting Core.
-    // Early startup failures and isolated model owners must preserve Node/Args
-    // until the accepted work drains too, while continuing GUI event delivery.
-    QEventLoop loop;
-    connect(&m_executor, &BackendExecutor::drained, &loop, &QEventLoop::quit);
-    beginShutdown();
-    while (!m_executor.isDrained()) loop.exec();
+    m_alive->store(nullptr, std::memory_order_release);
+    m_stopping = true;
+    m_signer_task.stop();
+    m_datadir_task.stop();
 }
 
 void OptionsQmlModel::beginShutdown()
 {
     if (m_stopping) return;
     m_stopping = true;
+    m_signer_task.stop();
+    m_datadir_task.stop();
     refreshCoreSettingStatuses();
-    m_executor.shutdown();
+    const bool posted = m_preferences.strand().post([alive = m_alive] {
+        guithread::PostToGui([alive] {
+            if (auto* self = alive->load(std::memory_order_acquire)) {
+                Q_EMIT self->shutdownFinished();
+            }
+        });
+    });
+    if (!posted) {
+        guithread::PostToGui([alive = m_alive] {
+            if (auto* self = alive->load(std::memory_order_acquire)) {
+                Q_EMIT self->shutdownFinished();
+            }
+        });
+    }
 }
 
 void OptionsQmlModel::setError(const QString& error)
@@ -288,25 +302,44 @@ void OptionsQmlModel::applySnapshot(Snapshot snapshot)
     if (initial) Q_EMIT settingsReadyChanged();
 }
 
-void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsManager&)> command)
+void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command,
+                                 std::function<void(bool)> on_finished)
 {
     if (m_stopping) return;
     if (m_pending_commands++ == 0) setError({});
     const quint64 revision = ++m_command_revision;
     setPending(true);
-    m_executor.submit(this, [node = &m_node, args = &m_args, command = std::move(command)] {
-        const QString error = command(*node, *args);
-        return std::make_pair(readSnapshot(*node, *args), error);
-    }, [this, revision](auto result) {
-        if (revision == m_command_revision) applySnapshot(std::move(result.first));
-        if (!result.second.isEmpty()) setError(result.second);
+    const bool posted = m_session.postWithPreferences(m_preferences,
+        [alive = m_alive, args = &m_args,
+         command = std::move(command), on_finished = std::move(on_finished), revision](interfaces::Node& node, QSettings& settings) mutable {
+            std::optional<std::pair<Snapshot, QString>> result;
+            std::exception_ptr failure;
+            try {
+                const QString error = command(node, *args, settings);
+                result.emplace(readSnapshot(node, *args, settings), error);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            guithread::PostToGui([alive, revision, result = std::move(result), failure, on_finished = std::move(on_finished)]() mutable {
+                auto* self = alive->load(std::memory_order_acquire);
+                if (!self) return;
+                bool ok{false};
+                if (failure) {
+                    try { std::rethrow_exception(failure); }
+                    catch (const std::exception& error) { self->setError(QString::fromUtf8(error.what())); }
+                    catch (...) { self->setError(tr("Unable to load or save settings.")); }
+                } else if (result) {
+                    if (revision == self->m_command_revision) self->applySnapshot(std::move(result->first));
+                    if (!result->second.isEmpty()) self->setError(result->second);
+                    else ok = true;
+                }
+                if (--self->m_pending_commands == 0) self->setPending(false);
+                if (on_finished) on_finished(ok);
+            });
+        });
+    if (!posted) {
         if (--m_pending_commands == 0) setPending(false);
-    }, [this](std::exception_ptr exception) {
-        try { std::rethrow_exception(exception); }
-        catch (const std::exception& error) { setError(QString::fromUtf8(error.what())); }
-        catch (...) { setError(tr("Unable to load or save settings.")); }
-        if (--m_pending_commands == 0) setPending(false);
-    });
+    }
 }
 
 bool OptionsQmlModel::connectionSettingsDirty() const
@@ -319,7 +352,8 @@ bool OptionsQmlModel::storageSettingsDirty() const
 {
     const QmlCoreSettings::Values& values = m_core_settings.values();
     if (values.prune != m_initial_core_values.prune) return true;
-    return values.prune && values.prune_size_gb != m_initial_core_values.prune_size_gb;
+    return values.prune && (values.prune_size_gb != m_initial_core_values.prune_size_gb ||
+                            values.prune_target_mib != m_initial_core_values.prune_target_mib);
 }
 
 bool OptionsQmlModel::developerSettingsDirty() const
@@ -393,7 +427,7 @@ void OptionsQmlModel::applyRuntimeCoreChange(const QmlCoreSettings::Change& chan
 {
     if (!change.accepted || !QmlCoreSettings::ValuesChanged(change)) return;
     const QmlCoreSettings::Session session{change.after};
-    runCommand([session, name = change.setting_name](interfaces::Node& node, ArgsManager& args) {
+    runCommand([session, name = change.setting_name](interfaces::Node& node, ArgsManager& args, QSettings&) {
         QString error;
         const bool saved = QmlCoreSettings::PersistSettings(args, {name, name + QStringLiteral("-prev")},
             [&] { return session.writeToArgs(args, name); }, &error);
@@ -424,7 +458,7 @@ bool OptionsQmlModel::canEditCoreSetting(const QString& name) const
 bool OptionsQmlModel::writeCoreSettingOverride(const QString& name, const common::SettingsValue& value)
 {
     if (!canEditCoreSetting(name)) return false;
-    runCommand([name, value](interfaces::Node& node, ArgsManager& args) {
+    runCommand([name, value](interfaces::Node& node, ArgsManager& args, QSettings&) {
         QString error;
         const bool saved = QmlCoreSettings::PersistSettings(args, {name},
             [&] { return QmlCoreSettings::WriteCoreSettingOverride(args, name, value); }, &error);
@@ -538,6 +572,42 @@ bool OptionsQmlModel::commitTorLocation(const QString& location)
     return change.accepted;
 }
 
+bool OptionsQmlModel::commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                       bool tor_enabled, const QString& tor_address)
+{
+    if (!m_ready || m_stopping || m_validation_pending) return false;
+    const QString trimmed_proxy = proxy_address.trimmed();
+    const QString trimmed_tor = tor_address.trimmed();
+    if (proxy_enabled && !QmlCoreSettings::ProxyValidationError(trimmed_proxy).isEmpty()) return false;
+    if (tor_enabled && !QmlCoreSettings::ProxyValidationError(trimmed_tor).isEmpty()) return false;
+
+    const bool can_edit_proxy = canEditCoreSetting(QStringLiteral("proxy"));
+    const bool can_edit_tor = canEditCoreSetting(QStringLiteral("onion"));
+    if (!can_edit_proxy && !can_edit_tor) return false;
+
+    QStringList keys;
+    if (can_edit_proxy) keys << QStringLiteral("proxy") << QStringLiteral("proxy-prev");
+    if (can_edit_tor) keys << QStringLiteral("onion") << QStringLiteral("onion-prev");
+
+    runCommand([can_edit_proxy, can_edit_tor, proxy_enabled, trimmed_proxy, tor_enabled, trimmed_tor, keys](
+                   interfaces::Node&, ArgsManager& args, QSettings&) {
+        QString error;
+        QmlCoreSettings::PersistSettings(args, keys, [&] {
+            if (can_edit_proxy && !QmlCoreSettings::WriteProxySetting(args, QStringLiteral("proxy"), proxy_enabled, trimmed_proxy)) {
+                return false;
+            }
+            if (can_edit_tor && !QmlCoreSettings::WriteProxySetting(args, QStringLiteral("onion"), tor_enabled, trimmed_tor)) {
+                return false;
+            }
+            return true;
+        }, &error);
+        return error;
+    }, [this](bool ok) {
+        Q_EMIT proxyDraftSaved(ok);
+    });
+    return true;
+}
+
 QString OptionsQmlModel::defaultProxyAddress() const
 {
     return m_core_settings.defaultProxyAddress();
@@ -556,9 +626,8 @@ QString SignerPathError(const QString& normalized_path)
     return {};
 }
 
-QString SaveGuiSetting(const QString& key, const QVariant& value)
+QString SaveGuiSetting(QSettings& settings, const QString& key, const QVariant& value)
 {
-    QSettings settings;
     const QVariant previous = settings.value(key);
     if (value.isValid()) settings.setValue(key, value);
     else settings.remove(key);
@@ -580,7 +649,7 @@ void OptionsQmlModel::setExternalSignerPath(const QString& path)
     m_external_signer_path = normalized_path;
     Q_EMIT externalSignerPathChanged(m_external_signer_path);
     emitDirtySignals(before);
-    runCommand([normalized_path](interfaces::Node& node, ArgsManager& args) {
+    runCommand([normalized_path](interfaces::Node& node, ArgsManager& args, QSettings&) {
         QString error = SignerPathError(normalized_path);
         if (!error.isEmpty()) return error;
         const common::SettingsValue value = normalized_path.isEmpty()
@@ -601,33 +670,28 @@ QString OptionsQmlModel::externalSignerPathValidationError(const QString& path) 
 void OptionsQmlModel::requestExternalSignerPathValidation(const QString& path)
 {
     if (m_stopping) return;
-    m_requested_signer_path = NormalizeCommandPath(path);
-    ++m_signer_validation_revision;
+    const QString normalized = NormalizeCommandPath(path);
+    m_requested_signer_path = normalized;
     m_signer_validation_pending = true;
     m_signer_validation_error.clear();
     Q_EMIT signerPathValidationChanged();
-    if (!m_signer_validation_in_flight) startSignerValidation();
-}
-
-void OptionsQmlModel::startSignerValidation()
-{
-    const QString normalized = m_requested_signer_path;
-    const quint64 revision = m_signer_validation_revision;
-    m_signer_validation_in_flight = true;
-    m_executor.submit(this, [normalized] { return SignerPathError(normalized); }, [this, normalized, revision](const QString& error) {
-        m_signer_validation_in_flight = false;
-        if (revision != m_signer_validation_revision) { startSignerValidation(); return; }
-        m_validated_signer_path = normalized;
-        m_signer_validation_error = error;
+    const bool accepted = m_signer_task.run(
+        [normalized] { return SignerPathError(normalized); },
+        [this, normalized](const QString& error) {
+            m_validated_signer_path = normalized;
+            m_signer_validation_error = error;
+            m_signer_validation_pending = false;
+            Q_EMIT signerPathValidationChanged();
+        },
+        [this](std::exception_ptr) {
+            m_signer_validation_error = tr("Unable to validate the signer path.");
+            m_signer_validation_pending = false;
+            Q_EMIT signerPathValidationChanged();
+        });
+    if (!accepted) {
         m_signer_validation_pending = false;
         Q_EMIT signerPathValidationChanged();
-    }, [this, revision](std::exception_ptr) {
-        m_signer_validation_in_flight = false;
-        if (revision != m_signer_validation_revision) { startSignerValidation(); return; }
-        m_signer_validation_error = tr("Unable to validate the signer path.");
-        m_signer_validation_pending = false;
-        Q_EMIT signerPathValidationChanged();
-    });
+    }
 }
 
 QString OptionsQmlModel::getDefaultDataDirString()
@@ -667,29 +731,37 @@ bool OptionsQmlModel::selectCustomDataDir(const QString& path)
     m_validation_pending = true;
     Q_EMIT validationPendingChanged();
     setError({});
-    m_executor.submit(this, [local_path] {
-        QString error;
-        if (!QmlDataDir::PersistGuiDataDirSelection(local_path, &error)) return error;
-        return QString{};
-    }, [this, local_path](const QString& error) {
-        m_validated_data_dir = local_path;
-        m_data_dir_validation_error = error;
-        if (error.isEmpty()) {
-            m_custom_datadir_string = local_path;
-            Q_EMIT customDataDirStringChanged(local_path);
-            setDataDir(local_path);
-        }
-        setError(error);
+    const bool accepted = m_datadir_task.run(
+        [local_path] {
+            QString error;
+            if (!QmlDataDir::PersistGuiDataDirSelection(local_path, &error)) return error;
+            return QString{};
+        },
+        [this, local_path](const QString& error) {
+            m_validated_data_dir = local_path;
+            m_data_dir_validation_error = error;
+            if (error.isEmpty()) {
+                m_custom_datadir_string = local_path;
+                Q_EMIT customDataDirStringChanged(local_path);
+                setDataDir(local_path);
+            }
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
+        },
+        [this](std::exception_ptr) {
+            const QString error = tr("Unable to select the data directory.");
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(false, error);
+        });
+    if (!accepted) {
         m_validation_pending = false;
         Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
-    }, [this](std::exception_ptr) {
-        const QString error = tr("Unable to select the data directory.");
-        setError(error);
-        m_validation_pending = false;
-        Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(false, error);
-    });
+        return false;
+    }
     return true;
 }
 
@@ -698,27 +770,34 @@ void OptionsQmlModel::useDefaultDataDir()
     if (!m_ready || m_stopping || m_pending || m_validation_pending) return;
     m_validation_pending = true;
     Q_EMIT validationPendingChanged();
-    m_executor.submit(this, [] {
-        QString error;
-        if (!QmlDataDir::PersistDefaultDataDirSelection(&error)) return error;
-        return QString{};
-    }, [this](const QString& error) {
-        if (error.isEmpty()) {
-            m_custom_datadir_string.clear();
-            Q_EMIT customDataDirStringChanged({});
-            setDataDir(m_default_data_dir);
-        }
-        setError(error);
+    const bool accepted = m_datadir_task.run(
+        [] {
+            QString error;
+            if (!QmlDataDir::PersistDefaultDataDirSelection(&error)) return error;
+            return QString{};
+        },
+        [this](const QString& error) {
+            if (error.isEmpty()) {
+                m_custom_datadir_string.clear();
+                Q_EMIT customDataDirStringChanged({});
+                setDataDir(m_default_data_dir);
+            }
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
+        },
+        [this](std::exception_ptr) {
+            const QString error = tr("Unable to select the data directory.");
+            setError(error);
+            m_validation_pending = false;
+            Q_EMIT validationPendingChanged();
+            Q_EMIT dataDirSelectionFinished(false, error);
+        });
+    if (!accepted) {
         m_validation_pending = false;
         Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(error.isEmpty(), error);
-    }, [this](std::exception_ptr) {
-        const QString error = tr("Unable to select the data directory.");
-        setError(error);
-        m_validation_pending = false;
-        Q_EMIT validationPendingChanged();
-        Q_EMIT dataDirSelectionFinished(false, error);
-    });
+    }
 }
 
 void OptionsQmlModel::setDataDir(QString new_data_dir)
@@ -754,7 +833,9 @@ void OptionsQmlModel::buildAvailableLanguages()
 void OptionsQmlModel::persistGuiSetting(const QString& key, const QVariant& value)
 {
     if (!m_ready || m_stopping || m_validation_pending) return;
-    runCommand([key, value](interfaces::Node&, ArgsManager&) { return SaveGuiSetting(key, value); });
+    runCommand([key, value](interfaces::Node&, ArgsManager&, QSettings& settings) {
+        return SaveGuiSetting(settings, key, value);
+    });
 }
 
 void OptionsQmlModel::setLanguage(const QString& new_language)
@@ -762,11 +843,11 @@ void OptionsQmlModel::setLanguage(const QString& new_language)
     if (!canEditCoreSetting(QStringLiteral("lang")) || new_language == m_language) return;
     m_language = new_language;
     Q_EMIT languageChanged();
-    runCommand([new_language](interfaces::Node&, ArgsManager& args) {
+    runCommand([new_language](interfaces::Node&, ArgsManager& args, QSettings& settings) {
         QString error;
         if (QmlCoreSettings::PersistSettings(args, {QStringLiteral("lang")}, [&] {
                 return QmlCoreSettings::WriteCoreSettingOverride(args, QStringLiteral("lang"), common::SettingsValue{new_language.toStdString()});
-            }, &error)) error = SaveGuiSetting(SettingsKeys::LANGUAGE, new_language);
+            }, &error)) error = SaveGuiSetting(settings, SettingsKeys::LANGUAGE, new_language);
         return error;
     });
 }

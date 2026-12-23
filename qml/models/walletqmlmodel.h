@@ -5,8 +5,8 @@
 #ifndef BITCOIN_QML_MODELS_WALLETQMLMODEL_H
 #define BITCOIN_QML_MODELS_WALLETQMLMODEL_H
 
+#include <qml/asynctask.h>
 #include <qml/models/addresslistmodel.h>
-#include <qml/backendexecutor.h>
 #include <qml/models/bumptransactionmodel.h>
 #include <qml/models/coinslistmodel.h>
 #include <qml/models/paymentrequest.h>
@@ -15,12 +15,17 @@
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/signverifymessagemodel.h>
 #include <qml/models/transactionactivitymodel.h>
+#include <qml/models/walletbackupmodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
+#include <qml/models/walletsecuritymodel.h>
+#include <qml/nodesession.h>
+#include <qml/walletsession.h>
 
 #include <consensus/amount.h>
 #include <interfaces/handler.h>
 #include <interfaces/wallet.h>
 #include <policy/feerate.h>
+#include <policy/policy.h>
 #include <psbt.h>
 #include <support/allocators/secure.h>
 #include <wallet/coincontrol.h>
@@ -37,13 +42,8 @@
 #include <QPointer>
 #include <QSet>
 #include <QStringList>
-#include <QThread>
 #include <QTimer>
 #include <QVariantList>
-
-namespace interfaces {
-class Node;
-} // namespace interfaces
 
 class PsbtQmlModel;
 
@@ -115,6 +115,8 @@ private:
     Q_PROPERTY(bool feeEstimatePending READ feeEstimatePending NOTIFY feeEstimatePendingChanged)
     Q_PROPERTY(int feeEstimateRevision READ feeEstimateRevision NOTIFY feeEstimateRevisionChanged)
     Q_PROPERTY(BumpTransactionModel* bumpModel READ bumpModel CONSTANT)
+    Q_PROPERTY(WalletSecurityModel* security READ security CONSTANT)
+    Q_PROPERTY(WalletBackupModel* backup READ backup CONSTANT)
     Q_PROPERTY(bool isWalletLoaded READ isWalletLoaded NOTIFY walletIsLoadedChanged)
     Q_PROPERTY(int displayUnit READ displayUnit WRITE setDisplayUnit NOTIFY displayUnitChanged)
     Q_PROPERTY(bool isEncrypted READ isEncrypted NOTIFY securityStateChanged)
@@ -133,8 +135,7 @@ private:
     Q_PROPERTY(PsbtQmlModel* importedPsbt READ importedPsbt CONSTANT)
 
 public:
-    WalletQmlModel(std::unique_ptr<interfaces::Wallet> wallet, interfaces::Node* node = nullptr, QObject* parent = nullptr);
-    WalletQmlModel(interfaces::Node* node, QObject* parent = nullptr);
+    explicit WalletQmlModel(std::shared_ptr<WalletSession> session, QObject* parent = nullptr);
     WalletQmlModel(QObject *parent = nullptr);
     ~WalletQmlModel();
 
@@ -143,7 +144,7 @@ public:
     void setDisplayName(const QString& display_name);
     QString balance() const;
     qint64 balanceSatoshi() const;
-    bool hasExternalSigner() const { return m_wallet && m_wallet->hasExternalSigner(); }
+    bool hasExternalSigner() const { return m_session && m_session->hasExternalSigner(); }
     Q_INVOKABLE bool commitPaymentRequest();
     Q_INVOKABLE bool commitPaymentRequestWithPassphrase(const QString& passphrase);
     Q_INVOKABLE void reloadReceiveRequests();
@@ -156,6 +157,8 @@ public:
     TransactionActivityModel* transactionActivityModel();
     AddressListModel* addressListModel() const { return m_address_list_model; }
     BumpTransactionModel* bumpModel() const { return m_bump_transaction_model; }
+    WalletSecurityModel* security() const { return m_security_model; }
+    WalletBackupModel* backup() const { return m_backup_model; }
     CoinsListModel* coinsListModel() const { return m_coins_list_model; }
     SendRecipientsListModel* sendRecipientList() const { return m_send_recipients; }
     SignVerifyMessageModel* signVerifyMessageModel() const { return m_sign_verify_message_model; }
@@ -208,56 +211,22 @@ public:
     Q_INVOKABLE void clearSettingsError();
     Q_INVOKABLE void setDefaultReceiveAddressType(const QString& address_type);
     Q_INVOKABLE QString receiveAddressTypeLabel(const QString& address_type) const;
-    Q_INVOKABLE PsbtImportResult importPsbtFromFile(const QString& path);
-    Q_INVOKABLE QString saveCurrentTransactionAsPsbt(const QString& path);
+    Q_INVOKABLE bool importPsbtFromFile(const QString& path);
+    Q_INVOKABLE bool saveCurrentTransactionAsPsbt(const QString& path);
     Q_INVOKABLE void discardCurrentTransaction();
     PsbtQmlModel* importedPsbt() const { return m_imported_psbt_model; }
-    interfaces::Wallet* wallet() const { return m_wallet.get(); }
-    // Background readers retain the interface until their current read finishes.
-    std::shared_ptr<interfaces::Wallet> walletHandle() const { return m_wallet; }
-    interfaces::Node* node() const { return m_node; }
-    std::shared_ptr<BackendExecutor> backendExecutor() const { return m_backend_executor; }
+    std::shared_ptr<WalletSession> walletSession() const { return m_session; }
+    NodeSession* nodeSession() const { return m_node_session; }
     // False once the wallet is unloading or closing. Set from the unload
     // notification's own thread, before the GUI hears about it.
-    bool available() const { return m_wallet && !m_unload_requested->load(); }
+    bool available() const { return m_session && !m_unload_requested->load(); }
     void beginShutdown(bool remove_wallet = false);
-    void removeWallet();
 
-    std::set<interfaces::WalletTx> getWalletTxs() const;
-    interfaces::WalletTx getWalletTx(const uint256& hash) const;
-    bool tryGetTxStatus(const uint256& txid,
-                        interfaces::WalletTxStatus& tx_status,
-                        int& num_blocks,
-                        int64_t& block_time) const;
-    QString getAddressLabel(const QString& address) const;
     bool setAddressLabel(const QString& address, const QString& label);
-    // Write a label to the address book only, without touching any payment
-    // request saved for the address. This is the request-save direction: a
-    // request's label is its own, so saving one request must not rewrite the
-    // labels of sibling requests on the same address.
-    bool writeAddressBookLabel(const QString& address, const QString& label);
     // Propagate an edited address book label to any payment request saved for
     // that address (the reverse of the request-save address book sync).
     void syncPaymentRequestNoteToAddress(const QString& address, const QString& label);
-    std::vector<interfaces::WalletAddress> getAddresses() const;
-    std::map<QString, CAmount> addressBalances() const;
-    std::set<QString> usedAddresses() const;
-    std::set<QString> changeAddresses() const;
 
-    using TransactionChangedFn = std::function<void(const uint256& txid, ChangeType status)>;
-    virtual std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn fn);
-    using StatusChangedFn = std::function<void()>;
-    virtual std::unique_ptr<interfaces::Handler> handleStatusChanged(StatusChangedFn fn);
-    using UnloadFn = std::function<void()>;
-    virtual std::unique_ptr<interfaces::Handler> handleUnload(UnloadFn fn);
-
-    bool canBumpTransaction(const uint256& txid) const;
-
-    interfaces::Wallet::CoinsList listCoins() const;
-    bool lockCoin(const COutPoint& output);
-    bool unlockCoin(const COutPoint& output);
-    bool isLockedCoin(const COutPoint& output);
-    void listLockedCoins(std::vector<COutPoint>& outputs);
     void selectCoin(const COutPoint& output);
     void unselectCoin(const COutPoint& output);
     bool isSelectedCoin(const COutPoint& output);
@@ -273,8 +242,8 @@ public:
     void setWalletLoaded(bool loaded);
     int displayUnit() const { return m_display_unit; }
     void setDisplayUnit(int unit);
-    bool isEncrypted() const { return m_is_encrypted; }
-    bool isLocked() const { return m_is_locked; }
+    bool isEncrypted() const { return m_security_model && m_security_model->isEncrypted(); }
+    bool isLocked() const { return m_security_model && m_security_model->isLocked(); }
     QString keyScheme() const;
     KeyScheme keySchemeKind() const;
     static KeyScheme keySchemeForWallet(interfaces::Wallet& wallet);
@@ -288,7 +257,7 @@ public:
     bool currentTransactionCanBroadcast() const { return m_current_transaction && m_current_transaction_can_broadcast; }
     QString currentTransactionReviewMessage() const { return m_current_transaction_review_message; }
     QString settingsError() const { return m_settings_error; }
-    void setNode(interfaces::Node* node);
+    void setNodeSession(NodeSession* node_session);
 
 Q_SIGNALS:
     void shutdownFinished();
@@ -307,6 +276,15 @@ Q_SIGNALS:
     void maximumRecipientChanged();
     void walletIsLoadedChanged();
     void receiveRequestReconciliationPendingChanged();
+    void receivingAddressFinished(bool success, bool needsUnlock, const QString& error);
+    void paymentRequestCommitted(bool success, const QString& requestId, bool needsUnlock, const QString& error);
+    void paymentRequestUpdated(const QString& requestId, bool success);
+    void paymentRequestRemoved(const QString& requestId, bool success);
+    void prepareTransactionFinished(bool success, bool needsUnlock, const QString& error);
+    void sendTransactionFinished(bool success, const QString& txid, bool needsUnlock, const QString& error);
+    void broadcastTransactionFinished(bool success, const QString& txid, const QString& error);
+    void psbtImportFinished(WalletQmlModel::PsbtImportResult result);
+    void psbtSaveFinished(const QString& error);
     void externalSignerApprovalSucceeded();
     void externalSignerApprovalPartiallySucceeded();
     void externalSignerApprovalFailed(const QString& message, bool signerNotFound);
@@ -330,6 +308,9 @@ private:
     };
 
     void initializeBackend();
+    void refreshBalance();
+    void refreshSelectedBalance();
+    CAmount availableBalanceForCurrentControl() const;
     void initializeFeeEstimator();
     void setMaximumRecipient(SendRecipient* recipient);
     void updateMaximumAmount();
@@ -342,37 +323,48 @@ private:
     void clearFeeEstimates();
     unsigned int nextPaymentRequestId() const;
     void subscribeToWalletSignals();
-    void unsubscribeFromWalletSignals();
     void refreshSecurityState();
     bool prepareTransactionInternal(std::optional<SecureString> passphrase);
-    bool ensurePaymentRequestDestination();
-    bool savePaymentRequest(PaymentRequest* request);
+    bool ensureReceivingAddressInternal(std::optional<SecureString> passphrase, bool next, const QString& address_type);
+    bool commitPaymentRequestInternal(std::optional<SecureString> passphrase, bool from_receiving);
     void refreshReceiveRequestPayments();
-    void recordReceiveRequestPayment(const interfaces::WalletTx& tx);
     void removeReceiveRequestPayment(const Txid& txid);
-    void markReceiveRequestPayment(const QString& address);
-    void recheckReceiveRequestPayments(const Txid& changed_txid);
+    void handleReceiveTransactionUpdate(const Txid& id, ChangeType change, std::shared_ptr<std::atomic<int>> pending);
     void pollUnconfirmedReceiveRequestPayments();
     void updateReceivePaymentPollTimer();
     CAmount receivedPaymentRequestAmount(const QString& address) const;
     void updateReceivedPaymentRequestAmounts();
+    void applyPersistedPaymentRequestNoteUpdates(const std::vector<QmlRecentRequestEntry>& updated_entries);
     bool sendTransactionInternal(std::optional<SecureString> passphrase = std::nullopt);
-    void saveSentRecipientLabels();
-    bool unlockForAction(std::optional<SecureString>& passphrase, bool& relock);
     void clearTransactionStatus();
     void setTransactionStatus(const QString& error, bool needs_unlock = false);
     void setSettingsError(const QString& error);
     QString persistedReceiveAddressTypeKey() const;
-    bool tryImportPsbtToReview(const PartiallySignedTransaction& psbt, PsbtImportResult& result, QString& reason);
+    void savePersistedReceiveAddress(const QString& address);
 
-    std::shared_ptr<BackendExecutor> m_backend_executor{std::make_shared<BackendExecutor>()};
-    std::shared_ptr<QObject> m_notification_bridge;
+    std::shared_ptr<WalletSession> m_session;
+    std::unique_ptr<execution::AsyncTask> m_balance_task;
+    std::unique_ptr<execution::AsyncTask> m_fee_estimate_task;
+    std::unique_ptr<execution::AsyncTask> m_external_signer_task;
+    std::unique_ptr<execution::AsyncTask> m_receive_reload_task;
+    std::unique_ptr<execution::AsyncTask> m_send_task;
+    std::unique_ptr<execution::AsyncTask> m_psbt_save_task;
+    CAmount m_cached_balance{0};
+    CAmount m_cached_available_balance{0};
+    std::optional<CAmount> m_cached_selected_available_balance;
+    quint64 m_selected_balance_revision{0};
+    quint64 m_custom_fee_lookup_id{0};
+    bool m_broadcast_pending{false};
+    CFeeRate m_dust_relay_fee{DUST_RELAY_TX_FEE};
+    QString m_saved_receive_address_type;
+    QString m_persisted_receive_address;
     bool m_stopping{false};
-    std::shared_ptr<interfaces::Wallet> m_wallet;
-    interfaces::Node* m_node{nullptr};
+    NodeSession* m_node_session{nullptr};
     TransactionActivityModel* m_transaction_activity_model{nullptr};
     AddressListModel* m_address_list_model{nullptr};
     BumpTransactionModel* m_bump_transaction_model{nullptr};
+    WalletSecurityModel* m_security_model{nullptr};
+    WalletBackupModel* m_backup_model{nullptr};
     CoinsListModel* m_coins_list_model{nullptr};
     SendRecipientsListModel* m_send_recipients{nullptr};
     SignVerifyMessageModel* m_sign_verify_message_model{nullptr};
@@ -392,7 +384,6 @@ private:
     bool m_receive_reconciliation_pending{false};
     bool m_receive_reconciliation_applying{false};
     bool m_receive_reconciliation_requested{false};
-    std::map<Txid, bool> m_receive_reconciliation_updates;
     std::shared_ptr<std::atomic<int>> m_receive_request_notifications_pending{std::make_shared<std::atomic<int>>(0)};
     WalletQmlModelTransaction* m_current_transaction{nullptr};
     wallet::CCoinControl m_coin_control;
@@ -401,6 +392,7 @@ private:
     QMetaObject::Connection m_maximum_recipient_destroyed_connection;
     bool m_updating_maximum{false};
     std::unique_ptr<PartiallySignedTransaction> m_current_psbt;
+    QVariantMap m_current_transaction_raw_flow;
     CurrentTransactionSource m_current_transaction_source{CurrentTransactionSource::None};
     bool m_current_transaction_can_send{false};
     bool m_current_transaction_sweeps_wallet{false};
@@ -415,16 +407,10 @@ private:
     bool m_custom_fee_enabled{false};
     bool m_fee_estimate_pending{false};
     bool m_is_wallet_loaded{false};
-    bool m_is_encrypted{false};
-    bool m_is_locked{false};
     QString m_transaction_error;
     bool m_transaction_needs_unlock{false};
     QString m_settings_error;
     QString m_display_name;
-    std::unique_ptr<interfaces::Handler> m_handler_status_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_address_list_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_transaction_changed;
-    std::unique_ptr<interfaces::Handler> m_handler_unload;
     std::shared_ptr<std::atomic<bool>> m_unload_requested{std::make_shared<std::atomic<bool>>(false)};
     int m_display_unit{0};
     PsbtQmlModel* m_imported_psbt_model{nullptr};

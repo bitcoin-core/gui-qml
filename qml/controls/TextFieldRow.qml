@@ -39,6 +39,10 @@ FormRow {
     property bool modified: false
     function reset() {
         modified = false
+        if (input.canUndo || input.canRedo) {
+            input.text = value === "" ? "\u200b" : ""
+        }
+        input.text = value
         text = value
     }
 

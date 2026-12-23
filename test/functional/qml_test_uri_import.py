@@ -247,6 +247,10 @@ def run_tests():
         gui.invoke("sendNoteInput", "forceActiveFocus")
         gui.wait_for_property("sendNoteInput", "activeFocus", True)
         gui.invoke("sendNoteInput", "paste")
+        # The imported label differs from the existing payment request label.
+        gui.wait_for_property("sendPaymentUriOverwritePopup", "opened", True)
+        gui.click("sendPaymentUriOverwriteConfirmButton")
+        gui.wait_for_property("sendPaymentUriOverwritePopup", "opened", False)
         gui.wait_for_property(
             "sendPaymentRequestPayTo", "value", "field-paste", timeout_ms=5000,
         )

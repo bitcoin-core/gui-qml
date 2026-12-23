@@ -1016,4 +1016,39 @@ TestCase {
         compare(page.currentItem.background.color, Theme.color.background)
         Theme.paletteId = "core-dark"
     }
+
+    function test_calendar_draws_every_day_of_every_month_once() {
+        const calendarComponent = Qt.createComponent("qrc:/qml/controls/ActivityCalendar.qml")
+        compare(calendarComponent.status, Component.Ready, calendarComponent.errorString())
+        const calendar = createTemporaryObject(calendarComponent, testCase)
+        verify(calendar !== null)
+        // Check every month of 2026 (including April 24 in TZ=Africa/Cairo where DST skips 00:00).
+        const monthLengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        for (let month = 0; month < 12; ++month) {
+            calendar.calYear = 2026
+            calendar.calMonth = month
+            const cells = calendar.calendarCells().filter(c => c !== null)
+            compare(cells.length, monthLengths[month])
+            const seen = {}
+            for (let d = 1; d <= monthLengths[month]; ++d) {
+                const expectedIso = "2026-" + String(month + 1).padStart(2, "0") + "-" + String(d).padStart(2, "0")
+                const actualIso = calendar.isoDate(cells[d - 1])
+                compare(actualIso, expectedIso)
+                verify(!seen[actualIso])
+                seen[actualIso] = true
+            }
+        }
+    }
+
+    function test_two_live_grouping_views_and_reopen_keep_the_last_explicit_choice() {
+        const first = createPage()
+        const second = createPage()
+        chooseGrouping(second, "activityGroupDay")
+        // Destroying an untouched live view must not overwrite the explicit selection.
+        first.destroy()
+        wait(0)
+        const reopened = createPage()
+        compare(findChild(reopened, "activityFilterProxyModel").groupBy, ActivityFilterProxyModel.Day)
+        chooseGrouping(reopened, "activityGroupMonth")
+    }
 }

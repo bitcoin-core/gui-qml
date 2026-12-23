@@ -51,15 +51,48 @@ PageStack {
         else root.prepareTransactionForReview()
     }
 
+    property bool pendingPrepare: false
+    property bool pendingPreparePassphrase: false
+
     function prepareTransactionForReview() {
+        if (!root.wallet) return
         root.clearPrepareTransactionError()
-        if (root.wallet.prepareTransaction()) root.openTransactionReview()
-        else if (root.wallet.transactionNeedsUnlock) {
-            reviewPassphrasePopup.errorText = ""
-            reviewPassphrasePopup.open()
-        } else root.prepareTransactionErrorText = root.wallet.transactionError.length > 0
-            ? root.displayTransactionError(root.wallet.transactionError)
-            : root.selectedInputsActive ? root.selectedInputsBalanceErrorText : root.availableBalanceErrorText
+        root.pendingPrepare = true
+        root.pendingPreparePassphrase = false
+        root.wallet.prepareTransaction()
+    }
+
+    Connections {
+        target: root.wallet
+        function onPrepareTransactionFinished(success, needsUnlock, error) {
+            if (!root.pendingPrepare) return
+            const fromPassphrase = root.pendingPreparePassphrase
+            root.pendingPrepare = false
+            root.pendingPreparePassphrase = false
+            if (fromPassphrase) {
+                reviewPassphrasePopup.busy = false
+                if (success) {
+                    reviewPassphrasePopup.close()
+                    root.openTransactionReview()
+                } else {
+                    reviewPassphrasePopup.errorText = error
+                }
+                return
+            }
+            if (success) {
+                root.openTransactionReview()
+            } else if (needsUnlock) {
+                reviewPassphrasePopup.errorText = ""
+                reviewPassphrasePopup.open()
+            } else {
+                root.prepareTransactionErrorText = error.length > 0
+                    ? root.displayTransactionError(error)
+                    : root.selectedInputsActive ? root.selectedInputsBalanceErrorText : root.availableBalanceErrorText
+            }
+        }
+        function onPsbtImportFinished(result) {
+            sendPage.handlePsbtImportResult(result)
+        }
     }
 
     function openTransactionReview() {
@@ -435,7 +468,7 @@ PageStack {
                 const wallet = targetWallet
                 targetWallet = null
                 if (wallet && wallet === root.wallet) {
-                    sendPage.handlePsbtImportResult(wallet.importPsbtFromFile(selectedFile.toString()))
+                    wallet.importPsbtFromFile(selectedFile.toString())
                 }
             }
             onRejected: targetWallet = null
@@ -549,12 +582,21 @@ PageStack {
                 && note.length > 0
                 && root.recipient.label.length > 0
                 && root.recipient.label !== note
-            return addressConflict || amountConflict || noteConflict
+            const messageConflict = result.hasMessage
+                && root.recipient.message.length > 0
+                && root.recipient.message !== result.uriMessage
+            const labelConflict = result.hasLabel
+                && root.recipient.paymentRequestLabel.length > 0
+                && root.recipient.paymentRequestLabel !== result.label
+            return addressConflict || amountConflict || noteConflict || messageConflict || labelConflict
         }
+
+        property var m_pendingPastedRecipient: null
 
         function clearPendingPaymentUriPaste() {
             m_pendingPastedPaymentRequest = null
             m_pendingPastedPaymentRequestText = ""
+            m_pendingPastedRecipient = null
         }
 
         function applyPastedPaymentRequest(result, text) {
@@ -574,6 +616,7 @@ PageStack {
             if (paymentUriConflicts(result, sourceField)) {
                 m_pendingPastedPaymentRequest = result
                 m_pendingPastedPaymentRequestText = text
+                m_pendingPastedRecipient = root.recipient
                 paymentUriOverwritePopup.open()
                 return
             }
@@ -707,9 +750,10 @@ PageStack {
                 onTriggered: {
                     const result = sendPage.m_pendingPastedPaymentRequest
                     const text = sendPage.m_pendingPastedPaymentRequestText
+                    const target = sendPage.m_pendingPastedRecipient
                     sendPage.clearPendingPaymentUriPaste()
                     paymentUriOverwritePopup.close()
-                    if (result) sendPage.applyPastedPaymentRequest(result, text)
+                    if (result && target === root.recipient) sendPage.applyPastedPaymentRequest(result, text)
                 }
             }
         }
@@ -886,7 +930,7 @@ PageStack {
                                     if (psbtAutomationPathField.text.length > 0) {
                                         const automatedPath = psbtAutomationPathField.text
                                         psbtAutomationPathField.text = ""
-                                        sendPage.handlePsbtImportResult(root.wallet.importPsbtFromFile(automatedPath))
+                                        root.wallet.importPsbtFromFile(automatedPath)
                                     } else sendPage.openPsbtFileImport()
                                 }
                             }
@@ -1227,14 +1271,9 @@ PageStack {
         busyConfirmText: qsTr("Unlocking…")
         onSubmitted: (passphrase) => {
             reviewPassphrasePopup.busy = true
-            if (root.wallet.prepareTransactionWithPassphrase(passphrase)) {
-                reviewPassphrasePopup.busy = false
-                reviewPassphrasePopup.close()
-                root.openTransactionReview()
-                return
-            }
-            reviewPassphrasePopup.busy = false
-            reviewPassphrasePopup.errorText = root.wallet.transactionError
+            root.pendingPrepare = true
+            root.pendingPreparePassphrase = true
+            root.wallet.prepareTransactionWithPassphrase(passphrase)
         }
     }
 }

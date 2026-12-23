@@ -30,6 +30,7 @@ AlertPopup {
     implicitWidth: Math.max(420, horizontalActionsWidth + 40)
 
     function clearPassphraseField() {
+        passphraseField.passwordVisible = false
         if (passphraseField.text.length > 0) {
             passphraseField.text = Array(passphraseField.text.length + 1).join(" ")
             passphraseField.text = ""

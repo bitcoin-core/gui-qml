@@ -5,6 +5,7 @@
 #include <qml/models/signverifymessagemodel.h>
 
 #include <common/signmessage.h>
+#include <interfaces/wallet.h>
 #include <key_io.h>
 #include <qml/models/walletunlock.h>
 #include <qml/util.h>
@@ -21,18 +22,36 @@ std::optional<PKHash> LegacyP2PKHFromAddress(const QString& address)
 }
 } // namespace
 
-SignVerifyMessageModel::SignVerifyMessageModel(interfaces::Wallet* wallet, QObject* parent)
-    : QObject(parent), m_wallet(wallet)
+SignVerifyMessageModel::SignVerifyMessageModel(std::shared_ptr<WalletSession> session, QObject* parent)
+    : QObject(parent)
 {
+    setWalletSession(std::move(session));
 }
 
-void SignVerifyMessageModel::setWallet(interfaces::Wallet* wallet)
+SignVerifyMessageModel::~SignVerifyMessageModel()
 {
-    if (m_wallet == wallet) {
-        return;
+    detachWallet();
+}
+
+void SignVerifyMessageModel::setWalletSession(std::shared_ptr<WalletSession> session)
+{
+    if (m_session == session) return;
+    if (m_sign_task) m_sign_task->stop();
+    m_sign_task.reset();
+    m_session = std::move(session);
+    if (m_session) {
+        m_sign_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(),
+            execution::SingleFlightPolicy::RejectIfBusy,
+            [this] { Q_EMIT signingChanged(); });
     }
-    m_wallet = wallet;
     clear();
+}
+
+void SignVerifyMessageModel::detachWallet()
+{
+    if (m_sign_task) m_sign_task->stop();
+    m_session.reset();
 }
 
 void SignVerifyMessageModel::setSecurityStateChangedFn(SecurityStateChangedFn fn)
@@ -58,35 +77,97 @@ bool SignVerifyMessageModel::signMessageWithPassphrase(const QString& address, c
 bool SignVerifyMessageModel::signMessageInternal(const QString& address, const QString& message, const std::optional<QString>& passphrase)
 {
     clearSigningStatus();
-    setSignature(QString());
 
-    if (!m_wallet) {
+    if (!m_session || !m_sign_task) {
+        setSignature(QString());
         setSigningStatus(tr("No wallet is selected."));
+        Q_EMIT signingFinished(false);
         return false;
     }
     const auto pkhash{LegacyP2PKHFromAddress(address)};
     if (!pkhash) {
+        setSignature(QString());
         setSigningStatus(tr("Enter a legacy P2PKH bitcoin address."));
+        Q_EMIT signingFinished(false);
         return false;
     }
 
-    bool relock{false};
-    if (!unlockForSigning(passphrase, relock)) {
-        return false;
+    struct SignResult {
+        bool ok{false};
+        QString signature;
+        QString error;
+        bool needs_unlock{false};
+        bool security_changed{false};
+    };
+
+    auto shared_passphrase = std::make_shared<std::optional<SecureString>>(
+        passphrase.has_value()
+            ? std::optional<SecureString>{QmlUtil::SecureStringFromQString(*passphrase)}
+            : std::nullopt);
+    const std::string msg_str = message.toStdString();
+
+    const bool accepted = m_session->run(*m_sign_task, [pkhash = *pkhash, msg_str, shared_passphrase](interfaces::Wallet& wallet) mutable -> SignResult {
+        SignResult out;
+        auto clear_pass = [&] {
+            if (shared_passphrase->has_value()) {
+                QmlUtil::ClearSecureString(**shared_passphrase);
+                shared_passphrase->reset();
+            }
+        };
+
+        bool relock{false};
+        if (wallet.isCrypted() && wallet.isLocked()) {
+            if (!shared_passphrase->has_value()) {
+                out.error = tr("Enter your wallet password to sign this message.");
+                out.needs_unlock = true;
+                return out;
+            }
+            const auto unlock_res = TryUnlockWithPassphrase(wallet, **shared_passphrase);
+            clear_pass();
+            if (unlock_res == WalletUnlockResult::IncorrectPassphrase) {
+                out.error = tr("The wallet password you entered was incorrect.");
+                return out;
+            }
+            if (unlock_res == WalletUnlockResult::UnlockedNowRelockRequired) {
+                relock = true;
+                out.security_changed = true;
+            }
+        } else {
+            clear_pass();
+        }
+
+        WalletRelockGuard relock_guard{wallet, [&] { out.security_changed = true; }, relock};
+        std::string signature;
+        const SigningResult result{wallet.signMessage(msg_str, pkhash, signature)};
+        relock_guard.relock();
+
+        if (result != SigningResult::OK) {
+            out.error = QString::fromStdString(SigningResultString(result));
+            return out;
+        }
+
+        out.ok = true;
+        out.signature = QString::fromStdString(signature);
+        return out;
+    }, [this](SignResult out) {
+        if (out.security_changed) notifySecurityStateChanged();
+        if (!out.ok) {
+            setSigningStatus(out.error, out.needs_unlock);
+            Q_EMIT signingFinished(false);
+            return;
+        }
+        setSignature(out.signature);
+        Q_EMIT signingFinished(true);
+    }, [this](std::exception_ptr) {
+        setSigningStatus(tr("Message signing failed."));
+        Q_EMIT signingFinished(false);
+    });
+
+    if (!accepted && shared_passphrase->has_value()) {
+        QmlUtil::ClearSecureString(**shared_passphrase);
+        shared_passphrase->reset();
     }
-
-    WalletRelockGuard relock_guard{*m_wallet, [this] { notifySecurityStateChanged(); }, relock};
-
-    std::string signature;
-    const SigningResult result{m_wallet->signMessage(message.toStdString(), *pkhash, signature)};
-
-    if (result != SigningResult::OK) {
-        setSigningStatus(QString::fromStdString(SigningResultString(result)));
-        return false;
-    }
-
-    setSignature(QString::fromStdString(signature));
-    return true;
+    return accepted;
 }
 
 bool SignVerifyMessageModel::verifyMessage(const QString& address, const QString& message, const QString& signature) const
@@ -112,35 +193,6 @@ void SignVerifyMessageModel::clear()
 void SignVerifyMessageModel::clearSigningStatus()
 {
     setSigningStatus(QString());
-}
-
-bool SignVerifyMessageModel::unlockForSigning(const std::optional<QString>& passphrase, bool& relock)
-{
-    relock = false;
-    if (!m_wallet) {
-        return true;
-    }
-    if (!m_wallet->isCrypted() || !m_wallet->isLocked()) {
-        return true;
-    }
-    if (!passphrase.has_value()) {
-        setSigningStatus(tr("Enter your wallet password to sign this message."), true);
-        return false;
-    }
-
-    SecureString secure_passphrase{QmlUtil::SecureStringFromQString(*passphrase)};
-    switch (TryUnlockWithPassphrase(*m_wallet, secure_passphrase)) {
-    case WalletUnlockResult::IncorrectPassphrase:
-        setSigningStatus(tr("The wallet password you entered was incorrect."));
-        return false;
-    case WalletUnlockResult::AlreadyUnlocked:
-        return true;
-    case WalletUnlockResult::UnlockedNowRelockRequired:
-        relock = true;
-        notifySecurityStateChanged();
-        return true;
-    }
-    return false;
 }
 
 void SignVerifyMessageModel::setSigningStatus(const QString& error, bool needs_unlock)

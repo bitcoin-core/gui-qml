@@ -48,8 +48,9 @@ ColumnLayout {
             onActivated: function(index) {
                 if (!root.walletModel) return
                 const option = root.speedOptions[index]
-                if (option.blocks < 0) root.walletModel.setCustomFeeTarget(root.nearestBlockTarget(root.currentTarget))
-                else {
+                if (option.blocks < 0) {
+                    if (!root.customSelected) root.walletModel.setCustomFeeTarget(root.nearestBlockTarget(root.currentTarget))
+                } else {
                     root.walletModel.customFeeEnabled = false
                     root.walletModel.targetBlocks = option.blocks
                     root.feeChanged(option.blocks)
@@ -119,7 +120,7 @@ ColumnLayout {
         text: root.walletModel ? root.walletModel.customFeeRate : ""
         //: Placeholder for the empty custom fee rate field, in sat/vB.
         placeholderText: qsTr("Enter custom fee")
-        validator: RegularExpressionValidator { regularExpression: /^(|[0-9]+(\.[0-9]{0,3})?)$/ }
+        validator: RegularExpressionValidator { regularExpression: /^(|([0-9]+(\.[0-9]{0,3})?|\.[0-9]{0,3}))$/ }
         //: Validation error for the custom transaction fee rate. sat/vB means satoshis per virtual byte.
         errorText: root.walletModel && !root.walletModel.customFeeRateValid
             ? qsTr("Enter a fee rate of at least %1 sat/vB.").arg(root.walletModel.minimumCustomFeeRate) : ""

@@ -7,6 +7,7 @@
 #include <qml/models/sendrecipient.h>
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/walletqmlmodel.h>
+#include <qml/threadpool.h>
 #include <test/mocks/mockwallet.h>
 
 #include <core_io.h>
@@ -91,15 +92,15 @@ public:
     std::optional<interfaces::WalletTx> send_draft;
     CTransactionRef previous_tx;
     std::map<Txid, CTransactionRef> flow_parents;
-    int parent_reads{0};
-    int bump_reads{0};
+    std::atomic_int parent_reads{0};
+    std::atomic_int bump_reads{0};
     std::atomic_bool blocking_read_on_gui{false};
-    bool fail_history{false};
+    std::atomic_bool fail_history{false};
     std::shared_ptr<ReadGate> history_gate, parent_gate, bump_gate;
     void blockingRead() { if (QThread::currentThread() == qApp->thread()) blocking_read_on_gui = true; }
     bool external_signer{false};
-    int address_writes{0};
-    int commits{0};
+    std::atomic_int address_writes{0};
+    std::atomic_int commits{0};
     bool busy{false};
     bool snapshot_on_worker{false};
     uint256 tip{1};
@@ -215,6 +216,19 @@ public:
         callbacks.push_back(std::move(callback));
         return {};
     }
+    std::map<Txid, bool> in_mempool;
+    interfaces::WalletTx getWalletTxDetails(const Txid& txid, interfaces::WalletTxStatus& tx_status,
+                                            std::vector<std::string>&, std::vector<std::string>&,
+                                            bool& is_in_mempool, int& num_blocks) override
+    {
+        const auto it = transactions.find(txid);
+        if (it == transactions.end()) return {};
+        if (const auto sit = statuses.find(txid); sit != statuses.end()) tx_status = sit->second;
+        const auto mit = in_mempool.find(txid);
+        is_in_mempool = mit == in_mempool.end() ? true : mit->second;
+        num_blocks = 100;
+        return it->second;
+    }
 };
 
 void Wait(Model* model)
@@ -223,13 +237,17 @@ void Wait(Model* model)
 }
 
 struct Fixture {
+    execution::ThreadPool pool;
     ActivityWallet* state;
     std::unique_ptr<WalletQmlModel> wallet;
     Fixture()
     {
         auto backend = std::make_unique<ActivityWallet>();
         state = backend.get();
-        wallet = std::make_unique<WalletQmlModel>(std::move(backend));
+        auto session = WalletSession::Create(pool, std::move(backend));
+        wallet = std::make_unique<WalletQmlModel>(std::move(session));
+        QTRY_COMPARE(wallet->balanceSatoshi(), 10 * COIN);
+        QTRY_VERIFY(!wallet->receiveRequestReconciliationPending());
         // Scope the thread assertion to activity operations, after the existing
         // address-book model has loaded during wallet construction.
         state->blocking_read_on_gui = false;
@@ -239,7 +257,7 @@ struct Fixture {
         if (!wallet) return;
         QSignalSpy drained{wallet.get(), &WalletQmlModel::shutdownFinished};
         wallet->beginShutdown();
-        if (!wallet->backendExecutor()->isDrained() && drained.empty()) QVERIFY(drained.wait(10000));
+        if (drained.empty()) QVERIFY(drained.wait(10000));
     }
     Model* model() { auto* result = wallet->transactionActivityModel(); Wait(result); return result; }
     void request(const QmlRecentRequestEntry& request) { wallet->receiveRequests()->prependOrReplace(request); }
@@ -291,6 +309,8 @@ private Q_SLOTS:
     void recognizesSelfSendToPaymentRequest_data();
     void recognizesSelfSendToPaymentRequest();
     void loadsFlowLazilyAndRefreshesOutputAssociations();
+    void incomingPaymentWithoutRequestUsesAddressBookLabel();
+    void evictedUnconfirmedPaymentBecomesInactiveAndRestoresRequest();
 };
 
 void TransactionActivityModelTests::formatsDisplayAmountsForLocale()
@@ -342,10 +362,10 @@ void TransactionActivityModelTests::historyReadsLeaveTheEventLoopFreeAndDiscardS
     QTimer::singleShot(0, [&] { heartbeat = true; });
     QTRY_VERIFY(heartbeat);
     QVERIFY(model->loading());
-    QVERIFY(f.wallet->backendExecutor()->submit(model, [state = f.state, new_tx] {
+    QVERIFY(f.wallet->walletSession()->postCore([state = f.state, new_tx](interfaces::Wallet&) {
         state->transactions.clear();
         state->put(new_tx);
-    }, [] {}));
+    }));
     model->reload();
     bool inserted_stale{false};
     connect(model, &Model::rowsInserted, model, [&] {
@@ -495,7 +515,7 @@ void TransactionActivityModelTests::deletingWalletDoesNotWaitForActivityReads()
     auto gate = std::make_shared<ReadGate>();
     f.state->history_gate = gate;
     const auto release = qScopeGuard([&] { gate->release.release(); });
-    const std::weak_ptr<interfaces::Wallet> lifetime = f.wallet->walletHandle();
+    const std::weak_ptr<WalletSession> lifetime = f.wallet->walletSession();
     auto* model = f.wallet->transactionActivityModel();
     QTRY_VERIFY(gate->entered.available() > 0);
     QSignalSpy changes(model, &Model::countChanged);
@@ -558,10 +578,10 @@ void TransactionActivityModelTests::failedInitialHistoryRetainsWorkAfterNotifica
     const auto release = qScopeGuard([&] { gate->release.release(); });
     auto* model = f.wallet->transactionActivityModel();
     QTRY_VERIFY(gate->entered.available() > 0);
-    QVERIFY(f.wallet->backendExecutor()->submit(model, [state = f.state, new_tx, retry_fails] {
+    QVERIFY(f.wallet->walletSession()->postCore([state = f.state, new_tx, retry_fails](interfaces::Wallet&) {
         state->put(new_tx);
         state->fail_history = retry_fails;
-    }, [] {}));
+    }));
     Q_EMIT f.wallet->transactionChanged(Id(new_tx), CT_NEW);
     gate->release.release();
     Wait(model);
@@ -691,12 +711,13 @@ void TransactionActivityModelTests::loadsFlowLazilyAndRefreshesOutputAssociation
     QVERIFY(output.value("amount").toString().endsWith(" sats"));
     QCOMPARE(f.state->parent_reads, 1);
     QCOMPARE(f.state->address_writes, 0);
+    const int changed_before_notify = changed.size();
     f.state->notify(tx, CT_UPDATED);
-    QTRY_VERIFY(changed.size() > 2);
+    QTRY_VERIFY(changed.size() > changed_before_notify);
     QCoreApplication::processEvents();
     Wait(model);
     model->transactionDetails(Id(tx), true);
-    QCOMPARE(f.state->parent_reads, 2);
+    QTRY_COMPARE(f.state->parent_reads, 2);
     QVERIFY(model->transactionDetails("not a txid", true).isEmpty());
 }
 
@@ -775,16 +796,26 @@ void TransactionActivityModelTests::savesBatchRecipientNotesWhenSending()
         recipient->setLabel(notes[i]);
         recipient->amount()->setSatoshi(batch.tx->vout[i].nValue);
     }
-    QVERIFY2(f.wallet->prepareTransaction(), qPrintable(f.wallet->transactionError()));
+    {
+        QSignalSpy prep_spy(f.wallet.get(), &WalletQmlModel::prepareTransactionFinished);
+        QVERIFY2(f.wallet->prepareTransaction(), qPrintable(f.wallet->transactionError()));
+        QTRY_COMPARE(prep_spy.count(), 1);
+        QVERIFY2(prep_spy.last().at(0).toBool(), qPrintable(f.wallet->transactionError()));
+    }
     QCOMPARE(f.state->address_writes, 0); // Reviewing/cancelling must not save notes.
     if (externalSigner) {
         QSignalSpy approved(f.wallet.get(), &WalletQmlModel::externalSignerApprovalSucceeded);
         f.wallet->approveExternalSignerTransaction();
-        QCOMPARE(approved.count(), 1);
+        QTRY_COMPARE(approved.count(), 1);
     }
     // The committed notes belong to the reviewed transaction, not a new draft.
     recipients->clear();
-    QVERIFY(f.wallet->sendTransaction());
+    {
+        QSignalSpy send_spy(f.wallet.get(), &WalletQmlModel::sendTransactionFinished);
+        QVERIFY(f.wallet->sendTransaction());
+        QTRY_COMPARE(send_spy.count(), 1);
+        QVERIFY(send_spy.last().at(0).toBool());
+    }
     QCOMPARE(f.state->commits, 1);
     QCOMPARE(f.state->address_writes, 2);
     QCOMPARE(f.state->labels.at(Address(batch).toStdString()), notes[0].toStdString());
@@ -1150,7 +1181,7 @@ void TransactionActivityModelTests::usesPrivateRequestNotesWithoutChangingStored
     Fixture unnamed;
     unnamed.state->put(tx);
     unnamed.state->labels[Address(tx).toStdString()] = "Public address name";
-    QVERIFY(unnamed.model()->transactionDetails(Id(tx)).value("label").toString().isEmpty());
+    QCOMPARE(unnamed.model()->transactionDetails(Id(tx)).value("label").toString(), QStringLiteral("Public address name"));
 }
 
 void TransactionActivityModelTests::restoresRequestsOnConflictAbandonmentReplacementAndDeletion()
@@ -1303,7 +1334,7 @@ void TransactionActivityModelTests::queuesWalletNotificationsAndRetainsStableInd
     f.state->labels[Address(tx).toStdString()] = "Updated label";
     Q_EMIT f.wallet->addressListChanged();
     Wait(f.wallet->transactionActivityModel());
-    QVERIFY(row.data(Model::LabelRole).toString().isEmpty());
+    QCOMPARE(row.data(Model::LabelRole).toString(), QStringLiteral("Updated label"));
     QVERIFY(row.data(Model::SearchTextRole).toString().contains("Updated label"));
     QVERIFY(changes.count() > 0);
     QCOMPARE(row.data(Model::IdRole), id);
@@ -1402,6 +1433,54 @@ void TransactionActivityModelTests::handlesInternalAndMinedTypes()
     Wait(f.model());
     QCOMPARE(proxy.index(0, 0).data(Model::StatusRole).toInt(), int(Transaction::NotAccepted));
     QVERIFY(proxy.index(0, 0).data(Model::IsInactiveRole).toBool());
+}
+
+void TransactionActivityModelTests::incomingPaymentWithoutRequestUsesAddressBookLabel()
+{
+    Fixture f;
+    const auto tx = MakeTx({{50'000, false}}, {{49'000, true}});
+    f.state->put(tx, 1);
+    f.state->labels[Address(tx).toStdString()] = "Rent Alice";
+    auto* source = f.model();
+    QCOMPARE(source->rowCount(), 1);
+    QCOMPARE(source->index(0).data(Model::LabelRole).toString(), QStringLiteral("Rent Alice"));
+    QVERIFY(!source->index(0).data(Model::HasPaymentRequestRole).toBool());
+
+    source->requestTransactionDetails(Id(tx));
+    Wait(source);
+    const auto details = source->transactionDetails(Id(tx), true);
+    QCOMPARE(details.value("label").toString(), QStringLiteral("Rent Alice"));
+    const auto outputs = details.value("flow").toMap().value("outputs").toList();
+    QVERIFY(!outputs.isEmpty());
+    QCOMPARE(outputs[0].toMap().value("label").toString(), QStringLiteral("Rent Alice"));
+}
+
+void TransactionActivityModelTests::evictedUnconfirmedPaymentBecomesInactiveAndRestoresRequest()
+{
+    Fixture f;
+    const auto tx = MakeTx({{50'000, false}}, {{49'000, true}});
+    f.state->put(tx, 0);
+    f.state->in_mempool[tx.tx->GetHash()] = true;
+    f.request(Request(1, Address(tx), "Invoice 1"));
+
+    auto* source = f.model();
+    Proxy proxy;
+    proxy.setSourceModel(source);
+    QCOMPARE(source->requestCount(), 0);
+    QCOMPARE(proxy.pendingBalanceSat(), qint64{49'000});
+    const auto row = Find(*source, Id(tx));
+    QVERIFY(row.isValid());
+    QCOMPARE(row.data(Model::StatusRole).toInt(), int(Transaction::Unconfirmed));
+    QVERIFY(row.data(Model::IsPendingRole).toBool());
+
+    // Evict from mempool without changing chain tip; periodic polling must reconcile it.
+    f.state->in_mempool[tx.tx->GetHash()] = false;
+    QTRY_COMPARE(Find(*source, Id(tx)).data(Model::StatusRole).toInt(), int(Transaction::NotAccepted));
+    const auto updated = Find(*source, Id(tx));
+    QVERIFY(updated.data(Model::IsInactiveRole).toBool());
+    QVERIFY(!updated.data(Model::IsPendingRole).toBool());
+    QCOMPARE(proxy.pendingBalanceSat(), qint64{0});
+    QCOMPARE(source->requestCount(), 1);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

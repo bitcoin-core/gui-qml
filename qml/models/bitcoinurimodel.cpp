@@ -53,9 +53,8 @@ QVariantMap BitcoinUriModel::parseBitcoinUriFromFile(const QString& source_path)
     }
 
     // File is read synchronously on the GUI thread. For local storage the
-    // 1 MiB guard makes this acceptable. For network-mounted paths (NFS, SMB)
-    // this could stall the UI — see issue #541 for the async fix using
-    // QtConcurrent::run.
+    // 1 MiB guard makes this acceptable; see issue #541 for async file I/O
+    // on network-mounted paths (NFS, SMB).
     QFile file(local_path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         BitcoinUriParseResult err;

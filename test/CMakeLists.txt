@@ -11,7 +11,8 @@ add_test(NAME bitcoinqml_process_checks
 
 add_executable(bitcoinqml_bootstrap_tests
   test_bootstrap.cpp
-  ../qml/backendexecutor.cpp
+  ../qml/strand.cpp
+  ../qml/threadpool.cpp
   ../qml/quithandler.h
 )
 target_include_directories(bitcoinqml_bootstrap_tests PRIVATE ..)
@@ -21,13 +22,15 @@ set_tests_properties(bitcoinqml_bootstrap_tests PROPERTIES TIMEOUT 30)
 
 add_executable(bitcoinqml_unit_tests
   test_unit_tests_main.cpp
-  test_backendexecutor.cpp
+  test_asynctask.cpp
+  test_backupio.cpp
   test_bitcoinaddress.cpp
   test_blockclockdial.cpp
   test_blockclockhistory.cpp
   test_blockclockmodel.cpp
   test_bitcoinuri.cpp
   test_qmlfiledialog.cpp
+  test_amountparse.cpp
   test_bitcoinamount.cpp
   test_debuglogmodel.cpp
   test_desktoptrayiconcontroller.cpp
@@ -35,6 +38,9 @@ add_executable(bitcoinqml_unit_tests
   test_peerlistmodel.cpp
   test_peerstatsutil.cpp
   test_psbtqmlmodel.cpp
+  test_listdiff.cpp
+  test_strand.cpp
+  test_threadpool.cpp
   test_walletqmlmodel.cpp
   test_walletqmlmodeltransaction.cpp
   test_qmlbitcoinunits.cpp
@@ -55,6 +61,9 @@ add_executable(bitcoinqml_unit_tests
   test_walletlistmodel.cpp
   test_bumptransactionmodel.cpp
   test_walletqmlcontroller.cpp
+  test_walletbackupmodel.cpp
+  test_walletsecuritymodel.cpp
+  test_walletsession.cpp
   test_display_settings.cpp
   test_addresslistmodel.cpp
   test_receiverequesthistorymodel.cpp
@@ -67,6 +76,7 @@ add_executable(bitcoinqml_unit_tests
   test_rpccommandexecutor.cpp
   test_rpcconsolemodel.cpp
   test_sendrecipientslistmodel.cpp
+  test_signverifymessagemodel.cpp
   test_syncprogresstracker.cpp
   test_coinslistmodel.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../bitcoin/src/util/chaintype.cpp
@@ -102,6 +112,7 @@ target_link_libraries(bitcoinqml_unit_tests
 )
 
 add_test(NAME bitcoinqml_unit_tests COMMAND bitcoinqml_unit_tests -platform minimal)
+set_tests_properties(bitcoinqml_unit_tests PROPERTIES TIMEOUT 300)
 
 add_test(NAME bitcoinqml_fatal_exception_tests
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/functional/qml_test_fatal_exceptions.py
@@ -133,7 +144,7 @@ qt6_add_resources(QMLTESTS_QRC_CPP ${QML_QRC} qml/bitcoin_qmltests.qrc)
 
 add_executable(bitcoinqml_qmltests
   qml/qml_tests_main.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/../qml/backendexecutor.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../qml/amountparse.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/bitcoinamount.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/bitcoinunits.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../qml/buttonkeyactivation.h
@@ -167,6 +178,7 @@ target_include_directories(bitcoinqml_qmltests
 )
 
 add_test(NAME bitcoinqml_qmltests COMMAND bitcoinqml_qmltests -platform minimal)
+set_tests_properties(bitcoinqml_qmltests PROPERTIES TIMEOUT 300)
 
 set(gui_test_environment "QT_QPA_PLATFORM=minimal;QT_QUICK_BACKEND=software;QML_DISABLE_DISK_CACHE=1")
 set_tests_properties(bitcoinqml_unit_tests bitcoinqml_bootstrap_tests bitcoinqml_fatal_exception_tests

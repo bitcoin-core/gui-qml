@@ -244,6 +244,22 @@ bool PeerListSortProxy::filterAcceptsRow(int source_row, const QModelIndex& sour
     const QString needle = m_search_text.trimmed();
     if (needle.isEmpty()) return true;
 
+    if (needle.size() > 1 && needle.startsWith(QLatin1Char('#'))) {
+        const QStringView digits = QStringView{needle}.sliced(1);
+        bool all_digits = true;
+        for (const QChar c : digits) {
+            if (!c.isDigit()) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            bool ok = false;
+            const qlonglong parsed = digits.toLongLong(&ok);
+            return ok && parsed == stats->nodeStats.nodeid;
+        }
+    }
+
     const QList<int> searchable_roles{
         PeerListModel::NetNodeId,
         PeerListModel::Address,

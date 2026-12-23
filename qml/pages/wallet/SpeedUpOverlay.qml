@@ -46,11 +46,30 @@ DialogPopup {
 
     Connections {
         target: root.bumpModel
+        function onNeedsUnlockChanged() {
+            if (!root.bumpModel || !root.bumpModel.needsUnlock) return
+            if (!speedUpPassphrasePopup.opened) {
+                speedUpPassphrasePopup.busy = false
+                speedUpPassphrasePopup.errorText = ""
+                speedUpPassphrasePopup.open()
+            }
+        }
         function onStateChanged() {
-            if (root.bumpModel && root.bumpModel.state === BumpTransactionModel.Succeeded) {
+            if (!root.bumpModel) return
+            if (root.bumpModel.state === BumpTransactionModel.Succeeded) {
+                speedUpPassphrasePopup.busy = false
+                speedUpPassphrasePopup.close()
                 root.newTxid = root.bumpModel.newTxid
                 root.close()
                 root.bumpSucceeded()
+            } else if (root.bumpModel.state === BumpTransactionModel.NeedsConfirmation) {
+                if (speedUpPassphrasePopup.opened && speedUpPassphrasePopup.busy) {
+                    speedUpPassphrasePopup.errorText = root.bumpModel.errorText
+                }
+                speedUpPassphrasePopup.busy = false
+            } else if (root.bumpModel.state === BumpTransactionModel.Failed) {
+                speedUpPassphrasePopup.busy = false
+                speedUpPassphrasePopup.close()
             }
         }
     }
@@ -138,11 +157,7 @@ DialogPopup {
                         if (!root.bumpModel) {
                             return
                         }
-                        if (!root.bumpModel.confirmFeeBump() && root.bumpModel.needsUnlock) {
-                            speedUpPassphrasePopup.busy = false
-                            speedUpPassphrasePopup.errorText = ""
-                            speedUpPassphrasePopup.open()
-                        }
+                        root.bumpModel.confirmFeeBump()
                     }
                 }
             }
@@ -166,13 +181,11 @@ DialogPopup {
                 return
             }
             speedUpPassphrasePopup.busy = true
-            if (root.bumpModel.confirmFeeBumpWithPassphrase(passphrase)) {
+            speedUpPassphrasePopup.errorText = ""
+            if (!root.bumpModel.confirmFeeBumpWithPassphrase(passphrase)) {
                 speedUpPassphrasePopup.busy = false
-                speedUpPassphrasePopup.close()
-                return
+                speedUpPassphrasePopup.errorText = root.bumpModel.errorText
             }
-            speedUpPassphrasePopup.busy = false
-            speedUpPassphrasePopup.errorText = root.bumpModel.errorText
         }
     }
 

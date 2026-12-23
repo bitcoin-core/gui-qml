@@ -5,21 +5,25 @@
 #ifndef BITCOIN_QML_WALLETQMLCONTROLLER_H
 #define BITCOIN_QML_WALLETQMLCONTROLLER_H
 
+#include <qml/asynctask.h>
+#include <qml/models/backupio.h>
+#include <qml/models/preferencesstore.h>
 #include <qml/models/walletlistmodel.h>
 #include <qml/models/walletqmlmodel.h>
-#include <qml/backendexecutor.h>
+#include <qml/nodesession.h>
 
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
 #include <interfaces/wallet.h>
 #include <support/allocators/secure.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 
+#include <QHash>
 #include <QMutex>
 #include <QObject>
-#include <QThread>
 #include <QSet>
 
 struct WalletLoadNotifications;
@@ -52,8 +56,8 @@ class WalletQmlController : public QObject
 public:
     using OpenLocalPathFn = std::function<bool(const QString&)>;
 
-    explicit WalletQmlController(interfaces::Node& node, QObject *parent = nullptr);
-    ~WalletQmlController();
+    explicit WalletQmlController(NodeSession& session, PreferencesStore& preferences, QObject* parent = nullptr);
+    ~WalletQmlController() override;
 
     Q_INVOKABLE void setSelectedWallet(QString path, QString wallet_format = QString());
     Q_INVOKABLE bool isWalletOpen(const QString& path);
@@ -152,9 +156,9 @@ private:
         Create,
     };
 
-    void handleLoadWallet(std::unique_ptr<interfaces::Wallet> wallet);
+    void handleLoadWallet(std::shared_ptr<WalletSession> session);
     void consumeWalletNotifications();
-    WalletQmlModel* addOrSelectWalletModel(std::unique_ptr<interfaces::Wallet> wallet);
+    WalletQmlModel* addOrSelectWalletModel(std::shared_ptr<WalletSession> session, bool select = true);
     void registerWalletModel(WalletQmlModel* wallet_model);
     void removeWalletModel(WalletQmlModel* wallet_model, bool remove = false);
     void retireWallet(WalletQmlModel* wallet_model, bool remove);
@@ -169,13 +173,10 @@ private:
     void startWalletImport(const QString& path);
     void startWalletLoad(const QString& path, const QString& wallet_format = QString());
     void startWalletMigration(const QString& path, SecureString passphrase);
-    QString resolveManagedWalletReference(const QString& path, QString* wallet_format = nullptr) const;
-    QString inferWalletLoadTarget(const QString& normalized_path) const;
     QString inferRestoreWalletName(const QString& normalized_path) const;
     QString walletDisplayNameKey(const QString& path) const;
     void applyWalletDisplayName(WalletQmlModel* wallet_model) const;
     bool walletNameExists(const QString& name) const;
-    QString describeImportedWalletKeyScheme(interfaces::Wallet& wallet) const;
     QString walletLocationPath(const WalletQmlModel* wallet) const;
     void setWalletCreateError(const QString& error);
     void setWalletLoadInProgress(bool in_progress);
@@ -192,22 +193,29 @@ private:
     void setWalletLocationOpenError(const QString& error);
 
     bool m_initialized{false};
+    bool m_initializing{false};
     bool m_shutting_down{false};
     bool m_controller_drained{false};
     bool m_notifications_drained{false};
     bool m_shutdown_complete{false};
+    QString m_wallet_dir;
+    QStringList m_known_wallet_names;
     QSet<WalletQmlModel*> m_retiring_wallets;
     QSet<QString> m_retiring_wallet_names;
-    interfaces::Node& m_node;
+    NodeSession& m_session;
+    PreferencesStore& m_preferences;
+    execution::Strand m_lifecycle_strand;
+    std::shared_ptr<std::atomic<WalletQmlController*>> m_drain_target;
+    execution::AsyncTask m_command_task;
+    execution::AsyncTask m_signer_task;
+    QHash<QString, QString> m_display_names;
     WalletQmlModel* m_empty_wallet;
     WalletQmlModel* m_selected_wallet;
-    std::shared_ptr<BackendExecutor> m_wallet_command_executor;
-    std::unique_ptr<BackendExecutor> m_notification_cleanup_executor;
     mutable QMutex m_wallets_mutex;
     std::vector<WalletQmlModel*> m_wallets;
     std::unique_ptr<interfaces::Handler> m_handler_load_wallet;
     std::shared_ptr<WalletLoadNotifications> m_load_notifications;
-    std::shared_ptr<QObject> m_notification_bridge;
+    std::shared_ptr<backup::FileGuard> m_backup_file_guard{std::make_shared<backup::FileGuard>()};
     bool m_is_wallet_loaded{false};
     bool m_no_wallets_found{false};
     bool m_wallet_load_in_progress{false};

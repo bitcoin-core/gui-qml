@@ -9,6 +9,10 @@
 #include <QGuiApplication>
 #include <QWindow>
 
+namespace {
+QPointer<QmlFileDialog> g_active_dialog;
+} // namespace
+
 QmlFileDialog::QmlFileDialog(QObject* parent)
     : QObject(parent)
 {
@@ -16,6 +20,9 @@ QmlFileDialog::QmlFileDialog(QObject* parent)
 
 QmlFileDialog::~QmlFileDialog()
 {
+    if (g_active_dialog == this) {
+        g_active_dialog.clear();
+    }
     if (m_dialog) {
         m_dialog->deleteLater();
     }
@@ -85,12 +92,23 @@ QFileDialog* QmlFileDialog::dialog()
         Q_EMIT accepted();
     });
     connect(m_dialog, &QFileDialog::rejected, this, [this] { Q_EMIT rejected(); });
-    connect(m_dialog, &QFileDialog::finished, this, [this] { Q_EMIT visibleChanged(); });
+    connect(m_dialog, &QFileDialog::finished, this, [this] {
+        if (g_active_dialog == this) {
+            g_active_dialog.clear();
+        }
+        Q_EMIT visibleChanged();
+    });
     return m_dialog;
 }
 
 void QmlFileDialog::open()
 {
+    // Prevent overlapping or re-entrant native file choosers (#1066).
+    if (g_active_dialog) {
+        return;
+    }
+    g_active_dialog = this;
+
     QFileDialog* dlg = dialog();
     dlg->setWindowTitle(m_title);
     dlg->setNameFilters(m_name_filters);
@@ -142,6 +160,9 @@ void QmlFileDialog::open()
 
 void QmlFileDialog::close()
 {
+    if (g_active_dialog == this) {
+        g_active_dialog.clear();
+    }
     if (m_dialog) {
         m_dialog->close();
     }

@@ -586,10 +586,13 @@ Page {
         id: closeConfirmationPopup
         objectName: "walletCloseConfirmationPopup"
         parent: Overlay.overlay
+        confirmOnReturn: false
         title: qsTr("Close wallet?")
 
         property string walletName: ""
-        message: qsTr("Do you want to close the wallet \"%1\"?").arg(walletName)
+        message: typeof optionsModel !== "undefined" && optionsModel && optionsModel.prune
+            ? qsTr("Do you want to close the wallet \"%1\"?\n\nThis node is pruned. Reopening a wallet later may require rescanning blocks that have been pruned.").arg(walletName)
+            : qsTr("Do you want to close the wallet \"%1\"?").arg(walletName)
 
         AlertAction {
             text: qsTr("Cancel")

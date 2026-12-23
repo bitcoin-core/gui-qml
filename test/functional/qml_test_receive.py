@@ -244,9 +244,12 @@ def run_test():
         gui.wait_for_property("requestPaymentGenerateButton", "enabled", True)
         ready_address = gui.get_property("requestPaymentPage", "wallet.receivingAddress.address")
         assert ready_address.startswith("bcrt1p")
-        with open(os.path.join(harness.gui_datadir, "regtest", "settings.json"), encoding="utf-8") as settings_file:
-            settings = json.load(settings_file)
-        assert settings["qml_receive_address_types"][WALLET_NAME] == "bech32m"
+        # Default address type is not persisted to settings.json until explicitly chosen.
+        settings_path = os.path.join(harness.gui_datadir, "regtest", "settings.json")
+        if os.path.exists(settings_path):
+            with open(settings_path, encoding="utf-8") as settings_file:
+                settings = json.load(settings_file)
+            assert WALLET_NAME not in settings.get("qml_receive_address_types", {})
         gui.click("receiveAddressSettingsButton")
         gui.wait_for_property("receiveAddressTypeMenu", "opened", True)
         gui.wait_for_property("receiveAddressTypePicker", "currentValue", "bech32m")

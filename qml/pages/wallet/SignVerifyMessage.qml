@@ -65,16 +65,30 @@ SettingsPage {
 
     function submitSign(passphrase) {
         if (!root.signVerifyModel) return
-        const signed = arguments.length === 0
-            ? root.signVerifyModel.signMessage(signAddressModel.address, signMessageText.text)
-            : root.signVerifyModel.signMessageWithPassphrase(signAddressModel.address, signMessageText.text, passphrase)
-        if (signed) {
-            signPassphrasePopup.close()
-            return
+        if (arguments.length === 0) {
+            root.signVerifyModel.signMessage(signAddressModel.address, signMessageText.text)
+        } else {
+            root.signVerifyModel.signMessageWithPassphrase(signAddressModel.address, signMessageText.text, passphrase)
         }
-        if (root.signVerifyModel.signingNeedsUnlock) {
-            signPassphrasePopup.errorText = ""
-            signPassphrasePopup.open()
+    }
+
+    Connections {
+        target: root.signVerifyModel
+        function onSigningFinished(success) {
+            signPassphrasePopup.busy = false
+            if (success) {
+                signPassphrasePopup.errorText = ""
+                signPassphrasePopup.close()
+                return
+            }
+            if (root.signVerifyModel.signingNeedsUnlock) {
+                signPassphrasePopup.errorText = ""
+                signPassphrasePopup.open()
+                return
+            }
+            if (signPassphrasePopup.opened) {
+                signPassphrasePopup.errorText = root.signVerifyModel.signingError
+            }
         }
     }
 
@@ -313,17 +327,22 @@ SettingsPage {
         confirmText: qsTr("Unlock and sign")
         busyConfirmText: qsTr("Signing…")
         onSubmitted: (passphrase) => {
+            signPassphrasePopup.errorText = ""
             signPassphrasePopup.busy = true
-            if (root.signVerifyModel.signMessageWithPassphrase(
+            if (!root.signVerifyModel.signMessageWithPassphrase(
                     signAddressModel.address,
                     signMessageText.text,
                     passphrase)) {
                 signPassphrasePopup.busy = false
-                signPassphrasePopup.close()
-                return
+                signPassphrasePopup.errorText = root.signVerifyModel.signingError
             }
+        }
+        onClosed: {
             signPassphrasePopup.busy = false
-            signPassphrasePopup.errorText = root.signVerifyModel.signingError
+            signPassphrasePopup.errorText = ""
+            if (root.signVerifyModel && !root.signingComplete) {
+                root.signVerifyModel.clearSigningStatus()
+            }
         }
     }
 

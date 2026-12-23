@@ -28,14 +28,22 @@ Page {
     background: Rectangle { color: Theme.color.background }
     padding: 0
 
+    property bool pendingAddressRequest: false
+    property bool pendingPassphraseUnlock: false
+
     function ensureReceivingAddress(next, type) {
         if (!wallet) return
         pendingNextAddress = !!next
         pendingAddressType = type || ""
-        if (wallet.ensureReceivingAddress(pendingNextAddress, pendingAddressType)) root.addressErrorText = ""
-        else if (wallet.receivingAddress.needsUnlock) passphrasePopup.open()
-        //: Error shown in Receive when preparing an address for a payment request fails.
-        else root.addressErrorText = qsTr("A receiving address could not be generated. Please try again.")
+        pendingAddressRequest = true
+        pendingPassphraseUnlock = false
+        if (!wallet.ensureReceivingAddress(pendingNextAddress, pendingAddressType)) {
+            if (!pendingAddressRequest) return
+            pendingAddressRequest = false
+            if (wallet.receivingAddress.needsUnlock) passphrasePopup.open()
+            //: Error shown in Receive when preparing an address for a payment request fails.
+            else root.addressErrorText = qsTr("A receiving address could not be generated. Please try again.")
+        }
     }
 
     function prepareReceivingAddress() {
@@ -208,6 +216,27 @@ Page {
             }
         }
     }
+    Connections {
+        target: root.wallet
+        function onReceivingAddressFinished(success, needsUnlock, error) {
+            if (!root.pendingAddressRequest && !root.pendingPassphraseUnlock) return
+            const fromPassphrase = root.pendingPassphraseUnlock
+            root.pendingAddressRequest = false
+            root.pendingPassphraseUnlock = false
+            if (success) {
+                root.addressErrorText = ""
+                if (fromPassphrase) passphrasePopup.close()
+            } else if (fromPassphrase) {
+                //: Error shown when an address cannot be generated after unlocking the wallet.
+                passphrasePopup.errorText = error || qsTr("The receiving address could not be created.")
+            } else if (needsUnlock) {
+                passphrasePopup.open()
+            } else {
+                //: Error shown in Receive when preparing an address for a payment request fails.
+                root.addressErrorText = error || qsTr("A receiving address could not be generated. Please try again.")
+            }
+        }
+    }
     WalletPassphrasePopup {
         id: passphrasePopup
         parent: Overlay.overlay
@@ -218,11 +247,14 @@ Page {
         //: Button that unlocks the wallet and generates the address for a payment request.
         confirmText: qsTr("Unlock and create address")
         onSubmitted: function(passphrase) {
-            if (root.wallet.ensureReceivingAddressWithPassphrase(passphrase, root.pendingNextAddress, root.pendingAddressType)) {
-                root.addressErrorText = ""
-                close()
-            //: Error shown when an address cannot be generated after unlocking the wallet.
-            } else errorText = root.wallet.receivingAddress.unlockError || qsTr("The receiving address could not be created.")
+            root.pendingPassphraseUnlock = true
+            root.pendingAddressRequest = false
+            if (!root.wallet.ensureReceivingAddressWithPassphrase(passphrase, root.pendingNextAddress, root.pendingAddressType)) {
+                if (!root.pendingPassphraseUnlock) return
+                root.pendingPassphraseUnlock = false
+                //: Error shown when an address cannot be generated after unlocking the wallet.
+                errorText = root.wallet.receivingAddress.unlockError || qsTr("The receiving address could not be created.")
+            }
         }
     }
     Connections {

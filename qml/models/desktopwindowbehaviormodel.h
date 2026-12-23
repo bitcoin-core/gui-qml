@@ -5,7 +5,12 @@
 #ifndef BITCOIN_QML_MODELS_DESKTOPWINDOWBEHAVIORMODEL_H
 #define BITCOIN_QML_MODELS_DESKTOPWINDOWBEHAVIORMODEL_H
 
+#include <qml/models/preferencesstore.h>
+
 #include <QObject>
+
+#include <atomic>
+#include <memory>
 
 class DesktopWindowBehaviorModel : public QObject
 {
@@ -16,11 +21,9 @@ class DesktopWindowBehaviorModel : public QObject
     Q_PROPERTY(bool minimizeOnClose READ minimizeOnClose WRITE setMinimizeOnClose NOTIFY minimizeOnCloseChanged)
 
 public:
-    explicit DesktopWindowBehaviorModel(QObject* parent = nullptr);
-
-    // Constructor for unit-testing: allows injecting the platform flag without
-    // relying on QGuiApplication::platformName().
-    explicit DesktopWindowBehaviorModel(bool desktop_platform, QObject* parent = nullptr);
+    explicit DesktopWindowBehaviorModel(PreferencesStore& preferences, QObject* parent = nullptr);
+    DesktopWindowBehaviorModel(bool desktop_platform, PreferencesStore& preferences, QObject* parent = nullptr);
+    ~DesktopWindowBehaviorModel() override;
 
     bool desktopPlatform() const;
 
@@ -42,17 +45,29 @@ Q_SIGNALS:
     void minimizeOnCloseChanged(bool minimize);
 
 private:
-    // QSettings keys (kept compatible with legacy Bitcoin Qt GUI)
     static constexpr const char* KEY_HIDE_TRAY_ICON{"fHideTrayIcon"};
     static constexpr const char* KEY_MINIMIZE_TO_TRAY{"fMinimizeToTray"};
     static constexpr const char* KEY_MINIMIZE_ON_CLOSE{"fMinimizeOnClose"};
 
-    void loadFromSettings();
+    struct LoadedState {
+        bool show_tray_icon{true};
+        bool minimize_to_tray{false};
+        bool minimize_on_close{false};
+    };
 
+    void loadFromSettings();
+    void applyLoadedState(const LoadedState& state);
+    void persistValue(const char* key, bool value);
+
+    PreferencesStore& m_preferences;
+    std::shared_ptr<std::atomic<DesktopWindowBehaviorModel*>> m_alive;
     bool m_desktop_platform{false};
     bool m_show_tray_icon{true};
     bool m_minimize_to_tray{false};
     bool m_minimize_on_close{false};
+    bool m_user_modified_show_tray{false};
+    bool m_user_modified_minimize_to_tray{false};
+    bool m_user_modified_minimize_on_close{false};
 };
 
 #endif // BITCOIN_QML_MODELS_DESKTOPWINDOWBEHAVIORMODEL_H

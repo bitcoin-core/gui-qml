@@ -112,12 +112,22 @@ bool ReadPreviewSettings(ArgsManager& args, std::vector<std::string>& errors)
 
 bool ReadConfigAndSelectNetwork(ArgsManager& args, QString* error)
 {
-    std::string config_error;
-    if (!args.ReadConfigFiles(config_error, true)) {
-        if (error) *error = QString::fromStdString(config_error);
-        return false;
-    }
     try {
+        if (!CheckDataDirOption(args)) {
+            if (error) *error = QStringLiteral("Specified data directory \"%1\" does not exist.")
+                                    .arg(QString::fromStdString(args.GetArg("-datadir", "")));
+            return false;
+        }
+        std::string config_error;
+        if (!args.ReadConfigFiles(config_error, true)) {
+            if (error) *error = QString::fromStdString(config_error);
+            return false;
+        }
+        if (!CheckDataDirOption(args)) {
+            if (error) *error = QStringLiteral("Specified data directory \"%1\" does not exist.")
+                                    .arg(QString::fromStdString(args.GetArg("-datadir", "")));
+            return false;
+        }
         args.SelectConfigNetwork(args.GetChainTypeString());
     } catch (const std::exception& e) {
         if (error) *error = QString::fromStdString(e.what());
@@ -433,15 +443,12 @@ PreviewResult Preview(const std::vector<std::string>& argv, bool can_listen_ipc,
     }
 
     if (!apply_datadir_before_config || custom_datadir_exists) {
-        std::string config_error;
-        if (!preview_args.ReadConfigFiles(config_error, true)) {
-            result.error = QString::fromStdString(config_error);
+        if (!ReadConfigAndSelectNetwork(preview_args, &result.error)) {
             return result;
         }
         config_file_path_available = true;
         try {
             CreateChainParams(preview_args, preview_args.GetChainType());
-            preview_args.SelectConfigNetwork(preview_args.GetChainTypeString());
         } catch (const std::exception& e) {
             result.error = QString::fromStdString(e.what());
             return result;
@@ -517,14 +524,11 @@ bool ApplyToArgs(ArgsManager& args, const DataDirSelection& data_dir_selection, 
         QmlDataDir::ApplyDataDirArg(args, data_dir);
     }
 
-    std::string config_error;
-    if (!args.ReadConfigFiles(config_error, true)) {
-        if (error) *error = QString::fromStdString(config_error);
+    if (!ReadConfigAndSelectNetwork(args, error)) {
         return false;
     }
     try {
         SelectParams(args.GetChainType());
-        args.SelectConfigNetwork(args.GetChainTypeString());
     } catch (const std::exception& e) {
         if (error) *error = QString::fromStdString(e.what());
         return false;
@@ -547,14 +551,15 @@ bool ApplyToArgs(ArgsManager& args, const DataDirSelection& data_dir_selection, 
         args.LockSettings([](common::Settings& settings) {
             settings.rw_settings.clear();
         });
-        QmlLegacySettings::ClearLegacyGuiSettings(QString::fromStdString(args.GetChainTypeString()));
     } else {
         if (!args.ReadSettingsFile(&settings_errors)) {
             if (error) *error = QString::fromStdString(settings_errors.empty() ? std::string{"Settings file could not be read."} : settings_errors.front());
             return false;
         }
+        // Preview first so legacy GUI settings keys are only cleared after the
+        // new settings.json is written safely to disk.
         const QmlLegacySettings::MigrationResult migration_result{
-            QmlLegacySettings::MigrateCoreSettings(args, QmlLegacySettings::MigrationMode::Persist)
+            QmlLegacySettings::MigrateCoreSettings(args, QmlLegacySettings::MigrationMode::Preview)
         };
         if (!migration_result.error.isEmpty()) {
             if (error) *error = migration_result.error;
@@ -581,6 +586,12 @@ bool ApplyToArgs(ArgsManager& args, const DataDirSelection& data_dir_selection, 
 
     QmlCoreSettings::SetRwSetting(args, QString::fromLatin1(QML_ONBOARDED_KEY), common::SettingsValue{true});
     if (!WriteSettingsFile(args, error)) return false;
+
+    if (reset_gui_settings) {
+        QmlLegacySettings::ClearLegacyGuiSettings(QString::fromStdString(args.GetChainTypeString()));
+    } else {
+        QmlLegacySettings::MigrateCoreSettings(args, QmlLegacySettings::MigrationMode::Persist);
+    }
 
     if (ShouldPersistGuiDataDirSelection(data_dir_selection.source, explicit_datadir)) {
         if (QmlDataDir::IsDefaultDataDir(data_dir)) {

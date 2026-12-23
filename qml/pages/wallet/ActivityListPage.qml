@@ -30,7 +30,11 @@ Page {
 
     background: Rectangle { color: Theme.color.background }
     padding: 0
-    Component.onCompleted: ready = true
+    property string activeGrouping: "month"
+    Component.onCompleted: {
+        activeGrouping = String(activitySettings.value("activityGrouping", "month"))
+        ready = true
+    }
     onWalletChanged: if (ready) {
         activityRowMenu.close()
         activityRequestMenu.close()
@@ -123,7 +127,7 @@ Page {
     // strings for the same reason).
     function modelDateToLocal(date) {
         return (date && !isNaN(date.getTime()))
-            ? new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+            ? new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 12, 0, 0)
             : null
     }
 
@@ -148,7 +152,7 @@ Page {
         objectName: "activityFilterProxyModel"
         sourceModel: root.wallet ? root.wallet.transactionActivityModel : null
         displayUnit: optionsModel.displayUnit
-        groupBy: activitySettings.activityGrouping === "day" ? ActivityFilterProxyModel.Day : ActivityFilterProxyModel.Month
+        groupBy: root.activeGrouping === "day" ? ActivityFilterProxyModel.Day : ActivityFilterProxyModel.Month
     }
     BitcoinAmount {
         id: lowerAmountFormatter
@@ -162,7 +166,6 @@ Page {
     }
     AppSettings {
         id: activitySettings
-        property string activityGrouping: "month"
         property string activityDisplayDensity: "comfortable"
     }
     AppFileDialog {
@@ -362,6 +365,21 @@ Page {
                     target: root.Window.window
                     function onActiveFocusItemChanged() { focusScrollTimer.restart() }
                 }
+                property bool savedAtTop: true
+                property real savedScrollOffset: 0
+                Connections {
+                    target: activityFilterProxy
+                    function onLayoutAboutToBeChanged() {
+                        listView.savedAtTop = listView.atYBeginning
+                        listView.savedScrollOffset = Math.max(0, listView.contentY - listView.originY)
+                    }
+                    function onLayoutChanged() {
+                        const maxY = Math.max(listView.originY, listView.originY + listView.contentHeight - listView.height)
+                        listView.contentY = listView.savedAtTop
+                            ? listView.originY
+                            : Math.max(listView.originY, Math.min(listView.originY + listView.savedScrollOffset, maxY))
+                    }
+                }
                 anchors.fill: parent
                 clip: true
                 model: activityFilterProxy
@@ -554,13 +572,15 @@ Page {
         onAboutToShow: x = root.filterPopupX(moreButton, moreMenu)
         ContextMenuPicker {
             objectNameRole: "objectName"
-            currentValue: activitySettings.activityGrouping
+            currentValue: root.activeGrouping
             model: [
                 { text: qsTr("Month"), value: "month", objectName: "activityGroupMonth" },
                 { text: qsTr("Day"), value: "day", objectName: "activityGroupDay" }
             ]
             onActivated: function(value) {
-                activitySettings.activityGrouping = value
+                root.activeGrouping = value
+                activitySettings.setValue("activityGrouping", value)
+                activitySettings.sync()
                 moreMenu.close()
                 listView.positionViewAtBeginning()
             }

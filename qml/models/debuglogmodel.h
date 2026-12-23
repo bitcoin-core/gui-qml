@@ -5,6 +5,8 @@
 #ifndef BITCOIN_QML_MODELS_DEBUGLOGMODEL_H
 #define BITCOIN_QML_MODELS_DEBUGLOGMODEL_H
 
+#include <qml/asynctask.h>
+#include <qml/strand.h>
 #include <util/fs.h>
 
 #include <QAbstractListModel>
@@ -16,9 +18,8 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <utility>
-
-class QThread;
 
 //! List model for the in-app debug.log viewer.
 //!
@@ -67,7 +68,7 @@ public:
     //! log_path is the file the node writes to. Pass log_to_file = false when
     //! the node writes no log file (-nodebuglogfile): the model then reads
     //! nothing, since any file at log_path is left over from an earlier run.
-    explicit DebugLogModel(const fs::path& log_path, bool log_to_file = true, QObject* parent = nullptr);
+    explicit DebugLogModel(execution::Executor& executor, const fs::path& log_path, bool log_to_file = true, QObject* parent = nullptr);
     ~DebugLogModel() override;
 
     // QAbstractListModel interface
@@ -255,13 +256,16 @@ private:
     bool m_discarding_oversized_line{false};
     QByteArray m_file_anchor;
 
+    execution::Executor& m_executor;
+    execution::Strand m_strand;
+    std::shared_ptr<std::atomic<DebugLogModel*>> m_drain_target;
+    execution::AsyncTask m_read_task;
+
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
-    QObject* m_reader{nullptr};
-    QThread* m_reader_thread{nullptr};
 
     //! Single-read-in-flight guard so concurrent refresh() calls fold into
-    //! one trailing read instead of piling up on the worker thread.
+    //! one trailing read instead of piling up on the worker strand.
     bool m_read_in_flight{false};
     bool m_refresh_pending{false};
     bool m_pending_full_load{false};

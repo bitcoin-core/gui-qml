@@ -3,10 +3,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <QtTest/QtTest>
+#include <test/mocks/testsession.h>
 
 #include <chainparams.h>
 #include <node/interface_ui.h>
-#include <qml/backendexecutor.h>
 #include <qml/models/banlistmodel.h>
 #include <qml/models/blockclockmodel.h>
 #include <qml/models/blockclockhistory.h>
@@ -54,61 +54,43 @@ private Q_SLOTS:
         MockNode node;
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
+        TestNodeSession ts{node};
         std::unique_ptr<QObject> model;
         std::function<void()> stop;
         switch (producer) {
         case 0: {
-            auto* instance = new NodeModel(node);
+            auto* instance = new NodeModel(ts.session);
             model.reset(instance);
             stop = [instance] { instance->beginShutdown(); };
             break;
         }
         case 1: {
-            auto* instance = new NetworkTrafficTower(node);
+            auto* instance = new NetworkTrafficTower(ts.session);
             model.reset(instance);
             stop = [instance] { instance->beginShutdown(); };
             break;
         }
         case 2: {
-            auto* instance = new RpcConsoleModel(node);
+            auto* instance = new RpcConsoleModel(ts.session);
             model.reset(instance);
             stop = [instance] { instance->beginShutdown(); };
             break;
         }
         case 3: {
-            auto* instance = new DebugLogModel(fs::PathFromString(directory.filePath("debug.log").toStdString()));
+            auto* instance = new DebugLogModel(ts.pool, fs::PathFromString(directory.filePath("debug.log").toStdString()));
             model.reset(instance);
             stop = [instance] { instance->stop(); };
             break;
         }
         }
         QVERIFY(model);
-        auto* thread = model->findChild<QThread*>();
-        QVERIFY(thread);
-        auto* cleanup = new QObject;
-        cleanup->moveToThread(thread);
-        auto entered = std::make_shared<QSemaphore>();
-        auto release = std::make_shared<QSemaphore>();
-        const auto unblock = qScopeGuard([release] { release->release(); });
-        connect(thread, &QThread::finished, cleanup, &QObject::deleteLater);
-        connect(cleanup, &QObject::destroyed, [entered, release] {
-            entered->release();
-            release->acquire();
-        });
+        QCOMPARE(model->findChild<QThread*>(), nullptr);
         QSignalSpy drained(model.get(), producer == 0 ? SIGNAL(workDrained()) : SIGNAL(drained()));
         QVERIFY(drained.isValid());
         stop();
-        QTRY_VERIFY(entered->available() > 0);
-        bool gui_progress{false};
-        QTimer::singleShot(0, this, [&] { gui_progress = true; });
-        QTRY_VERIFY(gui_progress);
-        QCOMPARE(drained.size(), 0);
-        release->release();
         if (destroy_owner_before_join_completion) {
             model.reset();
-            bool all_drained{false};
-            BackendExecutor::shutdownAll(this, [&] { all_drained = true; });
-            QTRY_VERIFY(all_drained);
+            ts.pool.stopAndJoin();
         } else {
             QTRY_COMPARE(drained.size(), 1);
         }
@@ -119,10 +101,11 @@ private Q_SLOTS:
         SelectParams(ChainType::REGTEST);
         MockNode node;
         const bool backend_ready{false};
-        NodeModel model(node, backend_ready);
+        TestNodeSession ts{node};
+    NodeModel model(ts.session, backend_ready);
         QVERIFY(model.nodeInformationRows().isEmpty());
-        PeerListModel peers(node, nullptr, backend_ready);
-        BanListModel bans(node, nullptr, backend_ready);
+        PeerListModel peers(ts.session, nullptr, backend_ready);
+        BanListModel bans(ts.session, nullptr, backend_ready);
         connect(&model, &NodeModel::chainStateReady, &peers, &PeerListModel::backendInitialized);
         connect(&model, &NodeModel::chainStateReady, &bans, &BanListModel::backendInitialized);
         model.setMempoolInfoPollingActive(true);
@@ -144,8 +127,8 @@ private Q_SLOTS:
         model.initializeResult(true, {});
         QTRY_VERIFY(node.calls.getMempoolSize.load() > 0);
         QTRY_VERIFY(node.calls.getNodeCount.load() > 0);
-        QVERIFY(node.calls.getNodesStats.load() >= 1);
-        QCOMPARE(node.calls.getBanned.load(), 1);
+        QTRY_VERIFY(node.calls.getNodesStats.load() >= 1);
+        QTRY_COMPARE(node.calls.getBanned.load(), 1);
         QVERIFY(peers.findChild<QTimer*>()->isActive());
         QSignalSpy drained(&model, &NodeModel::workDrained);
         model.beginShutdown();
@@ -168,8 +151,9 @@ private Q_SLOTS:
     {
         SelectParams(ChainType::REGTEST);
         MockNode node;
-        PeerListModel peers(node, nullptr);
-        BanListModel bans(node);
+        TestNodeSession ts{node};
+    PeerListModel peers(ts.session, nullptr);
+        BanListModel bans(ts.session);
         auto history = std::make_shared<BlockClockHistory>();
         BlockClockModel clock(history);
         history->initialize({});
@@ -214,10 +198,12 @@ private Q_SLOTS:
         QSemaphore release;
         std::atomic<bool> gui_call{false};
         MockNode node;
+        QThread* const gui_thread = QThread::currentThread();
         node.handle_notify_alert_changed_fn = [&](interfaces::Node::NotifyAlertChangedFn) {
-            return std::make_unique<Handler>(entered, release, gui_call, QThread::currentThread());
+            return std::make_unique<Handler>(entered, release, gui_call, gui_thread);
         };
-        NodeModel model(node);
+        TestNodeSession ts{node};
+        NodeModel model(ts.session);
         const auto unblock = qScopeGuard([&] { release.release(); });
         QSignalSpy drained(&model, &NodeModel::workDrained);
         model.beginShutdown();
@@ -238,19 +224,28 @@ private Q_SLOTS:
     {
         SelectParams(ChainType::REGTEST);
         MockNode node;
+        std::mutex question_mutex;
         interfaces::Node::QuestionFn question;
         node.handle_question_fn = [&](interfaces::Node::QuestionFn callback) {
+            std::lock_guard lock(question_mutex);
             question = std::move(callback);
             return interfaces::MakeCleanupHandler([] {});
         };
-        NodeModel model(node);
-        QVERIFY(question);
+        TestNodeSession ts{node};
+        NodeModel model(ts.session);
+        interfaces::Node::QuestionFn question_cb;
+        QTRY_VERIFY([&] {
+            std::lock_guard lock(question_mutex);
+            if (!question) return false;
+            question_cb = question;
+            return true;
+        }());
         QSignalSpy requested(&model, &NodeModel::requestedShutdown);
         QTimer::singleShot(0, &model, &NodeModel::requestShutdown);
-        QVERIFY(!question(Untranslated("Continue?"), "Continue?", CClientUIInterface::BTN_OK | CClientUIInterface::BTN_CANCEL));
+        QVERIFY(!question_cb(Untranslated("Continue?"), "Continue?", CClientUIInterface::BTN_OK | CClientUIInterface::BTN_CANCEL));
         QCOMPARE(requested.size(), 1);
         QVERIFY(!model.runtimeDialogVisible());
-        QVERIFY(!question(Untranslated("Late question"), "Late question", CClientUIInterface::BTN_OK));
+        QVERIFY(!question_cb(Untranslated("Late question"), "Late question", CClientUIInterface::BTN_OK));
         QVERIFY(!model.runtimeDialogVisible());
         model.beginShutdown();
         QTRY_VERIFY(model.isDrained());

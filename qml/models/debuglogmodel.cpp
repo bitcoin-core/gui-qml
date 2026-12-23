@@ -3,10 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/debuglogmodel.h>
-#include <qml/asyncjoin.h>
 
 #include <logging.h>
-#include <util/threadnames.h>
 
 #include <algorithm>
 #include <utility>
@@ -15,12 +13,9 @@
 #include <QDesktopServices>
 #include <QFile>
 #include <QFileInfo>
-#include <QMetaObject>
-#include <QObject>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
-#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
@@ -70,24 +65,18 @@ bool IsLogCategory(const QString& value)
 
 } // namespace
 
-DebugLogModel::DebugLogModel(const fs::path& log_path, bool log_to_file, QObject* parent)
+DebugLogModel::DebugLogModel(execution::Executor& executor, const fs::path& log_path, bool log_to_file, QObject* parent)
     : QAbstractListModel(parent)
     , m_log_path(log_path)
     , m_log_to_file(log_to_file)
     , m_open_local_file_fn([](const QString& path) {
         return QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     })
+    , m_executor(executor)
+    , m_strand(executor)
+    , m_drain_target(std::make_shared<std::atomic<DebugLogModel*>>(this))
+    , m_read_task(m_strand, execution::SingleFlightPolicy::RejectIfBusy)
 {
-    m_reader = new QObject;
-    m_reader_thread = new QThread(this);
-    m_reader_thread->setObjectName(QStringLiteral("debug-log"));
-    m_reader->moveToThread(m_reader_thread);
-    connect(m_reader_thread, &QThread::finished, m_reader, &QObject::deleteLater);
-    m_reader_thread->start();
-    QTimer::singleShot(0, m_reader, [] {
-        util::ThreadRename("qml-debuglog");
-    });
-
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(500);
     connect(&m_debounce, &QTimer::timeout, this, [this]() { refresh(); });
@@ -104,9 +93,13 @@ DebugLogModel::DebugLogModel(const fs::path& log_path, bool log_to_file, QObject
 
 DebugLogModel::~DebugLogModel()
 {
+    m_drain_target->store(nullptr, std::memory_order_release);
     stop();
-    if (m_reader_thread) {
-        m_reader_thread->wait();
+    if (!m_all_lines.isEmpty()) {
+        execution::DropOffGui(m_executor, std::move(m_all_lines));
+    }
+    if (!m_display_lines.isEmpty()) {
+        execution::DropOffGui(m_executor, std::move(m_display_lines));
     }
 }
 
@@ -243,54 +236,41 @@ void DebugLogModel::refresh(bool full_load)
     const QByteArray previous_anchor = m_file_anchor;
     const quint64 activation_generation = m_activation_generation;
 
-    if (!m_reader || !m_reader_thread || !m_reader_thread->isRunning()) {
-        m_read_in_flight = false;
-        return;
-    }
-
-    const bool queued = QMetaObject::invokeMethod(m_reader,
-        [this,
-         path,
+    const bool queued = m_read_task.run(
+        [path,
          load_limit,
          full_load,
          previous_file_size,
          previous_partial,
          previous_discarding_oversized_line,
-         previous_anchor,
-         activation_generation]() mutable {
-            if (m_read_cancelled.load(std::memory_order_relaxed)) return;
-
-            ReadResult result = ReadAndFilter(path,
-                                              load_limit,
-                                              full_load,
-                                              previous_file_size,
-                                              previous_partial,
-                                              previous_discarding_oversized_line,
-                                              previous_anchor,
-                                              m_read_cancelled);
-            if (m_read_cancelled.load(std::memory_order_relaxed)) return;
-
-            QMetaObject::invokeMethod(this,
-                [this,
-                 result = std::move(result),
-                 full_load,
-                 activation_generation]() mutable {
-                    if (m_stopping || m_read_cancelled.load(std::memory_order_relaxed)) return;
-                    if (!m_active || activation_generation != m_activation_generation) {
-                        m_read_in_flight = false;
-                        if (m_active && m_refresh_pending) {
-                            m_refresh_pending = false;
-                            const bool do_full = m_pending_full_load;
-                            m_pending_full_load = false;
-                            refresh(do_full);
-                        }
-                        return;
-                    }
-                    onReadCompleted(result, full_load);
-                },
-                Qt::QueuedConnection);
+         previous_anchor](const std::atomic_bool& cancel) -> ReadResult {
+            if (cancel.load(std::memory_order_acquire)) return {};
+            return ReadAndFilter(path,
+                                 load_limit,
+                                 full_load,
+                                 previous_file_size,
+                                 previous_partial,
+                                 previous_discarding_oversized_line,
+                                 previous_anchor,
+                                 cancel);
         },
-        Qt::QueuedConnection);
+        [this, full_load, activation_generation](ReadResult result) {
+            if (m_stopping || m_read_cancelled.load(std::memory_order_relaxed)) return;
+            if (!m_active || activation_generation != m_activation_generation) {
+                m_read_in_flight = false;
+                if (m_active && m_refresh_pending) {
+                    m_refresh_pending = false;
+                    const bool do_full = m_pending_full_load;
+                    m_pending_full_load = false;
+                    refresh(do_full);
+                }
+                return;
+            }
+            onReadCompleted(result, full_load);
+        },
+        [this](std::exception_ptr) {
+            m_read_in_flight = false;
+        });
     if (!queued) {
         m_read_in_flight = false;
     }
@@ -360,15 +340,15 @@ void DebugLogModel::stop()
     m_refresh_pending = false;
     m_pending_full_load = false;
     m_read_in_flight = false;
-
-    if (m_reader_thread) {
-        m_reader_thread->quit();
-        JoinThreadAsync(m_reader_thread, this, [this] {
-            m_reader_thread = nullptr;
-            m_reader = nullptr;
-            Q_EMIT drained();
+    m_read_task.stop();
+    m_strand.close();
+    m_strand.whenDrained([target = m_drain_target] {
+        guithread::PostToGui([target] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                Q_EMIT self->drained();
+            }
         });
-    }
+    });
 }
 
 // ── Private ──────────────────────────────────────────────────────────────────
@@ -928,9 +908,11 @@ void DebugLogModel::applyDisplayLines(QList<LogLine> lines, bool force_reset)
     }
     if (new_start > 0) {
         beginInsertRows(QModelIndex{}, 0, new_start - 1);
-        for (int i = new_start - 1; i >= 0; --i) {
-            m_display_lines.prepend(lines.at(i));
-        }
+        QList<LogLine> updated;
+        updated.reserve(new_start + m_display_lines.size());
+        for (int i = 0; i < new_start; ++i) updated.append(lines.at(i));
+        for (auto& existing : m_display_lines) updated.append(std::move(existing));
+        m_display_lines.swap(updated);
         endInsertRows();
     }
     const int new_suffix_start = new_start + common_count;

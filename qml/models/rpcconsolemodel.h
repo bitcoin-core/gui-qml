@@ -5,28 +5,20 @@
 #ifndef BITCOIN_QML_MODELS_RPCCONSOLEMODEL_H
 #define BITCOIN_QML_MODELS_RPCCONSOLEMODEL_H
 
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
+
 #include <QAbstractListModel>
 #include <QColor>
 #include <QObject>
 #include <QString>
 #include <QStringList>
-#include <QThread>
 #include <QVector>
 
-namespace interfaces {
-class Node;
-}
+#include <atomic>
+#include <memory>
+#include <optional>
 
-class RpcConsoleWorker;
-
-/**
- * List model exposing the console output rows.
- *
- * Owned by RpcConsoleModel and exposed to QML via the outputModel property;
- * the MonospaceOutputView in CommandConsole.qml binds to it directly. Rows
- * are capped at kMaxRows — the oldest rows are dropped when the cap is hit,
- * protecting against runaway output from chatty RPCs.
- */
 class RpcOutputListModel : public QAbstractListModel
 {
     Q_OBJECT
@@ -41,7 +33,8 @@ public:
 
     static constexpr int kMaxRows = 5000;
 
-    explicit RpcOutputListModel(QObject* parent = nullptr);
+    explicit RpcOutputListModel(execution::Executor* drop_executor = nullptr, QObject* parent = nullptr);
+    ~RpcOutputListModel() override;
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
@@ -59,28 +52,10 @@ private:
         QString contentHtml;
         int category;
     };
+    execution::Executor* m_drop_executor{nullptr};
     QVector<Row> m_rows;
 };
 
-/**
- * Model for the RPC command console page.
- *
- * Exposes:
- *  - availableCommands  – sorted list of all RPC commands for autocomplete
- *  - executing          – true while an RPC call is in flight
- *  - outputModel        – list of output rows (timestamp + pre-formatted HTML)
- *  - requestColor / replyColor / errorColor / keyColor –
- *        palette used to render rows; QML writes these from Theme so the
- *        colours update when the user toggles dark/light mode (already-
- *        emitted rows keep their baked-in colours, which is intentional).
- *
- * Invokable from QML:
- *  - submitCommand(command, walletName) → bool (false if rejected, e.g. empty or
- *        refused while another command is executing)
- *  - browseHistory(direction, currentText) → QString
- *  - resetHistoryNavigation()
- *  - clear()
- */
 class RpcConsoleModel : public QObject
 {
     Q_OBJECT
@@ -88,6 +63,7 @@ class RpcConsoleModel : public QObject
     Q_PROPERTY(bool executing READ executing NOTIFY executingChanged)
     Q_PROPERTY(QStringList availableCommands READ availableCommands NOTIFY availableCommandsChanged)
     Q_PROPERTY(QAbstractListModel* outputModel READ outputModel CONSTANT)
+    Q_PROPERTY(QString recallWarning READ recallWarning NOTIFY recallWarningChanged)
     Q_PROPERTY(QColor requestColor MEMBER m_request_color)
     Q_PROPERTY(QColor replyColor   MEMBER m_reply_color)
     Q_PROPERTY(QColor errorColor   MEMBER m_error_color)
@@ -101,28 +77,18 @@ public:
     };
     Q_ENUM(MessageCategory)
 
-    explicit RpcConsoleModel(interfaces::Node& node, QObject* parent = nullptr);
-    ~RpcConsoleModel();
+    explicit RpcConsoleModel(NodeSession& session, QObject* parent = nullptr);
+    ~RpcConsoleModel() override;
     void beginShutdown();
 
     bool executing() const { return m_executing; }
     QStringList availableCommands() const { return m_available_commands; }
     QAbstractListModel* outputModel() { return &m_output_model; }
+    QString recallWarning() const { return m_recall_warning; }
 
     Q_INVOKABLE bool submitCommand(const QString& command, const QString& wallet_name = {});
-
-    /**
-     * Navigate command history.
-     * @param direction  +1 = older entry, -1 = newer entry
-     * @param currentText  current input text (saved as pending on first call)
-     * @return  the history entry to display, or empty string if at newest end
-     */
     Q_INVOKABLE QString browseHistory(int direction, const QString& currentText);
-
-    /** Reset history navigation pointer (call when user starts typing a new command). */
     Q_INVOKABLE void resetHistoryNavigation();
-
-    /** Clear the console output. */
     Q_INVOKABLE void clear();
 
 public Q_SLOTS:
@@ -132,35 +98,37 @@ Q_SIGNALS:
     void drained();
     void executingChanged();
     void availableCommandsChanged();
-
-private Q_SLOTS:
-    void onResultReady(const QString& time, int category, const QString& rawText);
+    void recallWarningChanged();
 
 private:
-    void setExecuting(bool executing);
+    struct HistoryEntry {
+        QString command;
+        QString wallet_name;
+    };
+
     void appendFormattedRow(const QString& time, int category, const QString& rawText);
+    void setExecuting(bool executing);
+    void setRecallWarning(const QString& warning);
 
-    interfaces::Node& m_node;
-    bool m_executing{false};
-    QStringList m_available_commands;
+    NodeSession& m_session;
+    execution::Strand m_strand;
+    std::shared_ptr<std::atomic<RpcConsoleModel*>> m_drain_target;
+    execution::AsyncTask m_command_task;
+    execution::AsyncTask m_commands_list_task;
     RpcOutputListModel m_output_model;
-
-    // Palette — populated from QML via the Q_PROPERTY MEMBERs. Sensible
-    // fall-back values so the console is legible before QML binds them.
-    QColor m_request_color{"#888888"};
-    QColor m_reply_color{"#CCCCCC"};
-    QColor m_error_color{"#EC6363"};
-    QColor m_key_color{"#98C379"};
-
-    // History (stores redacted/filtered versions only)
-    QStringList m_history;
+    QStringList m_available_commands;
+    QVector<HistoryEntry> m_history;
     int m_history_idx{-1};
-    QString m_pending_text; // text being edited before browsing history
-    QString m_last_wallet_name; // last wallet context surfaced in the output
-
+    QString m_pending_text;
+    std::optional<QString> m_recalled_wallet_name;
+    QString m_recall_warning;
+    QString m_last_wallet_name;
+    bool m_executing{false};
     bool m_stopping{false};
-    QThread* m_worker_thread{nullptr};
-    RpcConsoleWorker* m_worker{nullptr};
+    QColor m_request_color{QStringLiteral("#3B82F6")};
+    QColor m_reply_color{QStringLiteral("#E5E7EB")};
+    QColor m_error_color{QStringLiteral("#EF4444")};
+    QColor m_key_color{QStringLiteral("#93C5FD")};
 };
 
 #endif // BITCOIN_QML_MODELS_RPCCONSOLEMODEL_H

@@ -5,6 +5,10 @@
 #ifndef BITCOIN_QML_MODELS_PSBTQMLMODEL_H
 #define BITCOIN_QML_MODELS_PSBTQMLMODEL_H
 
+#include <qml/asynctask.h>
+#include <qml/nodesession.h>
+#include <qml/walletsession.h>
+
 #include <common/messages.h>
 #include <psbt.h>
 
@@ -17,11 +21,6 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
-
-namespace interfaces {
-class Node;
-class Wallet;
-} // namespace interfaces
 
 class PsbtQmlModel : public QObject
 {
@@ -38,8 +37,10 @@ class PsbtQmlModel : public QObject
     Q_PROPERTY(QString matchedTxid READ matchedTxid NOTIFY changed)
 
 public:
-    void detachWallet() { m_wallet = nullptr; }
-    explicit PsbtQmlModel(interfaces::Wallet* wallet, interfaces::Node* node, QObject* parent = nullptr);
+    explicit PsbtQmlModel(std::shared_ptr<WalletSession> session, NodeSession* node_session, QObject* parent = nullptr);
+    ~PsbtQmlModel() override;
+
+    void detachWallet();
 
     bool loaded() const { return m_psbt != nullptr; }
     QString status() const { return m_status; }
@@ -62,7 +63,7 @@ public:
     const PartiallySignedTransaction* psbt() const { return m_psbt.get(); }
     void setError(const QString& error);
     void setMatchedTxid(const QString& txid);
-    void setNode(interfaces::Node* node) { m_node = node; }
+    void setNodeSession(NodeSession* node_session) { m_node_session = node_session; }
     void refreshState(const QString& status_override = {});
 
     static QString LocalFilePath(const QString& path);
@@ -78,10 +79,9 @@ Q_SIGNALS:
     void changed();
 
 private:
-    QStringList buildSummary(const PartiallySignedTransaction& psbt) const;
-
-    interfaces::Wallet* m_wallet;
-    interfaces::Node* m_node;
+    std::shared_ptr<WalletSession> m_session;
+    NodeSession* m_node_session{nullptr};
+    std::unique_ptr<execution::AsyncTask> m_wallet_task;
     std::unique_ptr<PartiallySignedTransaction> m_psbt;
     QString m_status;
     QString m_error;

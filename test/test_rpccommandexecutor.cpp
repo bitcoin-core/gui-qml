@@ -33,6 +33,8 @@ private Q_SLOTS:
     void sensitiveCmdNestedWalletPassphrase();
     void sensitiveCmdSignMessage();
     void sensitiveCmdEncryptWallet();
+    void sensitiveCmdPassphraseAndDescriptorSecrets_data();
+    void sensitiveCmdPassphraseAndDescriptorSecrets();
     void sensitiveCmdNonSensitiveUnredacted();
 };
 
@@ -117,6 +119,30 @@ void RpcCommandExecutorTests::sensitiveCmdEncryptWallet()
     QVERIFY(RpcCommandExecutor::RPCParseCommandLine(nullptr, result, "encryptwallet mypassword", false, &filtered));
     QVERIFY(!QString::fromStdString(filtered).contains("mypassword"));
     QVERIFY(QString::fromStdString(filtered).contains("(\xe2\x80\xa6)"));
+}
+
+void RpcCommandExecutorTests::sensitiveCmdPassphraseAndDescriptorSecrets_data()
+{
+    QTest::addColumn<QString>("method");
+    QTest::addColumn<QString>("arguments");
+    QTest::newRow("createwallet") << "createwallet" << "w false false unique-secret-92";
+    QTest::newRow("migratewallet") << "migratewallet" << "w unique-secret-92";
+    QTest::newRow("addhdkey") << "addhdkey" << "unique-secret-92";
+    QTest::newRow("createwalletdescriptor") << "createwalletdescriptor" << "bech32m unique-secret-92";
+    QTest::newRow("getdescriptorinfo") << "getdescriptorinfo" << "wpkh(unique-secret-92)";
+    QTest::newRow("importdescriptors") << "importdescriptors" << "[{\"desc\":\"unique-secret-92\"}]";
+}
+
+void RpcCommandExecutorTests::sensitiveCmdPassphraseAndDescriptorSecrets()
+{
+    QFETCH(QString, method);
+    QFETCH(QString, arguments);
+    std::string result, filtered;
+    const QString command = method + QLatin1Char(' ') + arguments;
+    QVERIFY(RpcCommandExecutor::RPCParseCommandLine(nullptr, result, command.toStdString(), false, &filtered));
+    const QString out = QString::fromStdString(filtered);
+    QVERIFY2(!out.contains("unique-secret-92"), qPrintable(out));
+    QCOMPARE(out, method + QString::fromUtf8("(\xe2\x80\xa6)"));
 }
 
 void RpcCommandExecutorTests::sensitiveCmdNonSensitiveUnredacted()

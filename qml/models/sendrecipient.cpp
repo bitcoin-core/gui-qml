@@ -27,6 +27,9 @@ SendRecipient::SendRecipient(WalletQmlModel* wallet, QObject* parent)
     });
     connect(m_amount, &BitcoinAmount::amountChanged, this, &SendRecipient::validateAmount);
     connect(m_address, &BitcoinAddress::formattedAddressChanged, this, &SendRecipient::validateAddress);
+    if (m_wallet) {
+        connect(m_wallet, &WalletQmlModel::balanceChanged, this, &SendRecipient::validateAmount);
+    }
 }
 
 BitcoinAddress* SendRecipient::address() const

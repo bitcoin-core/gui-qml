@@ -2,9 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <qml/backendexecutor.h>
+#include <qml/guithread.h>
 #include <qml/quithandler.h>
 #include <qml/startupdialog.h>
+#include <qml/strand.h>
+#include <qml/threadpool.h>
 
 #include <QApplication>
 #include <QEventLoop>
@@ -57,14 +59,17 @@ void BootstrapBeforeExecTests::dismissedStartupDialogAllowsFinalDrain()
     });
     ExecStartupDialog(engine, window, quit_handler);
     std::atomic_bool work_finished{false};
-    BackendExecutor executor;
-    executor.submit(this, [&] { work_finished = true; }, [] {});
+    execution::ThreadPool pool;
+    execution::Strand strand{pool};
+    strand.post([&] { work_finished = true; });
+    strand.close();
     QEventLoop drain;
     bool drained{false};
-    BackendExecutor::shutdownAll(&drain, [&] { drained = true; drain.quit(); });
+    strand.whenDrained([&] {
+        guithread::PostToGui([&] { drained = true; drain.quit(); });
+    });
     while (!drained) drain.exec();
     QVERIFY(work_finished.load());
-    QVERIFY(executor.isDrained());
 }
 
 void BootstrapBeforeExecTests::repeatedNativeQuitAllowsOnboardingExitAndFinalDrain()
@@ -78,17 +83,20 @@ void BootstrapBeforeExecTests::repeatedNativeQuitAllowsOnboardingExitAndFinalDra
 
     QSemaphore release;
     std::atomic_bool work_finished{false};
-    BackendExecutor executor;
-    executor.submit(this, [&] { release.acquire(); work_finished = true; }, [] {});
+    execution::ThreadPool pool;
+    execution::Strand strand{pool};
+    strand.post([&] { release.acquire(); work_finished = true; });
     QTimer::singleShot(0, this, [&] {
         SendApplicationQuitEvent();
         QTimer::singleShot(0, this, [&] { release.release(); });
     });
+    strand.close();
     QEventLoop drain;
     bool drained{false};
-    BackendExecutor::shutdownAll(&drain, [&] { drained = true; drain.quit(); });
+    strand.whenDrained([&] {
+        guithread::PostToGui([&] { drained = true; drain.quit(); });
+    });
     while (!drained) drain.exec();
-    QVERIFY(executor.isDrained());
     QVERIFY(work_finished.load());
     QCOMPARE(requested.size(), 2);
 }

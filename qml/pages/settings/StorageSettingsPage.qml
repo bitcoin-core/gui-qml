@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 import QtQuick 2.15
+import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 
 import "../../controls"
@@ -68,7 +69,13 @@ SettingsPage {
             enabled: root.pruneSetting.canEdit
             switchObjectName: "pruneSwitch"
             checked: root.pruneSetting.enabled
-            onToggled: root.pruneSetting.enabled = checked
+            onToggled: {
+                if (!checked && !root.onboarding && root.pruneSetting.enabled) {
+                    unpruneConfirmationPopup.open()
+                } else {
+                    root.pruneSetting.enabled = checked
+                }
+            }
         }
 
         TextFieldRow {
@@ -127,5 +134,26 @@ SettingsPage {
         Layout.fillWidth: true
         Layout.maximumWidth: root.contentLayout.width
         text: qsTr("Restart the application for these changes to take effect.")
+    }
+
+    AlertPopup {
+        id: unpruneConfirmationPopup
+        objectName: "unpruneConfirmationPopup"
+        parent: Overlay.overlay
+        title: qsTr("Disable pruning?")
+        message: qsTr("Turning off pruning requires downloading and rebuilding the entire block database after restarting.")
+
+        AlertAction {
+            text: qsTr("Cancel")
+            role: AlertAction.Cancel
+            buttonObjectName: "unpruneConfirmationCancel"
+        }
+
+        AlertAction {
+            text: qsTr("Disable pruning")
+            role: AlertAction.Destructive
+            buttonObjectName: "unpruneConfirmationConfirm"
+            onTriggered: root.pruneSetting.enabled = false
+        }
     }
 }

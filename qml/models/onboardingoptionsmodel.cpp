@@ -4,31 +4,33 @@
 
 #include <qml/models/onboardingoptionsmodel.h>
 
-#include <qml/backendexecutor.h>
 #include <qml/core_settings.h>
 #include <qml/datadir.h>
 #include <qml/guiconstants.h>
+#include <qml/guithread.h>
 #include <qml/onboarding_settings.h>
 #include <qml/onboarding_storage.h>
 
 #include <QCoreApplication>
 #include <QMetaObject>
-#include <QPointer>
-#include <QThread>
 #include <QUrl>
 #include <QVariantMap>
 
 #include <exception>
 #include <utility>
 
-OnboardingOptionsModel::OnboardingOptionsModel(std::vector<std::string> argv, bool can_listen_ipc, QObject* parent)
+OnboardingOptionsModel::OnboardingOptionsModel(execution::Executor& executor, std::vector<std::string> argv, bool can_listen_ipc, QObject* parent)
     : QObject{parent}
-    , m_executor{std::make_unique<BackendExecutor>()}
+    , m_strand{executor}
+    , m_drain_target{std::make_shared<std::atomic<OnboardingOptionsModel*>>(this)}
+    , m_startup_task{m_strand, execution::SingleFlightPolicy::RejectIfBusy}
+    , m_preview_task{m_strand, execution::SingleFlightPolicy::CancelPrevious}
+    , m_storage_task{m_strand, execution::SingleFlightPolicy::CancelPrevious}
+    , m_prepare_task{m_strand, execution::SingleFlightPolicy::RejectIfBusy}
     , m_argv{std::move(argv)}
     , m_can_listen_ipc{can_listen_ipc}
     , m_data_dir{QmlDataDir::DefaultDataDirString()}
 {
-    m_executor->setObjectName(QStringLiteral("onboarding"));
     m_core_settings.setAfterChangeHandler([this](const QmlCoreSettings::Change& change, CoreSettingsModel::ChangeOrigin origin) {
         QmlCoreSettings::EmitCoreSettingSignals(*this, change);
         if (origin == CoreSettingsModel::ChangeOrigin::User &&
@@ -40,30 +42,33 @@ OnboardingOptionsModel::OnboardingOptionsModel(std::vector<std::string> argv, bo
 
     m_preview_in_flight = true;
     const auto request_id = ++m_preview_request_id;
-    m_executor->submit(this, [argv = m_argv, can_listen_ipc = m_can_listen_ipc] {
-        return QmlOnboardingSettings::ResolveOnboardingStartupStatus(argv, can_listen_ipc);
-    }, [this, request_id](const QmlOnboardingSettings::OnboardingStartupStatus& status) {
-        m_preview_in_flight = false;
-        if (request_id != m_preview_request_id) {
+    m_startup_task.run(
+        [argv = m_argv, can_listen_ipc = m_can_listen_ipc] {
+            return QmlOnboardingSettings::ResolveOnboardingStartupStatus(argv, can_listen_ipc);
+        },
+        [this, request_id](const QmlOnboardingSettings::OnboardingStartupStatus& status) {
+            m_preview_in_flight = false;
+            if (request_id != m_preview_request_id) {
+                startPreview();
+                return;
+            }
+            if (!status.ok) {
+                setPreviewError(status.error);
+                setPreviewPending(false);
+                return;
+            }
+            m_data_dir = status.active_data_dir;
+            m_data_dir_source = status.data_dir_source;
+            m_custom_datadir_string = QmlDataDir::IsDefaultDataDir(m_data_dir) ? QString{} : m_data_dir;
+            Q_EMIT dataDirChanged(m_data_dir);
+            Q_EMIT customDataDirStringChanged(m_custom_datadir_string);
             startPreview();
-            return;
-        }
-        if (!status.ok) {
-            setPreviewError(status.error);
+        },
+        [this](std::exception_ptr) {
+            m_preview_in_flight = false;
+            setPreviewError(tr("The startup settings could not be read."));
             setPreviewPending(false);
-            return;
-        }
-        m_data_dir = status.active_data_dir;
-        m_data_dir_source = status.data_dir_source;
-        m_custom_datadir_string = QmlDataDir::IsDefaultDataDir(m_data_dir) ? QString{} : m_data_dir;
-        Q_EMIT dataDirChanged(m_data_dir);
-        Q_EMIT customDataDirStringChanged(m_custom_datadir_string);
-        startPreview();
-    }, [this](std::exception_ptr) {
-        m_preview_in_flight = false;
-        setPreviewError(tr("The startup settings could not be read."));
-        setPreviewPending(false);
-    });
+        });
 }
 
 void OnboardingOptionsModel::beginShutdown()
@@ -73,15 +78,24 @@ void OnboardingOptionsModel::beginShutdown()
     m_stopping = true;
     ++m_preview_request_id;
     ++m_storage_request_id;
-    if (m_executor->isDrained()) {
+    m_startup_task.stop();
+    m_preview_task.stop();
+    m_storage_task.stop();
+    if (m_drained) {
         QMetaObject::invokeMethod(this, &OnboardingOptionsModel::shutdownFinished, Qt::QueuedConnection);
     } else if (m_preparing) {
-        // Preparation must publish its terminal result before shutdown observers can
-        // destroy the model. finishNodePreparation() shuts down the executor.
         connect(this, &OnboardingOptionsModel::nodePrepared, this, &OnboardingOptionsModel::shutdownFinished, Qt::QueuedConnection);
     } else {
-        connect(m_executor.get(), &BackendExecutor::drained, this, &OnboardingOptionsModel::shutdownFinished);
-        m_executor->shutdown();
+        m_prepare_task.stop();
+        m_strand.close();
+        m_strand.whenDrained([target = m_drain_target] {
+            guithread::PostToGui([target] {
+                if (auto* self = target->load(std::memory_order_acquire)) {
+                    self->m_drained = true;
+                    Q_EMIT self->shutdownFinished();
+                }
+            });
+        });
     }
     Q_EMIT canFinishChanged();
 }
@@ -94,7 +108,15 @@ void OnboardingOptionsModel::setPreviewPending(bool pending)
     Q_EMIT canFinishChanged();
 }
 
-OnboardingOptionsModel::~OnboardingOptionsModel() = default;
+OnboardingOptionsModel::~OnboardingOptionsModel()
+{
+    m_drain_target->store(nullptr, std::memory_order_release);
+    m_startup_task.stop();
+    m_preview_task.stop();
+    m_storage_task.stop();
+    m_prepare_task.stop();
+    m_strand.close();
+}
 
 void OnboardingOptionsModel::prepareNode(ArgsManager& args, std::function<bool()> prepare_node)
 {
@@ -107,33 +129,44 @@ void OnboardingOptionsModel::prepareNode(ArgsManager& args, std::function<bool()
     m_stopping = true;
     ++m_preview_request_id;
     ++m_storage_request_id;
+    m_startup_task.stop();
+    m_preview_task.stop();
+    m_storage_task.stop();
     Q_EMIT canFinishChanged();
-    m_executor->submit(this, [&args, request = applyRequest(), prepare_node = std::move(prepare_node)] {
-        QString error;
-        if (!QmlOnboardingSettings::ApplyToArgs(args, request.data_dir, request.touched_settings, request.values, &error)) {
-            if (error.isEmpty()) error = tr("Onboarding settings could not be applied.");
-            return std::pair{false, error};
-        }
-        return std::pair{prepare_node(), QString{}};
-    }, [this](const std::pair<bool, QString>& result) {
-        finishNodePreparation(result.first, result.second);
-    }, [this](std::exception_ptr failure) {
-        try {
-            std::rethrow_exception(failure);
-        } catch (const std::exception& e) {
-            finishNodePreparation(false, QString::fromUtf8(e.what()));
-        } catch (...) {
-            finishNodePreparation(false, tr("Unknown exception preparing the node."));
-        }
-    });
+    m_prepare_task.run(
+        [&args, request = applyRequest(), prepare_node = std::move(prepare_node)] {
+            QString error;
+            if (!QmlOnboardingSettings::ApplyToArgs(args, request.data_dir, request.touched_settings, request.values, &error)) {
+                if (error.isEmpty()) error = tr("Onboarding settings could not be applied.");
+                return std::pair{false, error};
+            }
+            return std::pair{prepare_node(), QString{}};
+        },
+        [this](const std::pair<bool, QString>& result) {
+            finishNodePreparation(result.first, result.second);
+        },
+        [this](std::exception_ptr failure) {
+            try {
+                std::rethrow_exception(failure);
+            } catch (const std::exception& e) {
+                finishNodePreparation(false, QString::fromUtf8(e.what()));
+            } catch (...) {
+                finishNodePreparation(false, tr("Unknown exception preparing the node."));
+            }
+        });
 }
 
 void OnboardingOptionsModel::finishNodePreparation(bool success, const QString& error)
 {
-    connect(m_executor.get(), &BackendExecutor::drained, this, [this, success, error] {
-        Q_EMIT nodePrepared(success, error);
+    m_strand.close();
+    m_strand.whenDrained([target = m_drain_target, success, error] {
+        guithread::PostToGui([target, success, error] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                self->m_drained = true;
+                Q_EMIT self->nodePrepared(success, error);
+            }
+        });
     });
-    m_executor->shutdown();
 }
 
 QString OnboardingOptionsModel::getDefaultDataDirString() const
@@ -259,6 +292,34 @@ bool OnboardingOptionsModel::commitTorLocation(const QString& location)
     return change.accepted;
 }
 
+bool OnboardingOptionsModel::commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                              bool tor_enabled, const QString& tor_address)
+{
+    const QString trimmed_proxy = proxy_address.trimmed();
+    const QString trimmed_tor = tor_address.trimmed();
+    if (proxy_enabled && !m_core_settings.validateProxyLocation(trimmed_proxy).isEmpty()) return false;
+    if (tor_enabled && !m_core_settings.validateProxyLocation(trimmed_tor).isEmpty()) return false;
+
+    const bool can_edit_proxy = m_core_settings.canEdit(QStringLiteral("proxy"));
+    const bool can_edit_tor = m_core_settings.canEdit(QStringLiteral("onion"));
+    if (!can_edit_proxy && !can_edit_tor) return false;
+
+    if (can_edit_proxy) {
+        if (m_core_settings.validateProxyLocation(trimmed_proxy).isEmpty() && trimmed_proxy != proxyAddress()) {
+            if (!commitProxyLocation(trimmed_proxy)) return false;
+        }
+        setProxyEnabled(proxy_enabled);
+    }
+    if (can_edit_tor) {
+        if (m_core_settings.validateProxyLocation(trimmed_tor).isEmpty() && trimmed_tor != torAddress()) {
+            if (!commitTorLocation(trimmed_tor)) return false;
+        }
+        setTorEnabled(tor_enabled);
+    }
+    Q_EMIT proxyDraftSaved(true);
+    return true;
+}
+
 QString OnboardingOptionsModel::defaultProxyAddress() const
 {
     return m_core_settings.defaultProxyAddress();
@@ -328,7 +389,8 @@ void OnboardingOptionsModel::requestStorageCheck()
 void OnboardingOptionsModel::startStorageCheck(uint64_t request_id, const QString& path)
 {
     m_storage_check_in_flight = true;
-    m_executor->submit(this, [path] { return QmlDataDir::CheckStorageSpace(path); },
+    m_storage_task.run(
+        [path] { return QmlDataDir::CheckStorageSpace(path); },
         [this, request_id](const QmlDataDir::StorageSpaceResult& result) { applyStorageCheckResult(request_id, result); },
         [this, request_id](std::exception_ptr) {
             QmlDataDir::StorageSpaceResult result;
@@ -429,29 +491,32 @@ void OnboardingOptionsModel::startPreview()
     if (m_stopping) return;
     m_preview_in_flight = true;
     const auto request_id = m_preview_request_id;
-    m_executor->submit(this, [argv = m_argv, ipc = m_can_listen_ipc,
-        selection = QmlOnboardingSettings::DataDirSelection{m_data_dir, m_data_dir_source}] {
-        return QmlOnboardingSettings::Preview(argv, ipc, selection);
-    }, [this, request_id](const QmlOnboardingSettings::PreviewResult& preview) {
-        m_preview_in_flight = false;
-        if (request_id != m_preview_request_id) {
-            startPreview();
-            return;
-        }
-        applyPreview(preview);
-        setPreviewPending(false);
-        Q_EMIT dataDirSelectionFinished(preview.ok, preview.error);
-    }, [this, request_id](std::exception_ptr) {
-        m_preview_in_flight = false;
-        if (request_id != m_preview_request_id) {
-            startPreview();
-            return;
-        }
-        const QString error = tr("The selected directory could not be checked.");
-        setPreviewError(error);
-        setPreviewPending(false);
-        Q_EMIT dataDirSelectionFinished(false, error);
-    });
+    m_preview_task.run(
+        [argv = m_argv, ipc = m_can_listen_ipc,
+         selection = QmlOnboardingSettings::DataDirSelection{m_data_dir, m_data_dir_source}] {
+            return QmlOnboardingSettings::Preview(argv, ipc, selection);
+        },
+        [this, request_id](const QmlOnboardingSettings::PreviewResult& preview) {
+            m_preview_in_flight = false;
+            if (request_id != m_preview_request_id) {
+                startPreview();
+                return;
+            }
+            applyPreview(preview);
+            setPreviewPending(false);
+            Q_EMIT dataDirSelectionFinished(preview.ok, preview.error);
+        },
+        [this, request_id](std::exception_ptr) {
+            m_preview_in_flight = false;
+            if (request_id != m_preview_request_id) {
+                startPreview();
+                return;
+            }
+            const QString error = tr("The selected directory could not be checked.");
+            setPreviewError(error);
+            setPreviewPending(false);
+            Q_EMIT dataDirSelectionFinished(false, error);
+        });
 }
 
 void OnboardingOptionsModel::applyPreview(const QmlOnboardingSettings::PreviewResult& preview)

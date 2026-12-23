@@ -25,6 +25,7 @@ namespace QmlCoreSettings {
 struct Values {
     bool prune{true};
     int prune_size_gb{2};
+    int64_t prune_target_mib{0};
     bool listen{true};
     bool natpmp{false};
     bool server{false};

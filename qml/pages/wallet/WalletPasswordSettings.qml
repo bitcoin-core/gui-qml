@@ -85,12 +85,25 @@ SettingsPage {
         }
     }
 
+    property bool awaitingSave: false
+
     Connections {
         target: root.wallet
 
         function onSettingsErrorChanged() {
             root.successText = ""
             root.errorText = root.wallet ? root.wallet.settingsError : ""
+        }
+
+        function onSecurityStateChanged() {
+            if (!root.awaitingSave || !root.wallet) return
+            if (root.wallet.securityState === WalletQmlModel.SecuritySucceeded) {
+                root.awaitingSave = false
+                root.handleSaveResult(true)
+            } else if (root.wallet.securityState === WalletQmlModel.SecurityFailed) {
+                root.awaitingSave = false
+                root.handleSaveResult(false)
+            }
         }
     }
 
@@ -99,7 +112,7 @@ SettingsPage {
         Layout.fillWidth: true
         description: root.updating
             ? qsTr("Enter your current password, then choose a new password for this wallet.\n\nA secure password consists of ten or more random characters, or eight or more words.")
-            : qsTr("The password encrypts the wallet on your hard drive and helps prevent unwanted access.\n\nA secure password consists of ten or more random characters, or eight or more words.")
+            : qsTr("The password encrypts the wallet on your hard drive and helps prevent unwanted access.\n\nOlder backups made before setting a password will remain unencrypted and will not cover keys generated afterward, so create a new backup after encrypting.\n\nA secure password consists of ten or more random characters, or eight or more words.")
     }
 
     FormSection {
@@ -133,6 +146,7 @@ SettingsPage {
                 id: newPassword
                 objectName: "walletPasswordNewEntry"
                 width: parent.width
+                stripTrailingLineEndings: true
                 label: root.updating ? qsTr("New password") : qsTr("Choose a password")
                 labelObjectName: "walletPasswordNewLabel"
                 fieldObjectName: "walletPasswordNewField"
@@ -147,6 +161,7 @@ SettingsPage {
                 id: confirmPassword
                 objectName: "walletPasswordConfirmEntry"
                 width: parent.width
+                stripTrailingLineEndings: true
                 label: root.updating ? qsTr("Confirm new password") : qsTr("Confirm password")
                 labelObjectName: "walletPasswordConfirmLabel"
                 fieldObjectName: "walletPasswordConfirmField"
@@ -188,10 +203,14 @@ SettingsPage {
                         : acknowledgement.checked)
                 onClicked: {
                     root.clearResult()
-                    const ok = root.updating
+                    root.awaitingSave = true
+                    const accepted = root.updating
                         ? root.wallet.changeWalletPassphrase(currentPassword.text, newPassword.text)
                         : root.wallet.encryptWallet(newPassword.text)
-                    root.handleSaveResult(ok)
+                    if (!accepted) {
+                        root.awaitingSave = false
+                        root.handleSaveResult(false)
+                    }
                 }
             }
         }

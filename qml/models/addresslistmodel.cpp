@@ -8,11 +8,18 @@
 #include <interfaces/wallet.h>
 #include <key_io.h>
 #include <qml/bitcoinunits.h>
+#include <qml/guithread.h>
 #include <qml/models/bitcoinaddress.h>
+#include <qml/models/listdiff.h>
 #include <qml/models/walletqmlmodel.h>
+#include <script/solver.h>
 #include <wallet/types.h>
 
+#include <QPointer>
 #include <QVariantMap>
+
+#include <map>
+#include <set>
 
 using wallet::AddressPurpose;
 
@@ -59,12 +66,28 @@ QString DisplayAmount(CAmount amount, int display_unit)
 AddressListModel::AddressListModel(WalletQmlModel* parent)
     : QAbstractListModel(parent)
     , m_wallet_model(parent)
+    , m_session(parent ? parent->walletSession() : nullptr)
 {
+    if (m_session) {
+        m_refresh_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::Coalesce);
+    }
     if (m_wallet_model) {
         connect(m_wallet_model, &WalletQmlModel::addressListChanged, this, &AddressListModel::refresh);
         connect(m_wallet_model, &WalletQmlModel::balanceChanged, this, &AddressListModel::refresh);
     }
     refresh();
+}
+
+AddressListModel::~AddressListModel()
+{
+    stop();
+}
+
+void AddressListModel::stop()
+{
+    m_stopped = true;
+    if (m_refresh_task) m_refresh_task->stop();
 }
 
 int AddressListModel::rowCount(const QModelIndex& parent) const
@@ -142,7 +165,7 @@ void AddressListModel::setCategory(Category category)
     if (m_category == category) return;
     m_category = category;
     Q_EMIT categoryChanged();
-    rebuild();
+    rebuildVisible();
 }
 
 QVariantList AddressListModel::categoryOptions() const
@@ -163,12 +186,20 @@ void AddressListModel::setShowUsed(bool show_used)
     if (m_show_used == show_used) return;
     m_show_used = show_used;
     Q_EMIT showUsedChanged();
-    rebuild();
+    rebuildVisible();
 }
 
 void AddressListModel::refresh()
 {
-    rebuild();
+    if (m_stopped || !m_session || !m_refresh_task) return;
+    m_session->run(*m_refresh_task, [](interfaces::Wallet& wallet) -> Snapshot {
+        return CollectSnapshot(wallet);
+    }, [this](Snapshot snapshot) {
+        if (m_stopped) return;
+        m_all_receive = std::move(snapshot.receive_entries);
+        m_all_change = std::move(snapshot.change_entries);
+        rebuildVisible();
+    });
 }
 
 void AddressListModel::setDisplayUnit(int unit)
@@ -182,10 +213,26 @@ void AddressListModel::setDisplayUnit(int unit)
 
 bool AddressListModel::setAddressLabel(const QString& address, const QString& label)
 {
-    if (!m_wallet_model || address.isEmpty()) return false;
-    if (!m_wallet_model->setAddressLabel(address, label)) return false;
-    refresh();
-    return true;
+    if (m_stopped || !m_wallet_model || !m_session || address.isEmpty()) return false;
+    const CTxDestination dest = DecodeDestination(address.toStdString());
+    if (!IsValidDestination(dest)) return false;
+
+    const QPointer<AddressListModel> guard{this};
+    const QPointer<WalletQmlModel> wallet_guard{m_wallet_model};
+    return m_session->postCore([dest, address, label, guard, wallet_guard](interfaces::Wallet& wallet) {
+        wallet::AddressPurpose purpose{wallet::AddressPurpose::RECEIVE};
+        wallet.getAddress(dest, nullptr, &purpose);
+        if (!wallet.setAddressBook(dest, label.toStdString(), purpose)) return;
+        guithread::PostToGui([guard, wallet_guard, address, label] {
+            if (wallet_guard) wallet_guard->syncPaymentRequestNoteToAddress(address, label);
+            if (!guard || guard->m_stopped) return;
+            for (auto& entry : guard->m_all_receive) {
+                if (entry.address == address) entry.label = label;
+            }
+            guard->rebuildVisible();
+            guard->refresh();
+        });
+    });
 }
 
 QString AddressListModel::addressAt(int row) const
@@ -194,54 +241,112 @@ QString AddressListModel::addressAt(int row) const
     return m_entries.at(row).address;
 }
 
-void AddressListModel::rebuild()
+void AddressListModel::rebuildVisible()
 {
-    beginResetModel();
-    m_entries = collectEntries();
-    endResetModel();
-    Q_EMIT countChanged();
-}
-
-std::vector<AddressListModel::AddressEntry> AddressListModel::collectEntries() const
-{
-    std::vector<AddressEntry> entries;
-    if (!m_wallet_model) return entries;
-
-    const auto balances{m_wallet_model->addressBalances()};
-    const auto used_addresses{m_wallet_model->usedAddresses()};
-
+    std::vector<AddressEntry> next;
     if (m_category == Change) {
-        const auto change_addresses{m_wallet_model->changeAddresses()};
-        entries.reserve(change_addresses.size());
-        for (const QString& address : change_addresses) {
-            AddressEntry entry;
-            entry.address = address;
-            entry.label = m_wallet_model->getAddressLabel(address);
-            entry.category = Change;
-            entry.used = used_addresses.count(address) > 0;
-            entry.script_type = ScriptTypeName(DecodeDestination(address.toStdString()));
-            const auto balance_it{balances.find(address)};
-            entry.current_balance = balance_it == balances.end() ? 0 : balance_it->second;
-            entry.can_edit_label = false;
-            entry.can_create_payment_request = false;
-            entries.push_back(entry);
+        next = m_all_change;
+    } else {
+        next.reserve(m_all_receive.size());
+        for (const auto& entry : m_all_receive) {
+            if (entry.used && !m_show_used) continue;
+            next.push_back(entry);
         }
-        return entries;
     }
 
-    for (const interfaces::WalletAddress& wallet_address : m_wallet_model->getAddresses()) {
-        if (wallet_address.purpose != AddressPurpose::RECEIVE || !wallet_address.is_mine) {
-            continue;
-        }
+    const int previous_count = static_cast<int>(m_entries.size());
+    listdiff::SyncRows(
+        *this, m_entries, std::move(next),
+        [](const AddressEntry& entry) -> const QString& { return entry.address; },
+        [](const AddressEntry& a, const AddressEntry& b) { return a == b; });
+    if (previous_count != static_cast<int>(m_entries.size())) {
+        Q_EMIT countChanged();
+    }
+}
 
+AddressListModel::Snapshot AddressListModel::CollectSnapshot(interfaces::Wallet& wallet)
+{
+    Snapshot snapshot;
+    const auto all_addresses = wallet.getAddresses();
+    const auto all_txs = wallet.getWalletTxs();
+    const auto all_coins = wallet.listCoins();
+
+    std::map<QString, CAmount> balances;
+    for (const auto& [ancestor, outputs] : all_coins) {
+        Q_UNUSED(ancestor);
+        for (const auto& [outpoint, tx_out] : outputs) {
+            Q_UNUSED(outpoint);
+            CTxDestination destination;
+            if (!ExtractDestination(tx_out.txout.scriptPubKey, destination)) continue;
+            const QString address{QString::fromStdString(EncodeDestination(destination))};
+            if (!address.isEmpty()) balances[address] += tx_out.txout.nValue;
+        }
+    }
+
+    std::set<QString> receive_address_set;
+    for (const auto& wallet_address : all_addresses) {
+        if (wallet_address.purpose != AddressPurpose::RECEIVE || !wallet_address.is_mine) continue;
+        const QString address{QString::fromStdString(EncodeDestination(wallet_address.dest))};
+        if (!address.isEmpty()) receive_address_set.insert(address);
+    }
+
+    std::set<QString> used_addresses;
+    std::set<COutPoint> change_outpoints;
+    for (const auto& wallet_tx : all_txs) {
+        for (size_t i{0}; i < wallet_tx.txout_address.size(); ++i) {
+            if (i >= wallet_tx.txout_address_is_mine.size() || !wallet_tx.txout_address_is_mine[i]) continue;
+            if (i < wallet_tx.txout_is_change.size() && wallet_tx.txout_is_change[i]) continue;
+            const QString address{QString::fromStdString(EncodeDestination(wallet_tx.txout_address[i]))};
+            if (!address.isEmpty() && receive_address_set.contains(address)) {
+                used_addresses.insert(address);
+            }
+        }
+        if (wallet_tx.tx) {
+            const Txid txid{wallet_tx.tx->GetHash()};
+            for (size_t i{0}; i < wallet_tx.txout_is_change.size(); ++i) {
+                if (wallet_tx.txout_is_change[i]) {
+                    change_outpoints.insert(COutPoint{txid, static_cast<uint32_t>(i)});
+                }
+            }
+        }
+    }
+
+    std::set<QString> change_addresses;
+    for (const auto& [ancestor, outputs] : all_coins) {
+        Q_UNUSED(ancestor);
+        for (const auto& [outpoint, tx_out] : outputs) {
+            if (tx_out.txout.nValue <= 0 || !change_outpoints.contains(outpoint)) continue;
+            CTxDestination destination;
+            if (!ExtractDestination(tx_out.txout.scriptPubKey, destination)) continue;
+            const QString address{QString::fromStdString(EncodeDestination(destination))};
+            if (!address.isEmpty()) change_addresses.insert(address);
+        }
+    }
+
+    snapshot.change_entries.reserve(change_addresses.size());
+    for (const QString& address : change_addresses) {
+        const CTxDestination dest = DecodeDestination(address.toStdString());
+        std::string label;
+        wallet.getAddress(dest, &label, nullptr);
+        AddressEntry entry;
+        entry.address = address;
+        entry.label = QString::fromStdString(label);
+        entry.category = Change;
+        entry.used = used_addresses.contains(address);
+        entry.script_type = ScriptTypeName(dest);
+        const auto balance_it{balances.find(address)};
+        entry.current_balance = balance_it == balances.end() ? 0 : balance_it->second;
+        entry.can_edit_label = false;
+        entry.can_create_payment_request = false;
+        snapshot.change_entries.push_back(std::move(entry));
+    }
+
+    for (const auto& wallet_address : all_addresses) {
+        if (wallet_address.purpose != AddressPurpose::RECEIVE || !wallet_address.is_mine) continue;
         const QString address{QString::fromStdString(EncodeDestination(wallet_address.dest))};
         if (address.isEmpty()) continue;
 
-        const bool used{used_addresses.count(address) > 0};
-        if (used && !m_show_used) {
-            continue;
-        }
-
+        const bool used{used_addresses.contains(address)};
         AddressEntry entry;
         entry.address = address;
         entry.label = QString::fromStdString(wallet_address.name);
@@ -251,9 +356,9 @@ std::vector<AddressListModel::AddressEntry> AddressListModel::collectEntries() c
         const auto balance_it{balances.find(address)};
         entry.current_balance = balance_it == balances.end() ? 0 : balance_it->second;
         entry.can_edit_label = true;
-        entry.can_create_payment_request = true;
-        entries.push_back(entry);
+        entry.can_create_payment_request = !used;
+        snapshot.receive_entries.push_back(std::move(entry));
     }
 
-    return entries;
+    return snapshot;
 }

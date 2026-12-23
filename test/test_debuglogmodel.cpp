@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <QtTest/QtTest>
+#include <qml/threadpool.h>
 
 #include <QByteArray>
 #include <QDateTime>
@@ -85,7 +86,9 @@ void DebugLogModelTests::inactiveModel_ignoresRefreshUntilActivated()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, Record("line one")));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     QVERIFY(!model.active());
 
     model.refresh(/*full_load=*/true);
@@ -129,7 +132,9 @@ void DebugLogModelTests::parsedRoles_extractStructuredLogLines()
     records += "continuation without metadata\n";
     QVERIFY(WriteBytes(log_path, records));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 7);
 
@@ -182,7 +187,9 @@ void DebugLogModelTests::initialLoad_isSingleBatchAndDetectsHasMore()
     const QString exact_path = exact_dir.filePath("debug.log");
     QVERIFY(WriteBytes(exact_path, NumberedRecords(0, 1000)));
 
-    DebugLogModel exact_model(fs::PathFromString(exact_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel exact_model(test_pool, fs::PathFromString(exact_path.toStdString()));
     QSignalSpy exact_reset_spy(&exact_model, &QAbstractItemModel::modelReset);
     QSignalSpy exact_insert_spy(&exact_model, &QAbstractItemModel::rowsInserted);
     exact_model.setActive(true);
@@ -196,7 +203,7 @@ void DebugLogModelTests::initialLoad_isSingleBatchAndDetectsHasMore()
     const QString extra_path = extra_dir.filePath("debug.log");
     QVERIFY(WriteBytes(extra_path, NumberedRecords(0, 1001)));
 
-    DebugLogModel extra_model(fs::PathFromString(extra_path.toStdString()));
+    DebugLogModel extra_model(test_pool, fs::PathFromString(extra_path.toStdString()));
     QSignalSpy reset_spy(&extra_model, &QAbstractItemModel::modelReset);
     extra_model.setActive(true);
     QTRY_COMPARE(extra_model.rowCount(), 1000);
@@ -223,7 +230,9 @@ void DebugLogModelTests::initialLoad_handlesBlankLinesAtBlockBoundaries()
     QVERIFY(bytes.size() > 64 * 1024);
     QVERIFY(WriteBytes(log_path, bytes));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setLoadLimit(400);
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 400);
@@ -240,7 +249,9 @@ void DebugLogModelTests::initialLoad_discardsOversizedPartialAndResynchronizes()
     QVERIFY(WriteBytes(log_path,
                        Record("older one") + Record("older two") + OversizedLine('x')));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 2);
     QCOMPARE(ContentAt(model, 0), QStringLiteral("older one"));
@@ -264,7 +275,9 @@ void DebugLogModelTests::initialLoad_skipsOversizedCompleteLine()
     QVERIFY(WriteBytes(log_path,
                        Record("older") + OversizedLine('x') + '\n' + Record("newer")));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 2);
     QCOMPARE(ContentAt(model, 0), QStringLiteral("older"));
@@ -278,7 +291,9 @@ void DebugLogModelTests::deltaAfterEmptyLoad_preservesHasMoreSentinel()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, {}));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     QSignalSpy reset_spy(&model, &QAbstractItemModel::modelReset);
     model.setActive(true);
     QTRY_COMPARE(reset_spy.count(), 1);
@@ -306,7 +321,9 @@ void DebugLogModelTests::liveRefresh_appendsWithoutResetAndPrunesHead()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, NumberedRecords(0, 3)));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setLoadLimit(3);
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 3);
@@ -348,7 +365,9 @@ void DebugLogModelTests::liveRefresh_canFullyDisplaceCacheWithoutReset()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, NumberedRecords(0, 3)));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setLoadLimit(3);
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 3);
@@ -382,7 +401,9 @@ void DebugLogModelTests::liveRefresh_handlesDuplicateRecordsAndPartialWrites()
     const QByteArray duplicate = Record("identical");
     QVERIFY(WriteBytes(log_path, duplicate + duplicate));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 2);
 
@@ -418,7 +439,9 @@ void DebugLogModelTests::liveRefresh_discardsOversizedPartialUntilNewline()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, Record("baseline")));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 1);
 
@@ -456,7 +479,9 @@ void DebugLogModelTests::liveRefresh_skipsOversizedCompleteLine()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, Record("baseline")));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 1);
 
@@ -478,7 +503,9 @@ void DebugLogModelTests::loadMore_insertsOlderRowsAtTop()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, NumberedRecords(0, 1200)));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 1000);
     QVERIFY(model.hasMoreLines());
@@ -508,7 +535,9 @@ void DebugLogModelTests::widerTailRequest_survivesRacesAndDeactivation()
         const QString log_path = dir.filePath("debug.log");
         QVERIFY(WriteBytes(log_path, NumberedRecords(0, 2500)));
 
-        DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+        execution::ThreadPool test_pool;
+
+        DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
         model.setActive(true);
         QTRY_COMPARE(model.rowCount(), 1000);
 
@@ -530,7 +559,9 @@ void DebugLogModelTests::widerTailRequest_survivesRacesAndDeactivation()
         const QString log_path = dir.filePath("debug.log");
         QVERIFY(WriteBytes(log_path, NumberedRecords(0, 1200)));
 
-        DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+        execution::ThreadPool test_pool;
+
+        DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
         model.setActive(true);
         QTRY_COMPARE(model.rowCount(), 1000);
 
@@ -550,7 +581,9 @@ void DebugLogModelTests::filter_updatesIncrementallyAndWhileInactive()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, Record("keep old") + Record("drop old")));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 2);
     model.setFilter(QStringLiteral("keep"));
@@ -592,7 +625,9 @@ void DebugLogModelTests::rotation_fallsBackToFullSnapshot()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, NumberedRecords(0, 5)));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 5);
 
@@ -612,7 +647,9 @@ void DebugLogModelTests::loadLimit_changesKeepRetainedCacheBounded()
     const QString log_path = dir.filePath("debug.log");
     QVERIFY(WriteBytes(log_path, NumberedRecords(0, 5)));
 
-    DebugLogModel model(fs::PathFromString(log_path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(log_path.toStdString()));
     model.setLoadLimit(5);
     model.setActive(true);
     QTRY_COMPARE(model.rowCount(), 5);
@@ -642,7 +679,9 @@ void DebugLogModelTests::openErrorEmptyByDefault()
     QVERIFY(temp_dir.isValid());
     const fs::path log_path = fs::PathFromString(temp_dir.filePath("debug.log").toStdString());
 
-    DebugLogModel model(log_path);
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, log_path);
     QVERIFY(model.openError().isEmpty());
 }
 
@@ -660,7 +699,8 @@ void DebugLogModelTests::openErrorPersistsAcrossSuccessfulRead()
 
     // The log exists and is readable; only the hand-off to another application
     // fails, which is the one thing openLogFile() still reports itself.
-    DebugLogModel model(log_path);
+    execution::ThreadPool test_pool;
+    DebugLogModel model(test_pool, log_path);
     model.setOpenLocalFileFnForTesting([](const QString&) { return false; });
     QVERIFY(!model.openLogFile());
     const QString action_error = model.openError();
@@ -684,7 +724,9 @@ void DebugLogModelTests::clearOpenErrorClearsOnlyWhenSet()
     const QString path = temp_dir.filePath("debug.log");
     QVERIFY(WriteBytes(path, NumberedRecords(0, 1)));
 
-    DebugLogModel model(fs::PathFromString(path.toStdString()));
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(path.toStdString()));
     model.setOpenLocalFileFnForTesting([](const QString&) { return false; });
     QSignalSpy error_spy(&model, &DebugLogModel::openErrorChanged);
 
@@ -711,7 +753,9 @@ void DebugLogModelTests::openMissingFileIsLeftToTheReader()
     QVERIFY(temp_dir.isValid());
     const fs::path missing = fs::PathFromString(temp_dir.filePath("does-not-exist.log").toStdString());
 
-    DebugLogModel model(missing);
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, missing);
     QSignalSpy error_spy(&model, &DebugLogModel::openErrorChanged);
 
     QVERIFY(!model.openLogFile());
@@ -735,7 +779,9 @@ void DebugLogModelTests::logAvailableTracksReadFailures()
     const QString path = temp_dir.filePath("debug.log");
     const fs::path log_path = fs::PathFromString(path.toStdString());
 
-    DebugLogModel model(log_path);
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, log_path);
     QSignalSpy available_spy(&model, &DebugLogModel::logAvailableChanged);
 
     // Starts optimistic so the page does not flash a disabled state.
@@ -763,7 +809,9 @@ void DebugLogModelTests::fileLoggingOff_readsNothingAndSaysWhy()
     const QString path = temp_dir.filePath("debug.log");
     QVERIFY(WriteBytes(path, NumberedRecords(0, 3)));
 
-    DebugLogModel model(fs::PathFromString(path.toStdString()), /*log_to_file=*/false);
+    execution::ThreadPool test_pool;
+
+    DebugLogModel model(test_pool, fs::PathFromString(path.toStdString()), /*log_to_file=*/false);
     int open_calls{0};
     model.setOpenLocalFileFnForTesting([&](const QString&) { ++open_calls; return true; });
 

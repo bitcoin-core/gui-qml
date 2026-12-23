@@ -18,7 +18,11 @@ ContextMenu {
     property var rawTransaction: null
     property string itemObjectNamePrefix: "transaction"
     property var clipboard: Clipboard
-    readonly property var explorerLinks: txid.length > 0 ? optionsModel.thirdPartyTransactionLinks(txid) : []
+    readonly property var explorerLinks: {
+        // Read thirdPartyTransactionUrls so QML tracks changes while the page stays open.
+        const _urls = optionsModel.thirdPartyTransactionUrls
+        return txid.length > 0 ? optionsModel.thirdPartyTransactionLinks(txid) : []
+    }
 
     // Explorer links send the transaction ID to a third party, so the host
     // confirms them.

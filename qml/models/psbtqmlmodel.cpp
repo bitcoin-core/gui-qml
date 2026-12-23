@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <qml/guithread.h>
 #include <qml/models/psbtqmlmodel.h>
 
 #include <common/messages.h>
@@ -32,6 +33,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QIODevice>
+#include <QPointer>
 #include <QSaveFile>
 #include <QUrl>
 
@@ -85,6 +87,42 @@ util::Result<PartiallySignedTransaction> DecodePsbtFromBytes(const QByteArray& b
         raw.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
     }
     return DecodeRawPSBT(std::span<const std::byte>{raw.data(), raw.size()});
+}
+
+QStringList BuildPsbtSummary(const PartiallySignedTransaction& psbt, interfaces::Wallet* wallet)
+{
+    QStringList lines;
+    const auto unsigned_tx{psbt.GetUnsignedTx()};
+    if (!unsigned_tx) {
+        lines << PsbtQmlModel::tr("PSBT does not contain an unsigned transaction.");
+        return lines;
+    }
+
+    CAmount total{0};
+    for (const CTxOut& output : unsigned_tx->vout) {
+        total += output.nValue;
+        CTxDestination destination;
+        const QString address{ExtractDestination(output.scriptPubKey, destination) ? QString::fromStdString(EncodeDestination(destination)) : PsbtQmlModel::tr("unknown destination")};
+        const bool own_address{wallet && wallet->txoutIsMine(output)};
+        lines << PsbtQmlModel::tr("Sends %1 to %2%3").arg(FormatBtc(output.nValue), address, own_address ? PsbtQmlModel::tr(" (own address)") : QString());
+    }
+
+    const node::PSBTAnalysis analysis{node::AnalyzePSBT(psbt)};
+    if (!analysis.error.empty()) {
+        lines << PsbtQmlModel::tr("Analysis: %1").arg(QString::fromStdString(analysis.error));
+    }
+    if (analysis.fee) {
+        lines << PsbtQmlModel::tr("Pays transaction fee: %1").arg(FormatBtc(*analysis.fee));
+    } else {
+        lines << PsbtQmlModel::tr("Transaction fee is not available.");
+    }
+    lines << PsbtQmlModel::tr("Total output amount: %1").arg(FormatBtc(total));
+
+    const int unsigned_inputs{static_cast<int>(CountPSBTUnsignedInputs(psbt))};
+    if (unsigned_inputs > 0) {
+        lines << PsbtQmlModel::tr("Unsigned inputs: %1").arg(unsigned_inputs);
+    }
+    return lines;
 }
 
 } // namespace
@@ -176,11 +214,26 @@ std::optional<std::pair<int, int>> PsbtQmlModel::MultisigPsbtInputSigInfo(const 
     return std::nullopt;
 }
 
-PsbtQmlModel::PsbtQmlModel(interfaces::Wallet* wallet, interfaces::Node* node, QObject* parent)
+PsbtQmlModel::PsbtQmlModel(std::shared_ptr<WalletSession> session, NodeSession* node_session, QObject* parent)
     : QObject(parent)
-    , m_wallet(wallet)
-    , m_node(node)
+    , m_session(std::move(session))
+    , m_node_session(node_session)
 {
+    if (m_session) {
+        m_wallet_task = std::make_unique<execution::AsyncTask>(
+            m_session->coreStrand(), execution::SingleFlightPolicy::CancelPrevious);
+    }
+}
+
+PsbtQmlModel::~PsbtQmlModel()
+{
+    detachWallet();
+}
+
+void PsbtQmlModel::detachWallet()
+{
+    if (m_wallet_task) m_wallet_task->stop();
+    m_session.reset();
 }
 
 void PsbtQmlModel::clear()
@@ -223,7 +276,7 @@ QString PsbtQmlModel::loadFromFile(const QString& path)
 {
     CMutableTransaction empty_tx;
     PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
-    const QString error{LoadPsbtFromFile(path, psbt)};
+    QString error{LoadPsbtFromFile(path, psbt)};
     if (!error.isEmpty()) {
         setError(error);
         return error;
@@ -236,31 +289,40 @@ QString PsbtQmlModel::loadFromFile(const QString& path)
 
 void PsbtQmlModel::sign()
 {
-    if (!m_psbt || !m_wallet) {
+    if (!m_psbt || !m_session || !m_wallet_task) {
         setError(tr("No signable PSBT is loaded."));
         return;
     }
-    if (m_wallet->privateKeysDisabled()) {
-        refreshState(tr("This wallet cannot sign transactions because private keys are disabled."));
-        return;
-    }
 
-    bool complete{false};
-    size_t signed_inputs{0};
-    const std::optional<common::PSBTError> error{
-        m_wallet->fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, *m_psbt, complete)};
-    if (error) {
-        refreshState(tr("Could not sign PSBT: %1").arg(PsbtErrorText(*error)));
-        return;
-    }
+    struct SignResult {
+        PartiallySignedTransaction psbt;
+        QString status;
+    };
 
-    if (complete) {
-        refreshState(tr("PSBT signed. Transaction is ready for broadcast."));
-    } else if (signed_inputs > 0) {
-        refreshState(tr("Signed %n input(s). More signatures are still required.", "", static_cast<int>(signed_inputs)));
-    } else {
-        refreshState(tr("This wallet could not add any signatures to the PSBT."));
-    }
+    PartiallySignedTransaction psbt_copy{*m_psbt};
+    m_session->run(*m_wallet_task, [psbt = std::move(psbt_copy)](interfaces::Wallet& wallet) mutable -> SignResult {
+        if (wallet.privateKeysDisabled()) {
+            return {std::move(psbt), tr("This wallet cannot sign transactions because private keys are disabled.")};
+        }
+        bool complete{false};
+        size_t signed_inputs{0};
+        const std::optional<common::PSBTError> error{
+            wallet.fillPSBT({.sign = true, .bip32_derivs = true}, &signed_inputs, psbt, complete)};
+        QString status;
+        if (error) {
+            status = tr("Could not sign PSBT: %1").arg(PsbtErrorText(*error));
+        } else if (complete) {
+            status = tr("PSBT signed. Transaction is ready for broadcast.");
+        } else if (signed_inputs > 0) {
+            status = tr("Signed %n input(s). More signatures are still required.", "", static_cast<int>(signed_inputs));
+        } else {
+            status = tr("This wallet could not add any signatures to the PSBT.");
+        }
+        return {std::move(psbt), std::move(status)};
+    }, [this](SignResult out) {
+        m_psbt = std::make_unique<PartiallySignedTransaction>(std::move(out.psbt));
+        refreshState(out.status);
+    });
 }
 
 void PsbtQmlModel::broadcast()
@@ -269,7 +331,7 @@ void PsbtQmlModel::broadcast()
         setError(tr("No PSBT is loaded."));
         return;
     }
-    if (!m_node) {
+    if (!m_node_session) {
         refreshState(tr("Cannot broadcast from this context because the node interface is unavailable."));
         return;
     }
@@ -281,17 +343,25 @@ void PsbtQmlModel::broadcast()
     }
 
     const CTransactionRef tx{MakeTransactionRef(std::move(mutable_tx))};
-    std::string error_string;
-    const node::TransactionError error{m_node->broadcastTransaction(tx, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFeePerK(), node::DEFAULT_MAX_RAW_TX_FEE_RATE, error_string)};
-    if (error == node::TransactionError::OK) {
-        refreshState(tr("Transaction broadcast successfully. Transaction ID: %1").arg(QString::fromStdString(tx->GetHash().ToString())));
-    } else {
-        QString message{TransactionErrorText(error)};
-        if (!error_string.empty()) {
-            message += QStringLiteral(": ") + QString::fromStdString(error_string);
+    const QPointer<PsbtQmlModel> guard{this};
+    m_node_session->postNode([tx, guard](interfaces::Node& node) {
+        std::string error_string;
+        const node::TransactionError error{node.broadcastTransaction(
+            tx, node::DEFAULT_MAX_RAW_TX_FEE_RATE.GetFeePerK(), node::DEFAULT_MAX_RAW_TX_FEE_RATE, error_string)};
+        QString status;
+        if (error == node::TransactionError::OK) {
+            status = tr("Transaction broadcast successfully. Transaction ID: %1").arg(QString::fromStdString(tx->GetHash().ToString()));
+        } else {
+            QString message{TransactionErrorText(error)};
+            if (!error_string.empty()) {
+                message += QStringLiteral(": ") + QString::fromStdString(error_string);
+            }
+            status = tr("Transaction broadcast failed: %1").arg(message);
         }
-        refreshState(tr("Transaction broadcast failed: %1").arg(message));
-    }
+        guithread::PostToGui([guard, status = std::move(status)] {
+            if (guard) guard->refreshState(status);
+        });
+    });
 }
 
 void PsbtQmlModel::copyToClipboard()
@@ -306,11 +376,11 @@ void PsbtQmlModel::copyToClipboard()
 QString PsbtQmlModel::saveToFile(const QString& path)
 {
     if (!m_psbt) {
-        const QString err{tr("No PSBT is loaded.")};
+        QString err{tr("No PSBT is loaded.")};
         refreshState(err);
         return err;
     }
-    const QString err{SavePsbtToFile(*m_psbt, path)};
+    QString err{SavePsbtToFile(*m_psbt, path)};
     if (!err.isEmpty()) {
         refreshState(err);
         return err;
@@ -324,72 +394,76 @@ void PsbtQmlModel::refreshState(const QString& status_override)
     if (!m_psbt) {
         return;
     }
-    bool complete{FinalizePSBT(*m_psbt)};
-    size_t could_sign{0};
-    std::optional<common::PSBTError> fill_error;
-    if (m_wallet) {
-        fill_error = m_wallet->fillPSBT({.sign = false, .bip32_derivs = true}, &could_sign, *m_psbt, complete);
+
+    if (!m_session || !m_wallet_task) {
+        const bool complete{FinalizePSBT(*m_psbt)};
+        m_error.clear();
+        m_complete = complete;
+        m_can_broadcast = complete;
+        m_could_sign_inputs = 0;
+        m_unsigned_inputs = static_cast<int>(CountPSBTUnsignedInputs(*m_psbt));
+        m_can_sign = false;
+        m_summary = BuildPsbtSummary(*m_psbt, nullptr);
+        if (!status_override.isEmpty()) {
+            m_status = status_override;
+        } else if (complete) {
+            m_status = tr("Transaction is fully signed and ready for broadcast.");
+        } else {
+            m_status = tr("No wallet is loaded. You can inspect, copy, or save this PSBT.");
+        }
+        Q_EMIT changed();
+        return;
     }
 
-    m_error = fill_error ? PsbtErrorText(*fill_error) : QString();
-    m_complete = complete;
-    m_can_broadcast = complete;
-    m_could_sign_inputs = static_cast<int>(could_sign);
-    m_unsigned_inputs = static_cast<int>(CountPSBTUnsignedInputs(*m_psbt));
-    m_can_sign = !complete && m_wallet && !m_wallet->privateKeysDisabled() && could_sign > 0;
-    m_summary = buildSummary(*m_psbt);
+    struct RefreshResult {
+        PartiallySignedTransaction psbt;
+        QString error{};
+        QString status{};
+        QStringList summary{};
+        bool complete{false};
+        bool can_sign{false};
+        int could_sign{0};
+        int unsigned_inputs{0};
+    };
 
-    if (!status_override.isEmpty()) {
-        m_status = status_override;
-    } else if (!m_error.isEmpty()) {
-        m_status = m_error;
-    } else if (complete) {
-        m_status = tr("Transaction is fully signed and ready for broadcast.");
-    } else if (!m_wallet) {
-        m_status = tr("No wallet is loaded. You can inspect, copy, or save this PSBT.");
-    } else if (m_wallet->privateKeysDisabled()) {
-        m_status = tr("This wallet cannot sign transactions because private keys are disabled.");
-    } else if (could_sign > 0) {
-        m_status = tr("This wallet can sign %n input(s).", "", static_cast<int>(could_sign));
-    } else {
-        m_status = tr("This wallet does not have the right keys to sign this PSBT.");
-    }
-
-    Q_EMIT changed();
-}
-
-QStringList PsbtQmlModel::buildSummary(const PartiallySignedTransaction& psbt) const
-{
-    QStringList lines;
-    const auto unsigned_tx{psbt.GetUnsignedTx()};
-    if (!unsigned_tx) {
-        lines << tr("PSBT does not contain an unsigned transaction.");
-        return lines;
-    }
-
-    CAmount total{0};
-    for (const CTxOut& output : unsigned_tx->vout) {
-        total += output.nValue;
-        CTxDestination destination;
-        const QString address{ExtractDestination(output.scriptPubKey, destination) ? QString::fromStdString(EncodeDestination(destination)) : tr("unknown destination")};
-        const bool own_address{m_wallet && m_wallet->txoutIsMine(output)};
-        lines << tr("Sends %1 to %2%3").arg(FormatBtc(output.nValue), address, own_address ? tr(" (own address)") : QString());
-    }
-
-    const node::PSBTAnalysis analysis{node::AnalyzePSBT(psbt)};
-    if (!analysis.error.empty()) {
-        lines << tr("Analysis: %1").arg(QString::fromStdString(analysis.error));
-    }
-    if (analysis.fee) {
-        lines << tr("Pays transaction fee: %1").arg(FormatBtc(*analysis.fee));
-    } else {
-        lines << tr("Transaction fee is not available.");
-    }
-    lines << tr("Total output amount: %1").arg(FormatBtc(total));
-
-    const int unsigned_inputs{static_cast<int>(CountPSBTUnsignedInputs(psbt))};
-    if (unsigned_inputs > 0) {
-        lines << tr("Unsigned inputs: %1").arg(unsigned_inputs);
-    }
-    return lines;
+    PartiallySignedTransaction psbt_copy{*m_psbt};
+    m_session->run(*m_wallet_task, [psbt = std::move(psbt_copy), status_override](interfaces::Wallet& wallet) mutable -> RefreshResult {
+        RefreshResult out{.psbt = std::move(psbt)};
+        bool complete{FinalizePSBT(out.psbt)};
+        size_t could_sign{0};
+        std::optional<common::PSBTError> fill_error{
+            wallet.fillPSBT({.sign = false, .bip32_derivs = true}, &could_sign, out.psbt, complete)};
+        out.error = fill_error ? PsbtErrorText(*fill_error) : QString();
+        out.complete = complete;
+        out.could_sign = static_cast<int>(could_sign);
+        out.unsigned_inputs = static_cast<int>(CountPSBTUnsignedInputs(out.psbt));
+        out.can_sign = !complete && !wallet.privateKeysDisabled() && could_sign > 0;
+        out.summary = BuildPsbtSummary(out.psbt, &wallet);
+        if (!status_override.isEmpty()) {
+            out.status = status_override;
+        } else if (!out.error.isEmpty()) {
+            out.status = out.error;
+        } else if (complete) {
+            out.status = tr("Transaction is fully signed and ready for broadcast.");
+        } else if (wallet.privateKeysDisabled()) {
+            out.status = tr("This wallet cannot sign transactions because private keys are disabled.");
+        } else if (could_sign > 0) {
+            out.status = tr("This wallet can sign %n input(s).", "", static_cast<int>(could_sign));
+        } else {
+            out.status = tr("This wallet does not have the right keys to sign this PSBT.");
+        }
+        return out;
+    }, [this](RefreshResult out) {
+        if (!m_psbt) return;
+        m_psbt = std::make_unique<PartiallySignedTransaction>(std::move(out.psbt));
+        m_error = std::move(out.error);
+        m_complete = out.complete;
+        m_can_broadcast = out.complete;
+        m_could_sign_inputs = out.could_sign;
+        m_unsigned_inputs = out.unsigned_inputs;
+        m_can_sign = out.can_sign;
+        m_summary = std::move(out.summary);
+        m_status = std::move(out.status);
+        Q_EMIT changed();
+    });
 }

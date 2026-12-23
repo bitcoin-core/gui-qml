@@ -3,7 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/rpcconsolemodel.h>
-#include <qml/asyncjoin.h>
 
 #include <interfaces/node.h>
 #include <qml/models/rpccommandexecutor.h>
@@ -11,6 +10,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 #include <QDateTime>
 #include <QString>
@@ -22,8 +22,17 @@ static constexpr int HISTORY_MAX = 50;
 // RpcOutputListModel
 // ---------------------------------------------------------------------------
 
-RpcOutputListModel::RpcOutputListModel(QObject* parent)
-    : QAbstractListModel(parent) {}
+RpcOutputListModel::RpcOutputListModel(execution::Executor* drop_executor, QObject* parent)
+    : QAbstractListModel(parent), m_drop_executor(drop_executor)
+{
+}
+
+RpcOutputListModel::~RpcOutputListModel()
+{
+    if (m_drop_executor && !m_rows.isEmpty()) {
+        execution::DropOffGui(*m_drop_executor, std::move(m_rows));
+    }
+}
 
 int RpcOutputListModel::rowCount(const QModelIndex& parent) const
 {
@@ -53,7 +62,6 @@ QHash<int, QByteArray> RpcOutputListModel::roleNames() const
 
 void RpcOutputListModel::appendRow(const QString& timestamp, const QString& contentHtml, int category)
 {
-    // Cap the row buffer. Drop oldest rows until we have room for the new one.
     if (m_rows.size() >= kMaxRows) {
         const int to_remove = m_rows.size() - kMaxRows + 1;
         beginRemoveRows({}, 0, to_remove - 1);
@@ -70,8 +78,12 @@ void RpcOutputListModel::resetAll()
 {
     if (m_rows.isEmpty()) return;
     beginResetModel();
-    m_rows.clear();
+    QVector<Row> dropped;
+    dropped.swap(m_rows);
     endResetModel();
+    if (m_drop_executor) {
+        execution::DropOffGui(*m_drop_executor, std::move(dropped));
+    }
     Q_EMIT countChanged();
 }
 
@@ -81,9 +93,6 @@ void RpcOutputListModel::resetAll()
 
 namespace {
 
-// HTML-escape `text` and convert whitespace for monospace RichText rendering:
-// newlines become <br>, leading-indent runs of spaces become &nbsp; runs so
-// indentation is preserved.
 QString EscapeAndConvertWhitespace(const QString& text)
 {
     const QString escaped = text.toHtmlEscaped();
@@ -165,14 +174,9 @@ void AppendValue(QString& out, const UniValue& v, int depth, const QString& key_
     case UniValue::VNULL:
         out.append(QStringLiteral("null"));
         break;
-    } // no default case, so the compiler can warn about missing cases
+    }
 }
 
-// Format an RPC reply body into HTML suitable for RichText rendering.
-// Walks the UniValue tree directly so keys are identified structurally —
-// a string value containing `": "` (e.g. `"note": "see section:"`) is never
-// mistaken for a key. Non-JSON replies (help text, scalar strings,
-// truncation notices) fall through to the plain-escape path.
 QString FormatJsonReply(const std::string& raw, const QString& key_color_hex)
 {
     UniValue v;
@@ -185,134 +189,94 @@ QString FormatJsonReply(const std::string& raw, const QString& key_color_hex)
     return out;
 }
 
-} // anonymous namespace
-
-// ---------------------------------------------------------------------------
-// RpcConsoleWorker — executes RPC commands on a background thread
-// ---------------------------------------------------------------------------
-
-class RpcConsoleWorker : public QObject
-{
-    Q_OBJECT
-public:
-    explicit RpcConsoleWorker(interfaces::Node& node, QObject* parent = nullptr)
-        : QObject(parent), m_node(node) {}
-
-public Q_SLOTS:
-    void execute(const QString& command, const QString& wallet_name)
-    {
-        QString time = QDateTime::currentDateTime().toString("hh:mm:ss");
-        try {
-            // Append "\n" as the parser requires a line terminator to finalize
-            // the last token. submitCommand() passes the raw command without it;
-            // the worker appends it here.
-            std::string executableCommand = command.toStdString() + "\n";
-
-            if (command.trimmed().compare("help-console", Qt::CaseInsensitive) == 0) {
-                Q_EMIT resultReady(time, RpcConsoleModel::CMD_REPLY,
-                                   tr("\n"
-                                      "This console accepts RPC commands using the standard syntax.\n"
-                                      "   example:    getblockhash 0\n\n"
-                                      "This console can also accept RPC commands using the parenthesized syntax.\n"
-                                      "   example:    getblockhash(0)\n\n"
-                                      "Commands may be nested when specified with the parenthesized syntax.\n"
-                                      "   example:    getblock(getblockhash(0) 1)\n\n"
-                                      "A space or a comma can be used to delimit arguments for either syntax.\n"
-                                      "   example:    getblockhash 0\n"
-                                      "               getblockhash,0\n\n"
-                                      "Named results can be queried with a non-quoted key string in brackets.\n"
-                                      "   example:    getblock(getblockhash(0) 1)[tx]\n\n"
-                                      "Results without keys can be queried with an integer in brackets.\n"
-                                      "   example:    getblock(getblockhash(0),1)[tx][0]\n\n"));
-                return;
-            }
-
-            std::string result;
-            if (!RpcCommandExecutor::RPCExecuteCommandLine(m_node, result, executableCommand, nullptr, wallet_name)) {
-                Q_EMIT resultReady(time, RpcConsoleModel::CMD_ERROR,
-                                   tr("Parse error: unbalanced ' or \""));
-                return;
-            }
-            static constexpr int MAX_RESULT_CHARS = 50'000;
-            QString resultStr = QString::fromStdString(result);
-            const bool truncated = resultStr.size() > MAX_RESULT_CHARS;
-            if (truncated) {
-                resultStr = resultStr.left(MAX_RESULT_CHARS);
-                resultStr += "\n" + tr("[Output truncated at %1 characters. "
-                                       "Use bitcoin-cli for the full result.]")
-                                       .arg(MAX_RESULT_CHARS);
-            }
-            Q_EMIT resultReady(time, RpcConsoleModel::CMD_REPLY, resultStr);
-        } catch (UniValue& objError) {
-            try {
-                int code = objError.find_value("code").getInt<int>();
-                std::string message = objError.find_value("message").get_str();
-                QString msg = QString::fromStdString(message)
-                              + " (code " + QString::number(code) + ")";
-                Q_EMIT resultReady(time, RpcConsoleModel::CMD_ERROR, msg);
-            } catch (const std::runtime_error&) {
-                Q_EMIT resultReady(time, RpcConsoleModel::CMD_ERROR,
-                                   QString::fromStdString(objError.write()));
-            }
-        } catch (const std::exception& e) {
-            Q_EMIT resultReady(time, RpcConsoleModel::CMD_ERROR,
-                               tr("Error: %1").arg(QString::fromStdString(e.what())));
-        }
-    }
-
-Q_SIGNALS:
-    void resultReady(const QString& time, int category, const QString& rawText);
-
-private:
-    interfaces::Node& m_node;
+struct RpcExecutionResult {
+    int category{RpcConsoleModel::CMD_REPLY};
+    QString formatted_html;
 };
 
-#include <qml/models/rpcconsolemodel.moc>
+RpcExecutionResult ExecuteAndFormatRpc(interfaces::Node& node,
+                                       const QString& command,
+                                       const QString& wallet_name,
+                                       const QString& key_color_hex)
+{
+    try {
+        std::string executable_command = command.toStdString() + "\n";
+
+        if (command.trimmed().compare(QLatin1String("help-console"), Qt::CaseInsensitive) == 0) {
+            const QString help = RpcConsoleModel::tr(
+                "\n"
+                "This console accepts RPC commands using the standard syntax.\n"
+                "   example:    getblockhash 0\n\n"
+                "This console can also accept RPC commands using the parenthesized syntax.\n"
+                "   example:    getblockhash(0)\n\n"
+                "Commands may be nested when specified with the parenthesized syntax.\n"
+                "   example:    getblock(getblockhash(0) 1)\n\n"
+                "A space or a comma can be used to delimit arguments for either syntax.\n"
+                "   example:    getblockhash 0\n"
+                "               getblockhash,0\n\n"
+                "Named results can be queried with a non-quoted key string in brackets.\n"
+                "   example:    getblock(getblockhash(0) 1)[tx]\n\n"
+                "Results without keys can be queried with an integer in brackets.\n"
+                "   example:    getblock(getblockhash(0),1)[tx][0]\n\n");
+            return {RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(help)};
+        }
+
+        std::string result;
+        if (!RpcCommandExecutor::RPCExecuteCommandLine(node, result, executable_command, nullptr, wallet_name)) {
+            return {RpcConsoleModel::CMD_ERROR,
+                    EscapeAndConvertWhitespace(RpcConsoleModel::tr("Parse error: unbalanced ' or \""))};
+        }
+        static constexpr int MAX_RESULT_CHARS = 50'000;
+        if (result.size() > MAX_RESULT_CHARS) {
+            QString truncated = QString::fromStdString(result).left(MAX_RESULT_CHARS);
+            truncated += QLatin1Char('\n') + RpcConsoleModel::tr(
+                "[Output truncated at %1 characters. Use bitcoin-cli for the full result.]").arg(MAX_RESULT_CHARS);
+            return {RpcConsoleModel::CMD_REPLY, EscapeAndConvertWhitespace(truncated)};
+        }
+        return {RpcConsoleModel::CMD_REPLY, FormatJsonReply(result, key_color_hex)};
+    } catch (UniValue& obj_error) {
+        try {
+            const int code = obj_error.find_value("code").getInt<int>();
+            const std::string message = obj_error.find_value("message").get_str();
+            const QString msg = QString::fromStdString(message) + QStringLiteral(" (code ") + QString::number(code) + QLatin1Char(')');
+            return {RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(msg)};
+        } catch (const std::runtime_error&) {
+            return {RpcConsoleModel::CMD_ERROR, EscapeAndConvertWhitespace(QString::fromStdString(obj_error.write()))};
+        }
+    } catch (const std::exception& e) {
+        return {RpcConsoleModel::CMD_ERROR,
+                EscapeAndConvertWhitespace(RpcConsoleModel::tr("Error: %1").arg(QString::fromStdString(e.what())))};
+    }
+}
+
+} // anonymous namespace
 
 // ---------------------------------------------------------------------------
 // RpcConsoleModel
 // ---------------------------------------------------------------------------
 
-RpcConsoleModel::RpcConsoleModel(interfaces::Node& node, QObject* parent)
-    : QObject(parent), m_node(node), m_worker_thread(new QThread(this))
+RpcConsoleModel::RpcConsoleModel(NodeSession& session, QObject* parent)
+    : QObject(parent),
+      m_session(session),
+      m_strand(session.pool()),
+      m_drain_target(std::make_shared<std::atomic<RpcConsoleModel*>>(this)),
+      m_command_task(m_strand, execution::SingleFlightPolicy::RejectIfBusy),
+      m_commands_list_task(m_strand, execution::SingleFlightPolicy::Coalesce),
+      m_output_model(&session.pool())
 {
-    m_worker_thread->setObjectName(QStringLiteral("rpc-console"));
-    m_worker = new RpcConsoleWorker(m_node);
-    m_worker->moveToThread(m_worker_thread);
-
-    connect(m_worker, &RpcConsoleWorker::resultReady,
-            this,     &RpcConsoleModel::onResultReady,
-            Qt::QueuedConnection);
-
-    connect(m_worker_thread, &QThread::finished,
-            m_worker, &RpcConsoleWorker::deleteLater);
-
-    m_worker_thread->start();
 }
 
 RpcConsoleModel::~RpcConsoleModel()
 {
-    if (!m_worker_thread) return;
-    m_worker_thread->quit();
-    m_worker_thread->wait();
+    m_drain_target->store(nullptr, std::memory_order_release);
+    m_command_task.stop();
+    m_commands_list_task.stop();
+    m_strand.close();
 }
 
 void RpcConsoleModel::appendFormattedRow(const QString& time, int category, const QString& rawText)
 {
-    QString body;
-    switch (category) {
-    case CMD_REQUEST:
-        body = EscapeAndConvertWhitespace(rawText);
-        break;
-    case CMD_REPLY:
-        body = FormatJsonReply(rawText.toStdString(), m_key_color.name());
-        break;
-    case CMD_ERROR:
-    default:
-        body = EscapeAndConvertWhitespace(rawText);
-        break;
-    }
-    m_output_model.appendRow(time, body, category);
+    m_output_model.appendRow(time, EscapeAndConvertWhitespace(rawText), category);
 }
 
 bool RpcConsoleModel::submitCommand(const QString& command, const QString& wallet_name)
@@ -321,13 +285,9 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
     const QString trimmed_command = command.trimmed();
     if (trimmed_command.isEmpty()) return false;
 
-    // Compute the filtered version to store in history (passwords redacted).
-    // Mirrors Qt5's rpcconsole.cpp:994-1004: the fExecute=false parse call must be
-    // wrapped in try/catch because the parser throws std::runtime_error on invalid syntax
-    // regardless of fExecute.
     std::string filtered;
     std::string dummy;
-    QString time = QDateTime::currentDateTime().toString("hh:mm:ss");
+    const QString time = QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"));
     try {
         if (!RpcCommandExecutor::RPCParseCommandLine(nullptr, dummy, trimmed_command.toStdString() + "\n",
                                                      false, &filtered)) {
@@ -339,28 +299,44 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
                            tr("Error: %1").arg(QString::fromStdString(e.what())));
         return true;
     }
-    QString filteredCmd = QString::fromStdString(filtered).trimmed();
+    const QString filtered_cmd = QString::fromStdString(filtered).trimmed();
 
-    // A special case allows requesting shutdown even while a long-running command
-    // is executing, mirroring Core's RPCConsole::on_lineEdit_returnPressed().
-    // "stop" runs synchronously on the calling thread, so it can abort a command
-    // that is blocking the worker, and returns before the request is echoed or
-    // added to history: the GUI shuts down immediately, so that output is never
-    // seen.
+    // "stop" runs off-GUI directly on the elastic ThreadPool so it can abort a
+    // long-running RPC blocking m_strand without blocking the GUI thread.
     if (trimmed_command == QLatin1String("stop")) {
-        std::string result;
-        RpcCommandExecutor::RPCExecuteCommandLine(m_node, result, trimmed_command.toStdString());
+        m_session.postUrgent([cmd = trimmed_command.toStdString()](interfaces::Node& node) {
+            try {
+                std::string result;
+                RpcCommandExecutor::RPCExecuteCommandLine(node, result, cmd);
+            } catch (...) {
+            }
+        });
         return true;
     }
 
-    // Keyboard Enter reaches submitCommand() directly, so this guard, not just the
-    // disabled Run button, is what serialises execution: a new command is refused
-    // until the in-flight reply arrives.
     if (m_executing) return false;
 
-    // Add to history (deduplicate consecutive identical entries).
-    if (m_history.isEmpty() || m_history.last() != filteredCmd) {
-        m_history.append(filteredCmd);
+    if (m_recalled_wallet_name.has_value() && *m_recalled_wallet_name != wallet_name) {
+        const QString previous_wallet = *m_recalled_wallet_name;
+        m_recalled_wallet_name.reset();
+        if (wallet_name.isEmpty()) {
+            setRecallWarning(tr("Recalled command last ran in \"%1\", but no wallet is selected. Press Enter again to run without a wallet.")
+                                 .arg(previous_wallet));
+        } else if (previous_wallet.isEmpty()) {
+            setRecallWarning(tr("Recalled command last ran without a wallet, but \"%1\" is selected. Press Enter again to run in \"%1\".")
+                                 .arg(wallet_name));
+        } else {
+            setRecallWarning(tr("Recalled command last ran in \"%1\", not \"%2\". Press Enter again to run in \"%2\".")
+                                 .arg(previous_wallet, wallet_name));
+        }
+        return false;
+    }
+
+    setRecallWarning(QString{});
+    m_recalled_wallet_name.reset();
+
+    if (m_history.isEmpty() || m_history.last().command != filtered_cmd || m_history.last().wallet_name != wallet_name) {
+        m_history.append(HistoryEntry{filtered_cmd, wallet_name});
         if (m_history.size() > HISTORY_MAX) {
             m_history.removeFirst();
         }
@@ -368,31 +344,37 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
     m_history_idx = -1;
     m_pending_text.clear();
 
-    // Surface the active wallet context whenever it changes, mirroring Qt Widgets.
     if (m_last_wallet_name != wallet_name) {
         if (!wallet_name.isEmpty()) {
-            //: RPC console message shown when a command is run against a specific
-            //: wallet. %1 is the wallet name.
             appendFormattedRow(time, CMD_REQUEST,
                                tr("Executing command using \"%1\" wallet").arg(wallet_name));
         } else {
-            //: RPC console message shown when a command is run without any wallet
-            //: context (the node has no wallet selected).
             appendFormattedRow(time, CMD_REQUEST, tr("Executing command without any wallet"));
         }
         m_last_wallet_name = wallet_name;
     }
 
-    // Append the request line immediately (main thread) so QML sees it before
-    // the async reply arrives. Mirrors Qt GUI RPCConsole behaviour.
-    appendFormattedRow(time, CMD_REQUEST, filteredCmd);
-
+    appendFormattedRow(time, CMD_REQUEST, filtered_cmd);
     setExecuting(true);
 
-    // Dispatch to worker thread.
-    QMetaObject::invokeMethod(m_worker, "execute", Qt::QueuedConnection,
-                              Q_ARG(QString, trimmed_command),
-                              Q_ARG(QString, wallet_name));
+    const QString key_color_hex = m_key_color.name();
+    const bool accepted = m_session.run(m_command_task,
+        [trimmed_command, wallet_name, key_color_hex](interfaces::Node& node) {
+            return ExecuteAndFormatRpc(node, trimmed_command, wallet_name, key_color_hex);
+        },
+        [this](RpcExecutionResult res) {
+            if (m_stopping) return;
+            const QString reply_time = QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"));
+            m_output_model.appendRow(reply_time, res.formatted_html, res.category);
+            setExecuting(false);
+        },
+        [this](std::exception_ptr) {
+            if (!m_stopping) setExecuting(false);
+        });
+    if (!accepted) {
+        setExecuting(false);
+        return false;
+    }
     return true;
 }
 
@@ -400,30 +382,33 @@ QString RpcConsoleModel::browseHistory(int direction, const QString& currentText
 {
     if (m_history.isEmpty()) return currentText;
 
-    // Save the text being composed the first time we enter history browsing.
     if (m_history_idx == -1) {
         m_pending_text = currentText;
     }
 
-    int newIdx = m_history_idx + direction;
-    // Clamp: oldest entry is index 0 (size-1 from back), newest is -1.
-    if (newIdx < 0) {
-        // Past the newest end — restore pending text.
+    int new_idx = m_history_idx + direction;
+    if (new_idx < 0) {
         m_history_idx = -1;
+        m_recalled_wallet_name.reset();
+        setRecallWarning(QString{});
         return m_pending_text;
     }
-    if (newIdx >= m_history.size()) {
-        newIdx = m_history.size() - 1;
+    if (new_idx >= m_history.size()) {
+        new_idx = m_history.size() - 1;
     }
-    m_history_idx = newIdx;
-    // history is stored oldest-first; m_history_idx 0 = most recent, size-1 = oldest.
-    return m_history.at(m_history.size() - 1 - m_history_idx);
+    m_history_idx = new_idx;
+    const HistoryEntry& entry = m_history.at(m_history.size() - 1 - m_history_idx);
+    m_recalled_wallet_name = entry.wallet_name;
+    setRecallWarning(QString{});
+    return entry.command;
 }
 
 void RpcConsoleModel::resetHistoryNavigation()
 {
     m_history_idx = -1;
     m_pending_text.clear();
+    m_recalled_wallet_name.reset();
+    setRecallWarning(QString{});
 }
 
 void RpcConsoleModel::clear()
@@ -434,28 +419,26 @@ void RpcConsoleModel::clear()
 void RpcConsoleModel::onNodeInitialized()
 {
     if (m_stopping) return;
-    std::vector<std::string> cmds = m_node.listRpcCommands();
-    QStringList list;
-    list.reserve(static_cast<int>(cmds.size()));
-    for (const auto& c : cmds) {
-        list.append(QString::fromStdString(c));
-        list.append(QStringLiteral("help ") + QString::fromStdString(c));
-    }
-    list.append(QStringLiteral("help-console"));
-    list.sort(Qt::CaseInsensitive);
-    list.removeDuplicates();
-    m_available_commands = list;
-    Q_EMIT availableCommandsChanged();
-}
-
-void RpcConsoleModel::onResultReady(const QString& time, int category, const QString& rawText)
-{
-    if (m_stopping) return;
-    // Append the row first so the output line appears before the submit button
-    // is re-enabled, avoiding a single-frame window where the user could submit
-    // again before seeing the reply.
-    appendFormattedRow(time, category, rawText);
-    setExecuting(false);
+    m_session.run(m_commands_list_task,
+        [](interfaces::Node& node) {
+            std::vector<std::string> cmds = node.listRpcCommands();
+            QStringList list;
+            list.reserve(static_cast<int>(cmds.size() * 2 + 1));
+            for (const auto& c : cmds) {
+                const QString q = QString::fromStdString(c);
+                list.append(q);
+                list.append(QStringLiteral("help ") + q);
+            }
+            list.append(QStringLiteral("help-console"));
+            list.sort(Qt::CaseInsensitive);
+            list.removeDuplicates();
+            return list;
+        },
+        [this](QStringList list) {
+            if (m_stopping) return;
+            m_available_commands = std::move(list);
+            Q_EMIT availableCommandsChanged();
+        });
 }
 
 void RpcConsoleModel::setExecuting(bool executing)
@@ -466,14 +449,26 @@ void RpcConsoleModel::setExecuting(bool executing)
     }
 }
 
+void RpcConsoleModel::setRecallWarning(const QString& warning)
+{
+    if (m_recall_warning != warning) {
+        m_recall_warning = warning;
+        Q_EMIT recallWarningChanged();
+    }
+}
+
 void RpcConsoleModel::beginShutdown()
 {
     if (m_stopping) return;
     m_stopping = true;
-    m_worker_thread->quit();
-    JoinThreadAsync(m_worker_thread, this, [this] {
-        m_worker_thread = nullptr;
-        m_worker = nullptr;
-        Q_EMIT drained();
+    m_command_task.stop();
+    m_commands_list_task.stop();
+    m_strand.close();
+    m_strand.whenDrained([target = m_drain_target] {
+        guithread::PostToGui([target] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                Q_EMIT self->drained();
+            }
+        });
     });
 }

@@ -12,6 +12,7 @@
 #include <qml/models/sendrecipientslistmodel.h>
 #include <qml/models/walletqmlmodeltransaction.h>
 
+#include <chainparams.h>
 #include <consensus/amount.h>
 #include <key_io.h>
 #include <addresstype.h>
@@ -28,6 +29,7 @@ private Q_SLOTS:
     void removingRecipientUpdatesTotalOnce();
     void txidTracksAssignedTransaction();
     void reviewedRecipientsStayBoundToPreparedOutputs();
+    void isReviewedRecipientMatchesBech32CaseInsensitively();
 };
 
 void WalletQmlModelTransactionTests::singleRecipientReviewAmountsInheritRecipientUnit()
@@ -136,6 +138,7 @@ void WalletQmlModelTransactionTests::txidTracksAssignedTransaction()
 
 void WalletQmlModelTransactionTests::reviewedRecipientsStayBoundToPreparedOutputs()
 {
+    SelectParams(ChainType::MAIN);
     const QString address{QStringLiteral("1BoatSLRHtKNngkdXEeobR76b53LETtpyT")};
     const QString edited_address{QStringLiteral("1BitcoinEaterAddressDontSendf59kuE")};
     SendRecipientsListModel recipients;
@@ -160,6 +163,28 @@ void WalletQmlModelTransactionTests::reviewedRecipientsStayBoundToPreparedOutput
     QCOMPARE(snapshot.value(QStringLiteral("amount")).toString(), QStringLiteral("0.00000900 BTC"));
     QVERIFY(transaction.isReviewedRecipient(address));
     QVERIFY(!transaction.isReviewedRecipient(edited_address));
+}
+
+void WalletQmlModelTransactionTests::isReviewedRecipientMatchesBech32CaseInsensitively()
+{
+    SelectParams(ChainType::REGTEST);
+    const CTxDestination dest{WitnessV0KeyHash{uint160{std::vector<unsigned char>(20, 7)}}};
+    const QString lower{QString::fromStdString(EncodeDestination(dest))};
+    const QString upper{lower.toUpper()};
+    QVERIFY(lower != upper);
+
+    SendRecipientsListModel recipients;
+    auto* recipient = recipients.currentRecipient();
+    recipient->setAddress(upper);
+    recipient->amount()->setSatoshi(5'000);
+
+    CMutableTransaction prepared;
+    prepared.vout.emplace_back(5'000, GetScriptForDestination(dest));
+    WalletQmlModelTransaction transaction(&recipients);
+    transaction.setWtx(MakeTransactionRef(std::move(prepared)));
+    QVERIFY(transaction.captureReviewedRecipients(recipients));
+    QVERIFY(transaction.isReviewedRecipient(lower));
+    QVERIFY(transaction.isReviewedRecipient(upper));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

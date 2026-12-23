@@ -3,10 +3,12 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/walletqmlcontroller.h>
-#include <qml/backendexecutor.h>
 
+#include <qml/guithread.h>
+#include <qml/models/walletbackupmodel.h>
 #include <qml/models/walletqmlmodel.h>
 #include <qml/util.h>
+#include <qml/walletsession.h>
 
 #include <common/args.h>
 #include <common/settings.h>
@@ -17,11 +19,9 @@
 #include <univalue.h>
 #include <util/result.h>
 #include <util/time.h>
+#include <wallet/imports.h>
 #include <wallet/walletutil.h>
-#include <wallet/scriptpubkeyman.h>
-#include <wallet/wallet.h>
 #include <util/translation.h>
-#include <util/threadnames.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,11 +30,11 @@
 #include <utility>
 
 #include <QDir>
+#include <QDirIterator>
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QRegularExpression>
-#include <QSettings>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -42,21 +42,37 @@
 struct WalletLoadNotifications {
     std::mutex mutex;
     std::atomic_bool stopping{false};
-    std::vector<std::unique_ptr<interfaces::Wallet>> wallets;
+    std::vector<std::shared_ptr<WalletSession>> sessions;
 
-    std::vector<std::unique_ptr<interfaces::Wallet>> takePendingWallets()
+    std::vector<std::shared_ptr<WalletSession>> takePendingSessions()
     {
         const std::lock_guard lock{mutex};
-        return std::exchange(wallets, {});
+        return std::exchange(sessions, {});
     }
 };
 
 namespace {
 struct WalletCommandResult {
-    std::unique_ptr<interfaces::Wallet> wallet;
+    std::shared_ptr<WalletSession> session;
     QString error;
     QString warnings;
+    QString resolved_target;
+    QString imported_key_scheme;
+    bool migration_required{false};
+    bool passphrase_required{false};
 };
+
+QString NormalizeWalletPathHelper(const QString& path)
+{
+    if (path.isEmpty()) {
+        return {};
+    }
+
+    const QUrl url(path);
+    QString normalized = url.isLocalFile() ? url.toLocalFile() : path;
+    return QFileInfo(normalized).absoluteFilePath();
+}
+
 QString JoinWarnings(const std::vector<bilingual_str>& warnings)
 {
     QStringList lines;
@@ -78,34 +94,141 @@ bool ErrorContains(const QString& error, const QString& needle)
 {
     return error.contains(needle, Qt::CaseInsensitive);
 }
+
+QString InferWalletLoadTarget(interfaces::WalletLoader& loader, const QString& normalized_path)
+{
+    const QFileInfo selected_path(normalized_path);
+    if (!selected_path.exists()) {
+        return {};
+    }
+
+    const QString wallet_dir_path = QDir::cleanPath(
+        QFileInfo(QString::fromStdString(loader.getWalletDir())).absoluteFilePath());
+    const QDir wallet_dir(wallet_dir_path);
+
+    auto walletTargetFromDir = [&wallet_dir, &wallet_dir_path](const QString& dir_path) {
+        QString clean_dir_path = QDir::cleanPath(dir_path);
+        QString relative_path = wallet_dir.relativeFilePath(clean_dir_path);
+        if (!relative_path.startsWith("..") && relative_path != ".") {
+            return relative_path;
+        }
+        if (clean_dir_path == wallet_dir_path) {
+            return clean_dir_path;
+        }
+        return clean_dir_path;
+    };
+
+    if (selected_path.isDir()) {
+        return walletTargetFromDir(selected_path.absoluteFilePath());
+    }
+
+    if (!selected_path.isFile() || IsBackupLikeFile(selected_path)) {
+        return {};
+    }
+
+    QString file_name = selected_path.fileName();
+    const QString parent_dir_path = QDir::cleanPath(selected_path.dir().absolutePath());
+
+    if (file_name.compare("wallet.dat", Qt::CaseInsensitive) == 0) {
+        const QString relative_parent = wallet_dir.relativeFilePath(parent_dir_path);
+        if (!relative_parent.startsWith("..") || parent_dir_path == wallet_dir_path) {
+            return walletTargetFromDir(parent_dir_path);
+        }
+        return {};
+    }
+
+    if (parent_dir_path == wallet_dir_path) {
+        return file_name;
+    }
+
+    return {};
+}
+
+QString ResolveManagedWalletReference(interfaces::WalletLoader& loader, const QString& path, QString* wallet_format = nullptr)
+{
+    if (wallet_format) {
+        wallet_format->clear();
+    }
+
+    if (path.isEmpty()) {
+        return {};
+    }
+
+    const QString candidate = QDir::cleanPath(path);
+    const auto wallet_dir_entries = loader.listWalletDir();
+
+    for (const auto& [wallet_path, format] : wallet_dir_entries) {
+        const QString listed_wallet = QDir::cleanPath(QString::fromStdString(wallet_path));
+        if (listed_wallet == candidate) {
+            if (wallet_format) {
+                *wallet_format = QString::fromStdString(format);
+            }
+            return listed_wallet;
+        }
+    }
+
+    const QString normalized_path = NormalizeWalletPathHelper(path);
+    if (normalized_path.isEmpty() || !QFileInfo::exists(normalized_path)) {
+        return {};
+    }
+
+    QString load_target = InferWalletLoadTarget(loader, normalized_path);
+    if (load_target.isEmpty()) {
+        return {};
+    }
+
+    const QString clean_load_target = QDir::cleanPath(load_target);
+    for (const auto& [wallet_path, format] : wallet_dir_entries) {
+        const QString listed_wallet = QDir::cleanPath(QString::fromStdString(wallet_path));
+        if (listed_wallet == clean_load_target) {
+            if (wallet_format) {
+                *wallet_format = QString::fromStdString(format);
+            }
+            break;
+        }
+    }
+
+    return load_target;
+}
 } // namespace
 
-WalletQmlController::WalletQmlController(interfaces::Node& node, QObject *parent)
+WalletQmlController::WalletQmlController(NodeSession& session, PreferencesStore& preferences, QObject* parent)
     : QObject(parent)
-    , m_node(node)
-    , m_empty_wallet(new WalletQmlModel(&node, this))
+    , m_session(session)
+    , m_preferences(preferences)
+    , m_lifecycle_strand(session.pool())
+    , m_drain_target(std::make_shared<std::atomic<WalletQmlController*>>(this))
+    , m_command_task(m_lifecycle_strand, execution::SingleFlightPolicy::RejectIfBusy)
+    , m_signer_task(session.pool(), execution::SingleFlightPolicy::CancelPrevious)
+    , m_empty_wallet(new WalletQmlModel(this))
     , m_selected_wallet(m_empty_wallet)
-    , m_wallet_command_executor(std::make_shared<BackendExecutor>())
     , m_load_notifications(std::make_shared<WalletLoadNotifications>())
-    , m_notification_bridge(new QObject, [](QObject* bridge) {
-        if (QThread::currentThread() == bridge->thread()) delete bridge;
-        else bridge->deleteLater();
-    })
     , m_open_local_path_fn([](const QString& path) {
         return QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     })
 {
-    m_empty_wallet->setNode(&m_node);
-    m_wallet_command_executor->setObjectName(QStringLiteral("wallet-commands"));
-    connect(m_wallet_command_executor.get(), &BackendExecutor::drained, this, [this] {
-        m_controller_drained = true;
-        checkShutdownFinished();
+    m_empty_wallet->setNodeSession(&m_session);
+    m_preferences.post([target = m_drain_target](QSettings& settings) {
+        QHash<QString, QString> aliases;
+        settings.beginGroup(QStringLiteral("walletDisplayNames"));
+        for (const QString& key : settings.childKeys()) {
+            const QString val = settings.value(key).toString().trimmed();
+            if (!val.isEmpty()) aliases.insert(key.trimmed(), val);
+        }
+        settings.endGroup();
+        guithread::PostToGui([target, aliases = std::move(aliases)]() mutable {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                self->m_display_names = std::move(aliases);
+                for (WalletQmlModel* w : self->m_wallets) self->applyWalletDisplayName(w);
+                Q_EMIT self->walletDisplayNamesChanged();
+            }
+        });
     });
-
 }
 
 WalletQmlController::~WalletQmlController()
 {
+    m_drain_target->store(nullptr, std::memory_order_release);
     beginShutdown();
     m_retiring_wallets.remove(m_empty_wallet);
     qDeleteAll(m_retiring_wallets);
@@ -205,7 +328,7 @@ QString WalletQmlController::walletLocationPath(const WalletQmlModel* wallet) co
 
     QFileInfo wallet_path{wallet_name};
     if (!wallet_path.isAbsolute()) {
-        const QDir wallet_dir{QString::fromStdString(m_node.walletLoader().getWalletDir())};
+        const QDir wallet_dir{m_wallet_dir};
         wallet_path = QFileInfo{wallet_dir.filePath(wallet_name)};
     }
 
@@ -251,10 +374,6 @@ void WalletQmlController::closeWallet(const QString& path)
         return;
     }
 
-    if (path.trimmed().isEmpty()) {
-        return;
-    }
-
     clearWalletLoadStatus();
     clearWalletMigrationStatus();
 
@@ -282,9 +401,8 @@ QString WalletQmlController::walletDisplayName(const QString& path) const
         return {};
     }
 
-    QSettings settings;
-    const QString display_name = settings.value(walletDisplayNameKey(trimmed_path)).toString().trimmed();
-    return display_name.isEmpty() ? trimmed_path : display_name;
+    const auto it = m_display_names.constFind(trimmed_path);
+    return (it != m_display_names.constEnd() && !it->isEmpty()) ? *it : trimmed_path;
 }
 
 bool WalletQmlController::setWalletDisplayName(const QString& path, const QString& display_name)
@@ -295,13 +413,20 @@ bool WalletQmlController::setWalletDisplayName(const QString& path, const QStrin
     }
 
     const QString trimmed_name = display_name.trimmed();
-    QSettings settings;
+    const QString key = walletDisplayNameKey(trimmed_path);
     if (trimmed_name.isEmpty() || trimmed_name == trimmed_path) {
-        settings.remove(walletDisplayNameKey(trimmed_path));
+        m_display_names.remove(trimmed_path);
+        m_preferences.post([key](QSettings& settings) {
+            settings.remove(key);
+            settings.sync();
+        });
     } else {
-        settings.setValue(walletDisplayNameKey(trimmed_path), trimmed_name);
+        m_display_names.insert(trimmed_path, trimmed_name);
+        m_preferences.post([key, trimmed_name](QSettings& settings) {
+            settings.setValue(key, trimmed_name);
+            settings.sync();
+        });
     }
-    settings.sync();
 
     {
         QMutexLocker locker(&m_wallets_mutex);
@@ -346,22 +471,36 @@ void WalletQmlController::beginShutdown()
     const auto wallets = m_wallets;
     for (auto* wallet : wallets) removeWalletModel(wallet);
     retireWallet(m_empty_wallet, false);
-    m_notification_cleanup_executor = std::make_unique<BackendExecutor>();
-    m_notification_cleanup_executor->setObjectName(QStringLiteral("wallet-notifications"));
-    connect(m_notification_cleanup_executor.get(), &BackendExecutor::drained, this, [this] {
+    m_command_task.stop();
+    m_signer_task.stop();
+    // Release queued load notifications and disconnect the load-wallet handler
+    // directly on the elastic pool rather than m_lifecycle_strand: an in-flight
+    // migration rollback on m_lifecycle_strand may wait for already-notified
+    // wallets to be destroyed before it can finish.
+    auto handler = std::make_shared<std::unique_ptr<interfaces::Handler>>(std::move(m_handler_load_wallet));
+    if (!m_session.pool().post([handler = std::move(handler), notifications = m_load_notifications, target = m_drain_target]() mutable {
+        if (*handler) (*handler)->disconnect();
+        handler->reset();
+        auto sessions_to_release = notifications->takePendingSessions();
+        sessions_to_release.clear();
+        guithread::PostToGui([target] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                self->m_notifications_drained = true;
+                self->checkShutdownFinished();
+            }
+        });
+    })) {
         m_notifications_drained = true;
-        checkShutdownFinished();
+    }
+    m_lifecycle_strand.close();
+    m_lifecycle_strand.whenDrained([target = m_drain_target] {
+        guithread::PostToGui([target] {
+            if (auto* self = target->load(std::memory_order_acquire)) {
+                self->m_controller_drained = true;
+                self->checkShutdownFinished();
+            }
+        });
     });
-    m_notification_cleanup_executor->submit(this, [notifications = m_load_notifications] {
-        auto wallets_to_release = notifications->takePendingWallets();
-        wallets_to_release.clear();
-    }, [] {});
-    m_notification_cleanup_executor->shutdown();
-    m_wallet_command_executor->submit(this, [handler = std::move(m_handler_load_wallet)]() mutable {
-        if (handler) handler->disconnect();
-        handler.reset();
-    }, [] {});
-    m_wallet_command_executor->shutdown();
 }
 
 void WalletQmlController::retireWallet(WalletQmlModel* model, bool remove)
@@ -389,6 +528,9 @@ void WalletQmlController::checkShutdownFinished()
 
 void WalletQmlController::registerWalletModel(WalletQmlModel* wallet_model)
 {
+    if (wallet_model && wallet_model->backup()) {
+        wallet_model->backup()->setFileGuard(m_backup_file_guard);
+    }
     connect(wallet_model, &WalletQmlModel::walletUnloaded, this, [this, wallet_model]() {
         removeWalletModel(wallet_model);
     }, Qt::QueuedConnection);
@@ -434,52 +576,66 @@ void WalletQmlController::removeWalletModel(WalletQmlModel* wallet_model, bool r
     retireWallet(wallet_model, remove);
 }
 
-WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::unique_ptr<interfaces::Wallet> wallet)
+WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<WalletSession> session, bool select)
 {
-    if (!wallet) {
+    if (!session) {
         return nullptr;
     }
 
     if (m_shutting_down) {
-        retireWallet(new WalletQmlModel(std::move(wallet), &m_node), false);
+        session->close(/*remove_wallet=*/false);
         return nullptr;
     }
 
-    bool selected_existing_wallet{false};
+    const QString loaded_wallet_name = session->walletName();
+    WalletQmlModel* existing_wallet{nullptr};
+    bool selection_changed{false};
     {
         QMutexLocker locker(&m_wallets_mutex);
         if (!m_wallets.empty()) {
-            const QString name = QString::fromStdString(wallet->getWalletName());
             for (WalletQmlModel* wallet_model : m_wallets) {
-                if (wallet_model->name() == name) {
-                    m_selected_wallet = wallet_model;
-                    selected_existing_wallet = true;
+                if (wallet_model->name() == loaded_wallet_name) {
+                    existing_wallet = wallet_model;
+                    if (select || m_selected_wallet == m_empty_wallet) {
+                        selection_changed = (m_selected_wallet != wallet_model);
+                        m_selected_wallet = wallet_model;
+                    }
                     publishWalletInfo(wallet_model);
                     break;
                 }
             }
         }
     }
-    if (selected_existing_wallet) {
-        applyWalletDisplayName(m_selected_wallet);
-        Q_EMIT walletLoadStateChanged(m_selected_wallet->name(),
+    if (existing_wallet) {
+        // Drop the duplicate wallet handle off the GUI thread.
+        session->close(/*remove_wallet=*/false);
+        applyWalletDisplayName(existing_wallet);
+        Q_EMIT walletLoadStateChanged(existing_wallet->name(),
                                       WalletListModel::LoadState::Open,
                                       QString{});
-        Q_EMIT selectedWalletChanged();
+        if (selection_changed || select) {
+            Q_EMIT selectedWalletChanged();
+        }
         setWalletLoaded(true);
         setNoWalletsFound(false);
-        return m_selected_wallet;
+        return existing_wallet;
     }
 
-    const QString loaded_wallet_name = QString::fromStdString(wallet->getWalletName());
-    auto wallet_model = new WalletQmlModel(std::move(wallet), &m_node);
+    if (!loaded_wallet_name.isEmpty() && !m_known_wallet_names.contains(loaded_wallet_name)) {
+        m_known_wallet_names.append(loaded_wallet_name);
+    }
+
+    auto wallet_model = new WalletQmlModel(std::move(session));
     wallet_model->moveToThread(this->thread());
     registerWalletModel(wallet_model);
+    const bool should_select = select || m_selected_wallet == m_empty_wallet;
     {
         QMutexLocker locker(&m_wallets_mutex);
         applyWalletDisplayName(wallet_model);
-        m_selected_wallet = wallet_model;
-        m_wallets.push_back(m_selected_wallet);
+        if (should_select) {
+            m_selected_wallet = wallet_model;
+        }
+        m_wallets.push_back(wallet_model);
     }
     Q_EMIT openWalletsChanged();
     subscribeWalletInfo(wallet_model);
@@ -487,7 +643,9 @@ WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::unique_ptr<inte
                                   WalletListModel::LoadState::Open,
                                   QString{});
     publishWalletInfo(wallet_model);
-    Q_EMIT selectedWalletChanged();
+    if (should_select) {
+        Q_EMIT selectedWalletChanged();
+    }
     setWalletLoaded(true);
     setNoWalletsFound(false);
     return wallet_model;
@@ -506,11 +664,12 @@ void WalletQmlController::createWalletAsync(const QString& name,
     }
     setWalletLoadInProgress(true);
 
-    m_wallet_command_executor->submit(this, [node = &m_node, wallet_name, passphrase = std::move(passphrase),
-                            wallet_creation_flags, setup_wallet = std::move(setup_wallet)]() mutable {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, wallet_name, passphrase = std::move(passphrase),
+                             wallet_creation_flags, setup_wallet = std::move(setup_wallet)](interfaces::Node& node) mutable {
         WalletCommandResult out;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().createWallet(wallet_name.toStdString(), passphrase, wallet_creation_flags, warnings);
+        auto wallet = node.walletLoader().createWallet(wallet_name.toStdString(), passphrase, wallet_creation_flags, warnings);
         QmlUtil::ClearSecureString(passphrase);
         out.warnings = JoinWarnings(warnings);
         if (!wallet) {
@@ -519,28 +678,41 @@ void WalletQmlController::createWalletAsync(const QString& name,
             if (out.error.isEmpty()) out.error = tr("Wallet creation failed.");
         } else if (setup_wallet && !(out.error = setup_wallet(**wallet)).isEmpty()) {
             (*wallet)->remove();
+            // Core's remove() unloads the wallet from memory but leaves the
+            // newly created blank wallet directory on disk (#737). Remove it
+            // when possible, or tell the user clearly if it could not be removed.
+            const QString wallet_dir_str = QString::fromStdString(node.walletLoader().getWalletDir());
+            if (!wallet_dir_str.isEmpty() && !wallet_name.isEmpty()) {
+                QDir created_dir(QDir(wallet_dir_str).filePath(wallet_name));
+                if (created_dir.exists() && !created_dir.removeRecursively()) {
+                    out.error = tr("%1 A blank wallet was left on disk at %2.").arg(out.error, created_dir.absolutePath());
+                }
+            }
         } else {
-            out.wallet = std::move(*wallet);
+            out.session = WalletSession::Create(node_session->pool(), std::move(*wallet), node_session, preferences);
         }
         return out;
     }, [this, wallet_name, load_action, report_create_error](WalletCommandResult out) {
         if (m_deferred_wallet_name == wallet_name) m_deferred_wallet_name.clear();
         setWalletLoadWarnings(out.warnings);
         setWalletLoadInProgress(false);
-        if (!out.wallet) {
+        if (!out.session) {
             if (report_create_error) setWalletCreateError(out.error);
             else setWalletLoadError(out.error);
             return;
         }
-        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.wallet));
+        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.session));
         if (load_action == WalletLoadAction::Load) Q_EMIT walletLoadSucceeded(wallet_model);
         else if (load_action == WalletLoadAction::Create) Q_EMIT walletCreateSucceeded(wallet_model);
-    }, [this, report_create_error](std::exception_ptr) {
-        m_deferred_wallet_name.clear();
+    }, [this, wallet_name, report_create_error](std::exception_ptr) {
+        if (m_deferred_wallet_name == wallet_name) m_deferred_wallet_name.clear();
         setWalletLoadInProgress(false);
         if (report_create_error) setWalletCreateError(tr("Wallet creation failed."));
         else setWalletLoadError(tr("Wallet creation failed."));
-    });
+    })) {
+        if (m_deferred_wallet_name == wallet_name) m_deferred_wallet_name.clear();
+        setWalletLoadInProgress(false);
+    }
 }
 
 void WalletQmlController::createSingleSigWallet(const QString &name, const QString &passphrase)
@@ -586,7 +758,6 @@ bool WalletQmlController::createExternalSignerWallet(const QString& name)
         return false;
     }
 
-    refreshExternalSignerStatus();
     if (!m_external_signer_path_configured) {
         setWalletLoadError(tr("Set an external signer path in Wallet settings first."));
         return false;
@@ -654,40 +825,27 @@ void WalletQmlController::createWatchOnlyWallet(const QString &name, const QStri
                       WalletLoadAction::Create,
                       /*report_create_error=*/false,
                       [descriptors = std::move(descriptors)](interfaces::Wallet& wallet) {
-        int descriptors_added = 0;
-        wallet::CWallet* raw_wallet = wallet.wallet();
-        if (!raw_wallet) {
-            return WalletQmlController::tr("Failed to import descriptors into watch-only wallet.");
-        }
-
-        LOCK(raw_wallet->cs_wallet);
+        std::vector<wallet::ImportDescriptorRequest> requests;
+        requests.reserve(descriptors.size());
         for (const auto& [desc_str, internal] : descriptors) {
-            FlatSigningProvider keys;
-            std::string error;
-            auto parsed = Parse(desc_str, keys, error, /*require_checksum=*/false);
-            if (parsed.empty()) {
-                continue;
+            const std::string checksum = GetDescriptorChecksum(desc_str);
+            if (checksum.empty()) {
+                return WalletQmlController::tr("Failed to import descriptors into watch-only wallet.");
             }
-            wallet::WalletDescriptor w_desc(
-                std::move(parsed.at(0)),
-                TicksSinceEpoch<std::chrono::seconds>(Now<NodeSeconds>()),
-                /*range_start=*/0,
-                /*range_end=*/0,
-                /*next_index=*/0);
-            auto spk_manager_res = raw_wallet->AddWalletDescriptor(w_desc, keys, /*label=*/"", internal);
-            if (spk_manager_res) {
-                raw_wallet->AddActiveScriptPubKeyMan(
-                    spk_manager_res.value().get().GetID(),
-                    OutputType::BECH32,
-                    internal);
-                ++descriptors_added;
-            }
+            wallet::ImportDescriptorRequest req;
+            req.descriptor = desc_str + "#" + checksum;
+            req.active = true;
+            req.internal = internal;
+            req.range = std::pair<int64_t, int64_t>{0, 0};
+            req.next_index = 0;
+            requests.push_back(std::move(req));
         }
-        raw_wallet->ConnectScriptPubKeyManNotifiers();
 
+        const auto results = wallet.importDescriptors(requests);
         // A watch-only wallet needs both external and internal descriptors;
         // succeeding with only one would leave a half-created wallet.
-        if (descriptors_added != static_cast<int>(descriptors.size())) {
+        if (results.size() != requests.size() ||
+            std::any_of(results.begin(), results.end(), [](const auto& r) { return r.has_error(); })) {
             return WalletQmlController::tr("Failed to import descriptors into watch-only wallet.");
         }
         return QString{};
@@ -744,31 +902,39 @@ void WalletQmlController::requestOpenWalletSettings(WalletQmlModel* wallet)
 
 void WalletQmlController::refreshExternalSignerStatus()
 {
-    const QString signer_path = QString::fromStdString(
-        SettingToString(m_node.getPersistentSetting("signer")).value_or("")).trimmed();
-    const bool path_configured = !signer_path.isEmpty();
-    if (path_configured) {
-        m_node.forceSetting("signer", signer_path.toStdString());
-    } else {
-        m_node.forceSetting("signer", common::SettingsValue{});
-    }
-    int signer_count = 0;
-    QString signer_name;
-    QString error;
-
-    try {
-        auto signers = m_node.listExternalSigners();
-        signer_count = static_cast<int>(signers.size());
-        if (signer_count == 1) {
-            signer_name = QString::fromStdString(signers.front()->getName());
-        } else if (signer_count > 1) {
-            error = tr("More than one external signer was found. Connect only one device.");
+    if (m_shutting_down) return;
+    struct SignerStatusResult {
+        bool path_configured{false};
+        int signer_count{0};
+        QString signer_name;
+        QString error;
+    };
+    m_session.run(m_signer_task, [](interfaces::Node& node) {
+        SignerStatusResult out;
+        const QString signer_path = QString::fromStdString(
+            SettingToString(node.getPersistentSetting("signer")).value_or("")).trimmed();
+        out.path_configured = !signer_path.isEmpty();
+        if (out.path_configured) {
+            node.forceSetting("signer", signer_path.toStdString());
+        } else {
+            node.forceSetting("signer", common::SettingsValue{});
         }
-    } catch (const std::runtime_error&) {
-        error = tr("The signer command did not return valid output. Check that the path is correct.");
-    }
 
-    setExternalSignerStatus(path_configured, signer_count, signer_name, error);
+        try {
+            auto signers = node.listExternalSigners();
+            out.signer_count = static_cast<int>(signers.size());
+            if (out.signer_count == 1) {
+                out.signer_name = QString::fromStdString(signers.front()->getName());
+            } else if (out.signer_count > 1) {
+                out.error = tr("More than one external signer was found. Connect only one device.");
+            }
+        } catch (const std::runtime_error&) {
+            out.error = tr("The signer command did not return valid output. Check that the path is correct.");
+        }
+        return out;
+    }, [this](SignerStatusResult out) {
+        setExternalSignerStatus(out.path_configured, out.signer_count, out.signer_name, out.error);
+    });
 }
 
 void WalletQmlController::requestOpenReceive(WalletQmlModel* wallet)
@@ -785,13 +951,7 @@ void WalletQmlController::requestClosePaymentRequestDetail(WalletQmlModel* walle
 
 QString WalletQmlController::normalizeWalletPath(const QString& path) const
 {
-    if (path.isEmpty()) {
-        return {};
-    }
-
-    const QUrl url(path);
-    QString normalized = url.isLocalFile() ? url.toLocalFile() : path;
-    return QFileInfo(normalized).absoluteFilePath();
+    return NormalizeWalletPathHelper(path);
 }
 
 bool WalletQmlController::walletPathExists(const QString& path) const
@@ -807,9 +967,7 @@ bool WalletQmlController::walletNameExists(const QString& name) const
         return false;
     }
 
-    for (const auto& [wallet_path, info] : m_node.walletLoader().listWalletDir()) {
-        Q_UNUSED(info);
-        const QString real_name = QString::fromStdString(wallet_path);
+    for (const QString& real_name : m_known_wallet_names) {
         if (real_name.compare(candidate, Qt::CaseInsensitive) == 0) {
             return true;
         }
@@ -837,6 +995,9 @@ QString WalletQmlController::walletNameAvailabilityError(const QString& name) co
     const QString trimmed = name.trimmed();
     if (trimmed.isEmpty()) {
         return tr("Enter a wallet name.");
+    }
+    if (trimmed.endsWith(QLatin1Char('/')) || trimmed.endsWith(QLatin1Char('\\'))) {
+        return tr("Wallet name cannot end with a path separator.");
     }
 
     if (walletNameExists(trimmed)) {
@@ -892,7 +1053,7 @@ QString WalletQmlController::walletImportErrorDescription() const
 
 QString WalletQmlController::walletImportErrorHelpText() const
 {
-    const QString error = m_wallet_load_error.trimmed();
+    QString error = m_wallet_load_error.trimmed();
     if (error.isEmpty()) {
         return {};
     }
@@ -903,115 +1064,6 @@ QString WalletQmlController::walletImportErrorHelpText() const
     return error;
 }
 
-QString WalletQmlController::inferWalletLoadTarget(const QString& normalized_path) const
-{
-    const QFileInfo selected_path(normalized_path);
-    if (!selected_path.exists()) {
-        return {};
-    }
-
-    const QString wallet_dir_path = QDir::cleanPath(
-        QFileInfo(QString::fromStdString(m_node.walletLoader().getWalletDir())).absoluteFilePath());
-    const QDir wallet_dir(wallet_dir_path);
-
-    auto walletTargetFromDir = [&wallet_dir, &wallet_dir_path](const QString& dir_path) {
-        const QString clean_dir_path = QDir::cleanPath(dir_path);
-        const QString relative_path = wallet_dir.relativeFilePath(clean_dir_path);
-        // Wallet loader accepts wallet names relative to -walletdir. Use those
-        // when possible so nested wallets resolve to "subdir/name". For the
-        // top-level wallet directory, keep the absolute path so it remains a
-        // valid load target instead of colliding with the "restore" branch.
-        if (!relative_path.startsWith("..") && relative_path != ".") {
-            return relative_path;
-        }
-        if (clean_dir_path == wallet_dir_path) {
-            return clean_dir_path;
-        }
-        return clean_dir_path;
-    };
-
-    if (selected_path.isDir()) {
-        return walletTargetFromDir(selected_path.absoluteFilePath());
-    }
-
-    if (!selected_path.isFile() || IsBackupLikeFile(selected_path)) {
-        return {};
-    }
-
-    const QString file_name = selected_path.fileName();
-    const QString parent_dir_path = QDir::cleanPath(selected_path.dir().absolutePath());
-
-    if (file_name.compare("wallet.dat", Qt::CaseInsensitive) == 0) {
-        // A wallet.dat selected inside wallet storage should be loaded via its
-        // containing wallet directory. The file itself may also just be a
-        // copied backup, so only treat it as loadable when it already lives
-        // inside the configured wallet directory.
-        const QString relative_parent = wallet_dir.relativeFilePath(parent_dir_path);
-        if (!relative_parent.startsWith("..") || parent_dir_path == wallet_dir_path) {
-            return walletTargetFromDir(parent_dir_path);
-        }
-        return {};
-    }
-
-    // Current Bitcoin Core still supports top-level data files in -walletdir
-    // for backwards compatibility. Those should be loaded by file name.
-    if (parent_dir_path == wallet_dir_path) {
-        return file_name;
-    }
-
-    return {};
-}
-
-QString WalletQmlController::resolveManagedWalletReference(const QString& path, QString* wallet_format) const
-{
-    if (wallet_format) {
-        wallet_format->clear();
-    }
-
-    if (path.isEmpty()) {
-        return {};
-    }
-
-    const QString candidate = QDir::cleanPath(path);
-    const auto wallet_dir_entries = m_node.walletLoader().listWalletDir();
-
-    // Wallet selector entries come from listWalletDir(), which reports wallet
-    // names relative to -walletdir. Accept those names directly before trying
-    // to interpret the value as a filesystem path.
-    for (const auto& [wallet_path, format] : wallet_dir_entries) {
-        const QString listed_wallet = QDir::cleanPath(QString::fromStdString(wallet_path));
-        if (listed_wallet == candidate) {
-            if (wallet_format) {
-                *wallet_format = QString::fromStdString(format);
-            }
-            return listed_wallet;
-        }
-    }
-
-    const QString normalized_path = normalizeWalletPath(path);
-    if (normalized_path.isEmpty() || !QFileInfo::exists(normalized_path)) {
-        return {};
-    }
-
-    const QString load_target = inferWalletLoadTarget(normalized_path);
-    if (load_target.isEmpty()) {
-        return {};
-    }
-
-    const QString clean_load_target = QDir::cleanPath(load_target);
-    for (const auto& [wallet_path, format] : wallet_dir_entries) {
-        const QString listed_wallet = QDir::cleanPath(QString::fromStdString(wallet_path));
-        if (listed_wallet == clean_load_target) {
-            if (wallet_format) {
-                *wallet_format = QString::fromStdString(format);
-            }
-            break;
-        }
-    }
-
-    return load_target;
-}
-
 QString WalletQmlController::inferRestoreWalletName(const QString& normalized_path) const
 {
     const QFileInfo selected_path(normalized_path);
@@ -1020,7 +1072,7 @@ QString WalletQmlController::inferRestoreWalletName(const QString& normalized_pa
     }
 
     QString wallet_name;
-    const QString file_name = selected_path.fileName();
+    QString file_name = selected_path.fileName();
 
     if (file_name.compare("wallet.dat", Qt::CaseInsensitive) == 0) {
         wallet_name = selected_path.dir().dirName();
@@ -1069,98 +1121,190 @@ void WalletQmlController::startWalletImport(const QString& path)
 
     setWalletLoadInProgress(true);
 
-    m_wallet_command_executor->submit(this, [node = &m_node, normalized_path, restore_wallet_name] {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, normalized_path, restore_wallet_name](interfaces::Node& node) {
         WalletCommandResult out;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().restoreWallet(fs::PathFromString(normalized_path.toStdString()),
+        auto wallet = node.walletLoader().restoreWallet(fs::PathFromString(normalized_path.toStdString()),
             restore_wallet_name.toStdString(), warnings, true);
         out.warnings = JoinWarnings(warnings);
-        if (!wallet) out.error = QString::fromStdString(util::ErrorString(wallet).translated);
-        else out.wallet = std::move(*wallet);
+        if (!wallet) {
+            out.error = QString::fromStdString(util::ErrorString(wallet).translated);
+        } else {
+            out.imported_key_scheme = WalletQmlModel::keySchemeDisplayText(WalletQmlModel::keySchemeForWallet(**wallet));
+            out.session = WalletSession::Create(node_session->pool(), std::move(*wallet), node_session, preferences);
+        }
         return out;
     }, [this](WalletCommandResult out) {
         setWalletLoadInProgress(false);
         setWalletLoadWarnings(out.warnings);
-        if (!out.wallet) {
+        if (!out.session) {
             setWalletLoadError(out.error.isEmpty() ? tr("Wallet import failed.") : out.error);
             return;
         }
-        setLastImportedWalletInfo(QString::fromStdString(out.wallet->getWalletName()), describeImportedWalletKeyScheme(*out.wallet));
-        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.wallet));
+        setLastImportedWalletInfo(out.session->walletName(), out.imported_key_scheme);
+        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.session));
         Q_EMIT walletImportSucceeded(wallet_model);
     }, [this](std::exception_ptr) {
         setWalletLoadInProgress(false);
         setWalletLoadError(tr("Wallet import failed."));
-    });
+    })) {
+        setWalletLoadInProgress(false);
+    }
 }
 
 void WalletQmlController::consumeWalletNotifications()
 {
     if (m_shutting_down) return;
-    auto loaded_wallets = m_load_notifications->takePendingWallets();
-    for (auto& wallet : loaded_wallets) handleLoadWallet(std::move(wallet));
+    auto loaded_sessions = m_load_notifications->takePendingSessions();
+    for (auto& session : loaded_sessions) handleLoadWallet(std::move(session));
 }
 
-void WalletQmlController::handleLoadWallet(std::unique_ptr<interfaces::Wallet> wallet)
+void WalletQmlController::handleLoadWallet(std::shared_ptr<WalletSession> session)
 {
     // Multi-step create flows (currently watch-only) finish setup from the
     // worker result before publishing the wallet model.
-    if (wallet && !m_deferred_wallet_name.isEmpty() &&
-        QString::fromStdString(wallet->getWalletName()) == m_deferred_wallet_name) {
+    if (session && !m_deferred_wallet_name.isEmpty() &&
+        session->walletName() == m_deferred_wallet_name) {
+        session->close(/*remove_wallet=*/false);
         return;
     }
-    addOrSelectWalletModel(std::move(wallet));
+    // External wallet loads (e.g. RPC createwallet/loadwallet) must not steal
+    // the active selection from a wallet already selected in the UI.
+    addOrSelectWalletModel(std::move(session), /*select=*/false);
 }
 
 void WalletQmlController::initialize()
 {
-    if (m_initialized || m_shutting_down) return;
+    if (m_initialized || m_initializing || m_shutting_down) return;
     // wallet_loader is not set when -disablewallet is passed; bail out.
     if (gArgs.GetBoolArg("-disablewallet", false)) {
         return;
     }
-    const QPointer<WalletQmlController> guard{this};
-    m_handler_load_wallet = m_node.walletLoader().handleLoadWallet([guard, bridge = m_notification_bridge, notifications = m_load_notifications](std::unique_ptr<interfaces::Wallet> wallet) {
-        {
-            std::lock_guard lock(notifications->mutex);
+    m_initializing = true;
+    struct InitResult {
+        std::unique_ptr<interfaces::Handler> load_wallet_handler;
+        QString wallet_dir;
+        QStringList known_wallet_names;
+        std::vector<std::shared_ptr<WalletSession>> initial_sessions;
+    };
+    const auto target = m_drain_target;
+    auto notifications = m_load_notifications;
+    const bool posted = m_session.postOn(m_lifecycle_strand,
+        [target, notifications,
+         node_session = &m_session, preferences = &m_preferences](interfaces::Node& node) mutable {
             if (notifications->stopping) return;
-            notifications->wallets.push_back(std::move(wallet));
-        }
-        QMetaObject::invokeMethod(bridge.get(), [guard] {
-            if (guard) guard->consumeWalletNotifications();
-        }, Qt::QueuedConnection);
-    });
+            auto result = std::make_shared<InitResult>();
+            result->load_wallet_handler = node.walletLoader().handleLoadWallet(
+                [target, notifications, node_session, preferences](std::unique_ptr<interfaces::Wallet> wallet) {
+                    if (!wallet) return;
+                    if (notifications->stopping) return;
+                    auto session = WalletSession::Create(node_session->pool(), std::move(wallet), node_session, preferences);
+                    if (!session) return;
+                    {
+                        std::lock_guard lock(notifications->mutex);
+                        if (notifications->stopping) return;
+                        notifications->sessions.push_back(std::move(session));
+                    }
+                    guithread::PostToGui([target] {
+                        if (auto* self = target->load(std::memory_order_acquire)) {
+                            self->consumeWalletNotifications();
+                        }
+                    });
+                });
 
-    auto wallets = m_node.walletLoader().getWallets();
-    QStringList loaded_wallet_names;
-    loaded_wallet_names.reserve(static_cast<qsizetype>(wallets.size()));
-    for (auto& wallet : wallets) {
-        loaded_wallet_names.append(QString::fromStdString(wallet->getWalletName()));
-        auto* wallet_model = new WalletQmlModel(std::move(wallet), &m_node);
-        registerWalletModel(wallet_model);
-        applyWalletDisplayName(wallet_model);
-        m_wallets.push_back(wallet_model);
-        subscribeWalletInfo(wallet_model);
-    }
-    for (const QString& wallet_name : loaded_wallet_names) {
-        Q_EMIT walletLoadStateChanged(wallet_name,
-                                      WalletListModel::LoadState::Open,
-                                      QString{});
-    }
-    for (WalletQmlModel* wallet_model : m_wallets) {
-        publishWalletInfo(wallet_model);
-    }
-    if (!m_wallets.empty()) {
-        m_selected_wallet = m_wallets.front();
-        Q_EMIT openWalletsChanged();
-        setWalletLoaded(true);
-        setNoWalletsFound(false);
-        Q_EMIT selectedWalletChanged();
-    }
+            result->wallet_dir = QString::fromStdString(node.walletLoader().getWalletDir());
+            for (const auto& [wallet_path, info] : node.walletLoader().listWalletDir()) {
+                Q_UNUSED(info);
+                result->known_wallet_names.append(QString::fromStdString(wallet_path));
+            }
+            auto wallets = node.walletLoader().getWallets();
+            result->initial_sessions.reserve(wallets.size());
+            for (auto& wallet : wallets) {
+                if (auto session = WalletSession::Create(node_session->pool(), std::move(wallet), node_session, preferences)) {
+                    result->initial_sessions.push_back(std::move(session));
+                }
+            }
 
-    refreshExternalSignerStatus();
-    m_initialized = true;
-    Q_EMIT initializedChanged();
+            if (notifications->stopping) {
+                if (result->load_wallet_handler) result->load_wallet_handler->disconnect();
+                result->load_wallet_handler.reset();
+                result->initial_sessions.clear();
+                return;
+            }
+
+            guithread::PostToGui([target, result = std::move(result), node_session]() mutable {
+                auto* self = target->load(std::memory_order_acquire);
+                if (!self || self->m_shutting_down) {
+                    if (result->load_wallet_handler) {
+                        auto handler = std::make_shared<std::unique_ptr<interfaces::Handler>>(std::move(result->load_wallet_handler));
+                        node_session->pool().post([handler = std::move(handler)]() mutable {
+                            if (*handler) (*handler)->disconnect();
+                            handler->reset();
+                        });
+                    }
+                    for (auto& session : result->initial_sessions) {
+                        if (session) session->close(/*remove_wallet=*/false);
+                    }
+                    result->initial_sessions.clear();
+                    return;
+                }
+
+                self->m_initializing = false;
+                self->m_handler_load_wallet = std::move(result->load_wallet_handler);
+                self->m_wallet_dir = std::move(result->wallet_dir);
+                self->m_known_wallet_names = std::move(result->known_wallet_names);
+                if (!self->m_wallet_dir.isEmpty()) {
+                    const QString wallet_dir = self->m_wallet_dir;
+                    self->m_backup_file_guard->wallet_files = [wallet_dir]() {
+                        std::vector<QString> files;
+                        QDirIterator it(wallet_dir, {QStringLiteral("wallet.dat")}, QDir::Files, QDirIterator::Subdirectories);
+                        while (it.hasNext()) {
+                            files.push_back(it.next());
+                        }
+                        return files;
+                    };
+                }
+
+                QStringList loaded_wallet_names;
+                loaded_wallet_names.reserve(static_cast<qsizetype>(result->initial_sessions.size()));
+                for (auto& session : result->initial_sessions) {
+                    const QString wallet_name = session->walletName();
+                    loaded_wallet_names.append(wallet_name);
+                    if (!wallet_name.isEmpty() && !self->m_known_wallet_names.contains(wallet_name)) {
+                        self->m_known_wallet_names.append(wallet_name);
+                    }
+                    auto* wallet_model = new WalletQmlModel(std::move(session));
+                    self->registerWalletModel(wallet_model);
+                    self->applyWalletDisplayName(wallet_model);
+                    self->m_wallets.push_back(wallet_model);
+                    self->subscribeWalletInfo(wallet_model);
+                }
+                for (const QString& wallet_name : loaded_wallet_names) {
+                    Q_EMIT self->walletLoadStateChanged(wallet_name,
+                                                        WalletListModel::LoadState::Open,
+                                                        QString{});
+                }
+                for (WalletQmlModel* wallet_model : self->m_wallets) {
+                    self->publishWalletInfo(wallet_model);
+                }
+                if (!self->m_wallets.empty()) {
+                    self->m_selected_wallet = self->m_wallets.front();
+                    Q_EMIT self->openWalletsChanged();
+                    self->setWalletLoaded(true);
+                    self->setNoWalletsFound(false);
+                    Q_EMIT self->selectedWalletChanged();
+                }
+
+                self->refreshExternalSignerStatus();
+                self->m_initialized = true;
+                Q_EMIT self->initializedChanged();
+                self->consumeWalletNotifications();
+            });
+        });
+    if (!posted) {
+        m_initializing = false;
+    }
 }
 
 void WalletQmlController::setWalletLoaded(bool loaded)
@@ -1189,51 +1333,78 @@ void WalletQmlController::startWalletLoad(const QString& path, const QString& wa
         return;
     }
 
-    // Wallet selection can arrive either as a wallet name from listWalletDir()
-    // or as a concrete path under -walletdir. Resolve both into the wallet
-    // reference expected by loadWallet() and migrateWallet().
-    QString load_target_format = wallet_format;
-    const QString load_target = load_target_format.isEmpty()
-        ? resolveManagedWalletReference(path, &load_target_format)
-        : QDir::cleanPath(path);
-    if (load_target.isEmpty()) {
-        setWalletLoadError(tr("The selected wallet is not available in the wallet directory."));
-        return;
-    }
-
-    if (load_target_format == "bdb") {
-        Q_EMIT walletMigrationRequired(load_target);
+    const QString preset_target = wallet_format.isEmpty() ? QString{} : QDir::cleanPath(path);
+    if (wallet_format == "bdb") {
+        Q_EMIT walletMigrationRequired(preset_target);
         return;
     }
 
     setWalletLoadInProgress(true);
-    Q_EMIT walletLoadStateChanged(load_target, WalletListModel::LoadState::Loading, QString{});
+    if (!preset_target.isEmpty()) {
+        Q_EMIT walletLoadStateChanged(preset_target, WalletListModel::LoadState::Loading, QString{});
+    }
 
-    m_wallet_command_executor->submit(this, [node = &m_node, load_target] {
+    const auto target_guard = m_drain_target;
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, path, preset_target, target_guard](interfaces::Node& node) {
         WalletCommandResult out;
+        QString load_target = preset_target;
+        if (load_target.isEmpty()) {
+            QString resolved_format;
+            load_target = ResolveManagedWalletReference(node.walletLoader(), path, &resolved_format);
+            if (load_target.isEmpty()) {
+                out.error = tr("The selected wallet is not available in the wallet directory.");
+                return out;
+            }
+            if (resolved_format == "bdb") {
+                out.migration_required = true;
+                out.resolved_target = load_target;
+                return out;
+            }
+            guithread::PostToGui([target_guard, load_target] {
+                if (auto* self = target_guard->load(std::memory_order_acquire)) {
+                    Q_EMIT self->walletLoadStateChanged(load_target, WalletListModel::LoadState::Loading, QString{});
+                }
+            });
+        }
+        out.resolved_target = load_target;
         std::vector<bilingual_str> warnings;
-        auto wallet = node->walletLoader().loadWallet(load_target.toStdString(), warnings);
+        auto wallet = node.walletLoader().loadWallet(load_target.toStdString(), warnings);
         out.warnings = JoinWarnings(warnings);
-        if (!wallet) out.error = QString::fromStdString(util::ErrorString(wallet).translated);
-        else out.wallet = std::move(*wallet);
+        if (!wallet) {
+            out.error = QString::fromStdString(util::ErrorString(wallet).translated);
+        } else {
+            out.session = WalletSession::Create(node_session->pool(), std::move(*wallet), node_session, preferences);
+        }
         return out;
-    }, [this, load_target](WalletCommandResult out) {
+    }, [this, preset_target](WalletCommandResult out) {
         setWalletLoadInProgress(false);
         setWalletLoadWarnings(out.warnings);
-        if (!out.wallet) {
-            const QString error = out.error.isEmpty() ? tr("Wallet could not be opened.") : out.error;
-            setWalletLoadError(error);
-            Q_EMIT walletLoadStateChanged(load_target, WalletListModel::LoadState::LoadError, error);
+        if (out.migration_required) {
+            Q_EMIT walletMigrationRequired(out.resolved_target);
             return;
         }
-        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.wallet));
+        if (!out.session) {
+            const QString error = out.error.isEmpty() ? tr("Wallet could not be opened.") : out.error;
+            setWalletLoadError(error);
+            const QString state_target = out.resolved_target.isEmpty() ? preset_target : out.resolved_target;
+            if (!state_target.isEmpty()) {
+                Q_EMIT walletLoadStateChanged(state_target, WalletListModel::LoadState::LoadError, error);
+            }
+            return;
+        }
+        WalletQmlModel* wallet_model = addOrSelectWalletModel(std::move(out.session));
         Q_EMIT walletLoadSucceeded(wallet_model);
-    }, [this, load_target](std::exception_ptr) {
+    }, [this, preset_target](std::exception_ptr) {
         setWalletLoadInProgress(false);
         const QString error = tr("Wallet could not be opened.");
         setWalletLoadError(error);
-        Q_EMIT walletLoadStateChanged(load_target, WalletListModel::LoadState::LoadError, error);
-    });
+        if (!preset_target.isEmpty()) {
+            Q_EMIT walletLoadStateChanged(preset_target, WalletListModel::LoadState::LoadError, error);
+        }
+    })) {
+        setWalletLoadInProgress(false);
+    }
 }
 
 void WalletQmlController::startWalletMigration(const QString& path, SecureString passphrase)
@@ -1248,45 +1419,52 @@ void WalletQmlController::startWalletMigration(const QString& path, SecureString
         return;
     }
 
-    const QString wallet_reference = resolveManagedWalletReference(path);
-    if (wallet_reference.isEmpty()) {
-        QmlUtil::ClearSecureString(passphrase);
-        setWalletMigrationError(tr("The selected wallet is not available in the wallet directory."));
-        Q_EMIT walletMigrationFailed();
-        return;
-    }
-
-    if (passphrase.empty() && m_node.walletLoader().isEncrypted(wallet_reference.toStdString())) {
-        Q_EMIT walletMigrationPassphraseRequired(wallet_reference);
-        return;
-    }
-
     setWalletMigrationInProgress(true);
 
-    m_wallet_command_executor->submit(this, [node = &m_node, wallet_reference, passphrase = std::move(passphrase)]() mutable {
+    if (!m_session.run(m_command_task, [node_session = &m_session,
+                             preferences = &m_preferences, path, passphrase = std::move(passphrase)](interfaces::Node& node) mutable {
         WalletCommandResult out;
-        auto result = node->walletLoader().migrateWallet(wallet_reference.toStdString(), passphrase, /*load_wallet=*/true);
+        const QString wallet_reference = ResolveManagedWalletReference(node.walletLoader(), path);
+        if (wallet_reference.isEmpty()) {
+            QmlUtil::ClearSecureString(passphrase);
+            out.error = tr("The selected wallet is not available in the wallet directory.");
+            return out;
+        }
+        if (passphrase.empty() && node.walletLoader().isEncrypted(wallet_reference.toStdString())) {
+            out.passphrase_required = true;
+            out.resolved_target = wallet_reference;
+            return out;
+        }
+        auto result = node.walletLoader().migrateWallet(wallet_reference.toStdString(), passphrase, /*load_wallet=*/true);
         QmlUtil::ClearSecureString(passphrase);
         if (!result) {
             out.error = QString::fromStdString(util::ErrorString(result).translated);
             if (out.error.isEmpty()) out.error = tr("Wallet update failed.");
-        } else out.wallet = std::move(result->wallet);
+        } else if (result->wallet) {
+            out.session = WalletSession::Create(node_session->pool(), std::move(result->wallet), node_session, preferences);
+        }
         return out;
     }, [this](WalletCommandResult out) {
         setWalletMigrationInProgress(false);
+        if (out.passphrase_required) {
+            Q_EMIT walletMigrationPassphraseRequired(out.resolved_target);
+            return;
+        }
         if (!out.error.isEmpty()) {
             setWalletMigrationError(out.error);
             Q_EMIT walletMigrationFailed();
             return;
         }
-        handleLoadWallet(std::move(out.wallet));
+        addOrSelectWalletModel(std::move(out.session), /*select=*/true);
         clearWalletMigrationStatus();
         Q_EMIT walletMigrationSucceeded();
     }, [this](std::exception_ptr) {
         setWalletMigrationInProgress(false);
         setWalletMigrationError(tr("Wallet update failed."));
         Q_EMIT walletMigrationFailed();
-    });
+    })) {
+        setWalletMigrationInProgress(false);
+    }
 }
 
 void WalletQmlController::setWalletCreateError(const QString& error)
@@ -1335,11 +1513,6 @@ void WalletQmlController::setWalletMigrationError(const QString& error)
         m_wallet_migration_error = error;
         Q_EMIT walletMigrationErrorChanged();
     }
-}
-
-QString WalletQmlController::describeImportedWalletKeyScheme(interfaces::Wallet& imported_wallet) const
-{
-    return WalletQmlModel::keySchemeDisplayText(WalletQmlModel::keySchemeForWallet(imported_wallet));
 }
 
 void WalletQmlController::setLastImportedWalletInfo(const QString& wallet_name, const QString& key_scheme)

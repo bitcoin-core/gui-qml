@@ -103,6 +103,13 @@ ColumnLayout {
         return Qt.formatDate(date, "yyyy-MM-dd")
     }
 
+    // Construct calendar dates at local noon so time zones whose daylight
+    // saving transition skips local midnight (e.g. Africa/Cairo) never roll
+    // a day backwards into the previous date.
+    function civilDate(year, month, day) {
+        return new Date(year, month, day, 12, 0, 0)
+    }
+
     function sameDay(a, b) {
         return a && b && root.isoDate(a) === root.isoDate(b)
     }
@@ -139,14 +146,14 @@ ColumnLayout {
     // lands under its weekday for the locale, then one Date per day.
     function calendarCells() {
         var cells = []
-        var firstDow = new Date(root.calYear, root.calMonth, 1).getDay()
+        var firstDow = root.civilDate(root.calYear, root.calMonth, 1).getDay()
         var lead = (firstDow - root.weekStart + 7) % 7
         for (var i = 0; i < lead; ++i) {
             cells.push(null)
         }
-        var days = new Date(root.calYear, root.calMonth + 1, 0).getDate()
+        var days = root.civilDate(root.calYear, root.calMonth + 1, 0).getDate()
         for (var d = 1; d <= days; ++d) {
-            cells.push(new Date(root.calYear, root.calMonth, d))
+            cells.push(root.civilDate(root.calYear, root.calMonth, d))
         }
         return cells
     }
@@ -176,16 +183,16 @@ ColumnLayout {
         }
         var seed = root.customFrom || root.todayDate
         if (seed.getMonth() === root.calMonth && seed.getFullYear() === root.calYear) {
-            root.calendarFocusDate = new Date(seed.getFullYear(), seed.getMonth(), seed.getDate())
+            root.calendarFocusDate = root.civilDate(seed.getFullYear(), seed.getMonth(), seed.getDate())
         } else {
-            root.calendarFocusDate = new Date(root.calYear, root.calMonth, 1)
+            root.calendarFocusDate = root.civilDate(root.calYear, root.calMonth, 1)
         }
     }
 
     function moveCalendarFocus(deltaDays) {
         root.ensureCalendarFocusDate()
         var f = root.calendarFocusDate
-        var d = new Date(f.getFullYear(), f.getMonth(), f.getDate() + deltaDays)
+        var d = root.civilDate(f.getFullYear(), f.getMonth(), f.getDate() + deltaDays)
         root.calendarFocusDate = d
         root.showCalendarMonth(d)
     }
@@ -199,8 +206,8 @@ ColumnLayout {
         var y = f.getFullYear()
         while (m < 0) { m += 12; y -= 1 }
         while (m > 11) { m -= 12; y += 1 }
-        var days = new Date(y, m + 1, 0).getDate()
-        root.calendarFocusDate = new Date(y, m, Math.min(f.getDate(), days))
+        var days = root.civilDate(y, m + 1, 0).getDate()
+        root.calendarFocusDate = root.civilDate(y, m, Math.min(f.getDate(), days))
         root.showCalendarMonth(root.calendarFocusDate)
     }
 
@@ -309,7 +316,7 @@ ColumnLayout {
             // format to ask for. toLocaleDateString still localizes the month name
             // here (a Qt.formatDate format string would render C-locale English),
             // so only the field order is fixed.
-            text: (new Date(root.calYear, root.calMonth, 1)).toLocaleDateString(Qt.locale(), "MMMM yyyy")
+            text: root.civilDate(root.calYear, root.calMonth, 1).toLocaleDateString(Qt.locale(), "MMMM yyyy")
             horizontalAlignment: Text.AlignHCenter
             color: Theme.color.neutral9
             textStyle: Theme.text.subheading

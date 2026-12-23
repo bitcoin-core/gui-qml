@@ -23,12 +23,15 @@ Pane {
     property string amountErrorText: ""
     property string actionErrorText: ""
     property string addressErrorText: ""
+    property bool pendingCreate: false
+    property string pendingUpdateId: ""
     readonly property string errorText: amountErrorText || actionErrorText || addressErrorText
     onAmountUnitChanged: {
-        if (amountInput && amountInSatoshis(amountInput.text) >= 0) amountErrorText = ""
+        if (amountInput && displayAmount.parseDisplayToSatoshi(amountInput.text) >= 0) amountErrorText = ""
     }
     readonly property bool saved: !!request && request.id !== ""
     readonly property bool paymentReceived: !!request && request.paymentReceived
+    readonly property bool hasReceivedCredit: !!request && request.receivedAmountSatoshi > 0
     readonly property bool sharing: visible && saved && !paymentReceived && !!wallet
         && !wallet.receiveRequestReconciliationPending
     readonly property bool hasFields: amountInput.text.trim() !== "" || labelInput.text.trim() !== ""
@@ -97,21 +100,9 @@ Pane {
     }
     Component.onCompleted: resetFields()
 
-    function amountInSatoshis(text) {
-        if (text === "") return 0
-        if (!/^\d*(\.\d*)?$/.test(text) || text === ".") return -1
-        const decimals = amountUnit === BitcoinAmount.SAT ? 0
-            : amountUnit === BitcoinAmount.MilliBTC ? 5 : amountUnit === BitcoinAmount.MicroBTC ? 2 : 8
-        const parts = text.split(".")
-        const fraction = parts.length > 1 ? parts[1] : ""
-        if (fraction.length > decimals) return -1
-        // Build the integer directly to avoid rounding a decimal BTC amount.
-        const sats = Number((parts[0] || "0") + fraction.padEnd(decimals, "0"))
-        return Number.isSafeInteger(sats) && sats <= 2100000000000000 ? sats : -1
-    }
     function saveField(name, field) {
         if (!request || saved || !field.modified) return true
-        const value = name === "amount" ? amountInSatoshis(field.text) : field.text
+        const value = name === "amount" ? displayAmount.parseDisplayToSatoshi(field.text) : field.text
         if (name === "amount" && value < 0) {
             amountErrorText = amountUnit === BitcoinAmount.SAT
                 ? qsTr("Enter a whole number of sats, up to 2,100,000,000,000,000.")
@@ -126,16 +117,19 @@ Pane {
     }
     function saveFields() {
         if (saved) {
-            const amount = paymentReceived ? request.amount.satoshi : amountInSatoshis(amountInput.text)
+            const amount = paymentReceived ? request.amount.satoshi : displayAmount.parseDisplayToSatoshi(amountInput.text)
             if (amount < 0) { amountErrorText = qsTr("Enter a valid amount."); return false }
             amountErrorText = ""
+            pendingUpdateId = request.id
             if (!wallet.updatePaymentRequest(request.id, amount,
                 paymentReceived ? request.label : labelInput.text,
                 paymentReceived ? request.message : messageInput.text, noteInput.text)) {
-                actionErrorText = qsTr("The changes could not be saved. Please try again.")
+                if (pendingUpdateId !== "") {
+                    pendingUpdateId = ""
+                    actionErrorText = qsTr("The changes could not be saved. Please try again.")
+                }
                 return false
             }
-            resetFields()
             return true
         }
         return saveField("amount", amountInput) && saveField("label", labelInput)
@@ -152,8 +146,13 @@ Pane {
     function createRequest() {
         if (!wallet || !request || saved || !saveFields()) return
         actionErrorText = ""
-        if (wallet.commitReceivingPaymentRequest()) created(request.id)
-        else actionErrorText = qsTr("The payment request could not be created. Please try again.")
+        pendingCreate = true
+        if (!wallet.commitReceivingPaymentRequest()) {
+            if (pendingCreate) {
+                pendingCreate = false
+                actionErrorText = qsTr("The payment request could not be created. Please try again.")
+            }
+        }
     }
     function copyRequest() {
         if (!sharing || !request.qrPayload) return
@@ -245,6 +244,21 @@ Pane {
         id: receivedAmount
         satoshi: root.request ? root.request.receivedAmountSatoshi : 0
         unit: optionsModel.displayUnit
+    }
+    Connections {
+        target: root.wallet
+        function onPaymentRequestCommitted(success, requestId, needsUnlock, error) {
+            if (!root.pendingCreate) return
+            root.pendingCreate = false
+            if (success) root.created(requestId)
+            else root.actionErrorText = error || qsTr("The payment request could not be created. Please try again.")
+        }
+        function onPaymentRequestUpdated(requestId, success) {
+            if (root.pendingUpdateId === "" || root.pendingUpdateId !== requestId) return
+            root.pendingUpdateId = ""
+            if (success) root.resetFields()
+            else root.actionErrorText = qsTr("The changes could not be saved. Please try again.")
+        }
     }
     Connections {
         target: root.request
@@ -376,7 +390,7 @@ Pane {
             spacing: Theme.space.m
             TransactionSummary {
                 objectName: "requestPaymentReceivedSummary"
-                visible: root.paymentReceived
+                visible: root.hasReceivedCredit
                 Layout.fillWidth: true
                 Layout.maximumWidth: Infinity
                 Layout.bottomMargin: Theme.space.xs
@@ -454,8 +468,8 @@ Pane {
                 visible: root.saved
                 Layout.alignment: Qt.AlignHCenter
                 showDot: false
-                text: root.paymentReceived ? qsTr("Payment received") : qsTr("Awaiting payment")
-                accentColor: root.paymentReceived ? Theme.color.success : Theme.color.paymentRequest
+                text: root.hasReceivedCredit ? qsTr("Payment received") : qsTr("Awaiting payment")
+                accentColor: root.hasReceivedCredit ? Theme.color.success : Theme.color.paymentRequest
             }
             AddressLabel {
                 objectName: "requestPaymentAddressText"
@@ -512,8 +526,8 @@ Pane {
                         fieldTextStyle: Theme.text.monoDescription
                         inputMethodHints: Qt.ImhFormattedNumbersOnly
                         maximumLength: 32
-                        validator: RegularExpressionValidator { regularExpression: /^0*\d{0,16}(\.\d{0,8})?$/ }
-                        onTextChanged: if (root.amountInSatoshis(text) >= 0) root.amountErrorText = ""
+                        validator: RegularExpressionValidator { regularExpression: /^0*\d{0,16}([.,]\d{0,8})?$/ }
+                        onTextChanged: if (displayAmount.parseDisplayToSatoshi(text) >= 0) root.amountErrorText = ""
                         onEditingFinished: if (!root.saved) root.saveField("amount", this)
                         unitControl: AmountUnitButton {
                             id: unitButton

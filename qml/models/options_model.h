@@ -16,10 +16,15 @@
 #include <policy/policy.h>
 #include <validation.h>
 
-#include <qml/backendexecutor.h>
+#include <qml/asynctask.h>
 #include <qml/core_settings.h>
 #include <qml/models/core_settings_model.h>
+#include <qml/models/preferencesstore.h>
 #include <qml/models/settings_keys.h>
+#include <qml/nodesession.h>
+
+#include <atomic>
+#include <memory>
 
 #include <QObject>
 #include <QFont>
@@ -86,7 +91,7 @@ class OptionsQmlModel : public QObject
     Q_PROPERTY(bool hideAmounts READ hideAmounts WRITE setHideAmounts NOTIFY hideAmountsChanged)
 
 public:
-    explicit OptionsQmlModel(interfaces::Node& node, ArgsManager& args = gArgs);
+    explicit OptionsQmlModel(NodeSession& session, PreferencesStore& preferences, ArgsManager& args = gArgs);
 
     ~OptionsQmlModel() override;
     bool settingsReady() const { return m_ready; }
@@ -164,6 +169,8 @@ public:
     Q_INVOKABLE QString validateProxyLocation(const QString& location) const;
     Q_INVOKABLE bool commitProxyLocation(const QString& location);
     Q_INVOKABLE bool commitTorLocation(const QString& location);
+    Q_INVOKABLE bool commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                      bool tor_enabled, const QString& tor_address);
     Q_INVOKABLE QString defaultProxyAddress() const;
     Q_INVOKABLE QVariantList thirdPartyTransactionLinks(const QString& txid) const;
     QString language() const { return m_language; }
@@ -211,6 +218,7 @@ Q_SIGNALS:
     void proxyAddressChanged(QString address);
     void torEnabledChanged(bool enabled);
     void torAddressChanged(QString address);
+    void proxyDraftSaved(bool ok);
     void externalSignerPathChanged(QString path);
     void proxySettingsDirtyChanged();
     void walletSettingsDirtyChanged();
@@ -238,18 +246,21 @@ private:
         bool restart{false};
     };
 
-    interfaces::Node& m_node;
+    NodeSession& m_session;
+    PreferencesStore& m_preferences;
     ArgsManager& m_args;
     CoreSettingsModel m_core_settings;
-    BackendExecutor m_executor;
+    std::shared_ptr<std::atomic<OptionsQmlModel*>> m_alive;
+    execution::AsyncTask m_signer_task;
+    execution::AsyncTask m_datadir_task;
     struct Snapshot;
-    static Snapshot readSnapshot(interfaces::Node& node, ArgsManager& args);
+    static Snapshot readSnapshot(interfaces::Node& node, ArgsManager& args, QSettings& settings);
     void applySnapshot(Snapshot snapshot);
-    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&)> command);
+    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command,
+                    std::function<void(bool)> on_finished = {});
     void setPending(bool pending);
     void setError(const QString& error);
     void persistGuiSetting(const QString& key, const QVariant& value);
-    void startSignerValidation();
     bool m_ready{false};
     bool m_pending{false};
     int m_pending_commands{0};

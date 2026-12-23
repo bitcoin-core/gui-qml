@@ -9,6 +9,7 @@
 #include <qml/models/walletlistmodel.h>
 #include <scheduler.h>
 #include <test/mocks/mocknode.h>
+#include <test/mocks/testsession.h>
 #include <util/translation.h>
 #include <wallet/types.h>
 
@@ -62,6 +63,26 @@ void ConfigureExpectedWalletLoader(MockNode& node, FakeWalletLoader& loader)
     node.wallet_loader_fn = [&loader]() -> interfaces::WalletLoader& { return loader; };
     node.ExpectAtLeast(node.calls.walletLoader, 1);
 }
+
+struct WalletListSessionBase {
+    TestNodeSession session;
+    explicit WalletListSessionBase(interfaces::Node& node) : session(node) {}
+};
+
+struct TestWalletListModel : private WalletListSessionBase, public WalletListModel {
+    explicit TestWalletListModel(interfaces::Node& node, QObject* parent = nullptr)
+        : WalletListSessionBase(node)
+        , WalletListModel(session.session, session.preferences, parent)
+    {
+    }
+
+    void listWalletDir()
+    {
+        QSignalSpy spy{this, &WalletListModel::walletListChanged};
+        WalletListModel::listWalletDir();
+        QVERIFY(spy.wait(5000));
+    }
+};
 } // namespace
 
 class WalletListModelTests : public QObject
@@ -90,6 +111,8 @@ private Q_SLOTS:
     void walletDirLoadedFlipsAfterFirstList();
     void balancesFollowDisplayUnitAcrossWalletRefreshes();
     void balancesUseGermanLocale();
+    void unnamedDefaultWalletSupportsOpenAndClose();
+    void trailingSeparatorCanonicalizesToSingleRow();
 };
 
 void WalletListModelTests::init()
@@ -118,7 +141,7 @@ void WalletListModelTests::listWalletDirMapsNameAndLoadStateRoles()
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QCOMPARE(model.rowCount(), 2);
@@ -144,7 +167,7 @@ void WalletListModelTests::listWalletDirRemovesMissingEntries()
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
     QCOMPARE(model.rowCount(), 2);
 
@@ -171,7 +194,7 @@ void WalletListModelTests::listWalletDirSortsCaseInsensitivelyAndPreservesDuplic
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QCOMPARE(model.rowCount(), 5);
@@ -199,10 +222,10 @@ void WalletListModelTests::displayNameRoleUsesStoredAlias()
     settings.setValue("walletDisplayNames/alpha_wallet", "Personal");
     settings.sync();
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
-    QCOMPARE(model.data(model.index(0, 0), WalletListModel::DisplayNameRole).toString(), QString{"Personal"});
+    QTRY_COMPARE(model.data(model.index(0, 0), WalletListModel::DisplayNameRole).toString(), QString{"Personal"});
 }
 
 void WalletListModelTests::setWalletLoadStateUpdatesLoadStateRole()
@@ -216,7 +239,7 @@ void WalletListModelTests::setWalletLoadStateUpdatesLoadStateRole()
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QSignalSpy data_changed_spy(&model, &QAbstractItemModel::dataChanged);
@@ -248,7 +271,7 @@ void WalletListModelTests::setWalletLoadStateSortsLoadedRowsFirst()
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::NameRole).toString(), QString{"alpha_wallet"});
@@ -261,7 +284,7 @@ void WalletListModelTests::setWalletLoadStateSortsLoadedRowsFirst()
     model.setWalletLoadState("zulu_wallet", WalletListModel::LoadState::Open);
     model.setWalletLoadState("bravo_wallet", WalletListModel::LoadState::Open);
 
-    QCOMPARE(model_reset_spy.count(), 2);
+    QCOMPARE(model_reset_spy.count(), 0);
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::NameRole).toString(), QString{"bravo_wallet"});
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Open));
     QCOMPARE(model.data(model.index(1, 0), WalletListModel::NameRole).toString(), QString{"zulu_wallet"});
@@ -283,7 +306,7 @@ void WalletListModelTests::setWalletLoadStateBeforeListWalletDirSeedsInitialRows
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.setWalletLoadState("beta_wallet", WalletListModel::LoadState::Open);
     QCOMPARE(model.rowCount(), 0);
 
@@ -306,13 +329,13 @@ void WalletListModelTests::setWalletLoadStateAddsNewLoadedWalletAfterInitialList
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QSignalSpy model_reset_spy(&model, &QAbstractItemModel::modelReset);
     model.setWalletLoadState("created_wallet", WalletListModel::LoadState::Open);
 
-    QCOMPARE(model_reset_spy.count(), 1);
+    QCOMPARE(model_reset_spy.count(), 0);
     QCOMPARE(model.rowCount(), 2);
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::NameRole).toString(), QString{"created_wallet"});
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::FormatRole).toString(), QString{});
@@ -328,7 +351,7 @@ void WalletListModelTests::setWalletLoadStateRemovesOpenOnlyWalletOnUnload()
     FakeWalletLoader loader;
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
     QCOMPARE(model.rowCount(), 0);
 
@@ -336,7 +359,7 @@ void WalletListModelTests::setWalletLoadStateRemovesOpenOnlyWalletOnUnload()
     QSignalSpy model_reset_spy(&model, &QAbstractItemModel::modelReset);
 
     model.setWalletLoadState("external_wallet", WalletListModel::LoadState::Open);
-    QCOMPARE(model_reset_spy.count(), 1);
+    QCOMPARE(model_reset_spy.count(), 0);
     QCOMPARE(wallet_list_changed_spy.count(), 1);
     QCOMPARE(wallet_list_changed_spy.at(0).at(0).toBool(), true);
     QCOMPARE(model.rowCount(), 1);
@@ -345,7 +368,7 @@ void WalletListModelTests::setWalletLoadStateRemovesOpenOnlyWalletOnUnload()
     QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Open));
 
     model.setWalletLoadState("external_wallet", WalletListModel::LoadState::Closed);
-    QCOMPARE(model_reset_spy.count(), 2);
+    QCOMPARE(model_reset_spy.count(), 0);
     QCOMPARE(wallet_list_changed_spy.count(), 2);
     QCOMPARE(wallet_list_changed_spy.at(1).at(0).toBool(), false);
     QCOMPARE(model.rowCount(), 0);
@@ -362,7 +385,7 @@ void WalletListModelTests::setWalletLoadStateLoadingExposesLoadingRoleAndClearsO
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     model.setWalletLoadState("alpha_wallet", WalletListModel::LoadState::Loading);
@@ -389,7 +412,7 @@ void WalletListModelTests::setWalletLoadStateLoadErrorExposesErrorMessageRoleAnd
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     model.setWalletLoadState("alpha_wallet",
@@ -419,7 +442,7 @@ void WalletListModelTests::setWalletInfoUpdatesBalanceAndKeySchemeRolesForRowOnl
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
 
     QSignalSpy data_changed_spy(&model, &QAbstractItemModel::dataChanged);
@@ -455,7 +478,7 @@ void WalletListModelTests::listWalletDirPreservesBalanceAndKeySchemeAcrossRebuil
     };
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     model.listWalletDir();
     model.setWalletInfo("alpha_wallet", 123000000, /*keySchemeKind=*/1);
 
@@ -482,7 +505,7 @@ void WalletListModelTests::balancesFollowDisplayUnitAcrossWalletRefreshes()
     FakeWalletLoader loader;
     loader.wallet_dir_entries = {{"Charlie", "sqlite"}, {"Other", "sqlite"}};
     ConfigureExpectedWalletLoader(node, loader);
-    WalletListModel model{node};
+    TestWalletListModel model{node};
     model.listWalletDir();
     model.setWalletInfo("Charlie", 13900000000LL, 0);
     model.setWalletInfo("Other", 1, 0);
@@ -517,7 +540,7 @@ void WalletListModelTests::balancesUseGermanLocale()
     FakeWalletLoader loader;
     loader.wallet_dir_entries = {{"alpha_wallet", "sqlite"}};
     ConfigureExpectedWalletLoader(node, loader);
-    WalletListModel model{node};
+    TestWalletListModel model{node};
     model.listWalletDir();
     model.setWalletInfo("alpha_wallet", 123456789, 0);
     const auto amount = [&model] {
@@ -543,7 +566,7 @@ void WalletListModelTests::walletDirLoadedFlipsAfterFirstList()
     FakeWalletLoader loader;
     ConfigureExpectedWalletLoader(node, loader);
 
-    WalletListModel model{node, nullptr};
+    TestWalletListModel model{node, nullptr};
     QSignalSpy wallet_dir_loaded_spy(&model, &WalletListModel::walletDirLoadedChanged);
 
     QCOMPARE(model.walletDirLoaded(), false);
@@ -554,6 +577,46 @@ void WalletListModelTests::walletDirLoadedFlipsAfterFirstList()
 
     model.listWalletDir();
     QCOMPARE(wallet_dir_loaded_spy.count(), 1);
+}
+
+void WalletListModelTests::unnamedDefaultWalletSupportsOpenAndClose()
+{
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    loader.wallet_dir_entries = {{"", "sqlite"}};
+    ConfigureExpectedWalletLoader(node, loader);
+
+    TestWalletListModel model{node, nullptr};
+    model.listWalletDir();
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::NameRole).toString(), QString{});
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::DisplayNameRole).toString(), QStringLiteral("Default wallet"));
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Closed));
+
+    model.setWalletLoadState(QString{}, WalletListModel::LoadState::Open);
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Open));
+
+    model.setWalletLoadState(QString{}, WalletListModel::LoadState::Closed);
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Closed));
+}
+
+void WalletListModelTests::trailingSeparatorCanonicalizesToSingleRow()
+{
+    StrictMockNode node;
+    [[maybe_unused]] auto verify_node = node.VerifyOnExit();
+    FakeWalletLoader loader;
+    loader.wallet_dir_entries = {{"alpha", "sqlite"}, {"alpha/", "sqlite"}};
+    ConfigureExpectedWalletLoader(node, loader);
+
+    TestWalletListModel model{node, nullptr};
+    model.listWalletDir();
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::NameRole).toString(), QStringLiteral("alpha"));
+
+    model.setWalletLoadState(QStringLiteral("alpha/"), WalletListModel::LoadState::Open);
+    QCOMPARE(model.rowCount(), 1);
+    QCOMPARE(model.data(model.index(0, 0), WalletListModel::LoadStateRole).toInt(), static_cast<int>(WalletListModel::LoadState::Open));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

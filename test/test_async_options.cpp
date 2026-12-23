@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <qml/models/options_model.h>
+#include <test/mocks/testsession.h>
 #include <qml/models/settings_keys.h>
 #include <test/mocks/mocknode.h>
 #include <chainparams.h>
@@ -92,7 +93,8 @@ private Q_SLOTS:
             if (++calls == 1) { entered = true; gate.acquire(); }
             return fixture.args.GetPersistentSetting(name);
         };
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         ReleaseSemaphore release{gate};
         QTRY_VERIFY(entered.load());
         QVERIFY(!model.settingsReady());
@@ -121,7 +123,8 @@ private Q_SLOTS:
     void failedWriteRestoresCacheAndPersistentState()
     {
         Fixture fixture;
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         QTRY_VERIFY(model.settingsReady());
         const int initial = model.maxMempoolSizeMB();
         const QString blocked = fixture.directory.filePath("blocked-settings");
@@ -144,7 +147,8 @@ private Q_SLOTS:
     void savingSettingsOnlyNotifiesChangedValues()
     {
         Fixture fixture;
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         QTRY_VERIFY(!model.settingsPending());
         QVERIFY(model.settingsReady());
         QSignalSpy dbcache(&model, &OptionsQmlModel::dbcacheSizeMiBChanged);
@@ -186,7 +190,8 @@ private Q_SLOTS:
             entered = true;
             gate.acquire();
         };
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         ReleaseSemaphore release{gate};
         QTRY_VERIFY(model.settingsReady());
         const bool initial = model.natpmp();
@@ -216,7 +221,8 @@ private Q_SLOTS:
         fixture.node.map_port_fn = [&](bool) {
             if (++calls == 1) gate.acquire();
         };
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         ReleaseSemaphore release{gate};
         QTRY_VERIFY(model.settingsReady());
         const bool initial = model.natpmp();
@@ -275,7 +281,8 @@ private Q_SLOTS:
         legacy_default.setValue(SettingsKeys::LANGUAGE, QStringLiteral("es"));
         legacy_chain.sync();
         legacy_default.sync();
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         QSignalSpy changed(&model, &OptionsQmlModel::languageChanged);
         QTRY_VERIFY(model.settingsReady());
         QCOMPARE(model.language(), expected);
@@ -301,7 +308,8 @@ private Q_SLOTS:
         QVERIFY(restarted_args.ReadSettingsFile(&errors));
         MockNode restarted_node;
         restarted_node.get_persistent_setting_fn = [&](const std::string& name) { return restarted_args.GetPersistentSetting(name); };
-        OptionsQmlModel restarted(restarted_node, restarted_args);
+        TestNodeSession ts_restarted{restarted_node};
+        OptionsQmlModel restarted(ts_restarted.session, ts_restarted.preferences, restarted_args);
         QTRY_VERIFY(restarted.settingsReady());
         QCOMPARE(restarted.language(), QString{});
     }
@@ -337,7 +345,8 @@ private Q_SLOTS:
             file.close();
             QVERIFY(file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner));
         }
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         QTRY_VERIFY(model.settingsReady());
         model.requestExternalSignerPathValidation(path);
         QTRY_VERIFY(!model.signerPathValidationPending());
@@ -351,7 +360,8 @@ private Q_SLOTS:
     void signerValidationAndDataDirectoryReturnOwnedResults()
     {
         Fixture fixture;
-        OptionsQmlModel model(fixture.node, fixture.args);
+        TestNodeSession ts_model{fixture.node};
+        OptionsQmlModel model(ts_model.session, ts_model.preferences, fixture.args);
         QTRY_VERIFY(model.settingsReady());
         model.setExternalSignerPath(QStringLiteral("/definitely/missing/signer"));
         QTRY_VERIFY(!model.settingsPending());

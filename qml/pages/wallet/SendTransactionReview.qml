@@ -19,7 +19,7 @@ Page {
     property WalletQmlModel wallet: null
     readonly property WalletQmlModelTransaction transaction: wallet ? wallet.currentTransaction : null
     readonly property bool importedPsbt: wallet && wallet.currentTransactionIsImportedPsbt === true
-    readonly property bool canSend: wallet && wallet.currentTransactionCanSend
+    readonly property bool canSend: wallet && wallet.currentTransactionCanSend && wallet.keySchemeKind !== WalletQmlModel.WatchOnly
     readonly property bool canBroadcast: wallet && wallet.currentTransactionCanBroadcast
     readonly property bool showBroadcast: importedPsbt && canBroadcast
     readonly property bool showSend: !showBroadcast && canSend
@@ -77,16 +77,15 @@ Page {
         }
     }
 
+    property bool pendingSend: false
+    property bool pendingSendPassphrase: false
+    property bool pendingBroadcast: false
+
     function commitSend() {
         if (sending || !wallet) return
-        if (wallet.sendTransaction()) {
-            sending = true
-            transactionSent(transaction ? transaction.txid : "")
-        } else if (wallet.transactionNeedsUnlock) {
-            sendPassphrasePopup.reviewedTransaction = wallet.currentTransaction
-            sendPassphrasePopup.errorText = ""
-            sendPassphrasePopup.open()
-        }
+        pendingSend = true
+        pendingSendPassphrase = false
+        wallet.sendTransaction()
     }
 
     // The send confirmations authorize the transaction that was shown when
@@ -103,14 +102,49 @@ Page {
             if (!root.isCurrentTransaction(sweepAlert.reviewedTransaction)) sweepAlert.close()
             if (!root.isCurrentTransaction(sendPassphrasePopup.reviewedTransaction)) sendPassphrasePopup.close()
         }
+        function onSendTransactionFinished(success, txid, needsUnlock, error) {
+            if (!root.pendingSend) return
+            const fromPassphrase = root.pendingSendPassphrase
+            root.pendingSend = false
+            root.pendingSendPassphrase = false
+            if (fromPassphrase) {
+                sendPassphrasePopup.busy = false
+                if (success) {
+                    sendPassphrasePopup.close()
+                    root.sending = true
+                    root.transactionSent(txid.length > 0 ? txid : (root.transaction ? root.transaction.txid : ""))
+                } else {
+                    sendPassphrasePopup.errorText = error
+                }
+                return
+            }
+            if (success) {
+                root.sending = true
+                root.transactionSent(txid.length > 0 ? txid : (root.transaction ? root.transaction.txid : ""))
+            } else if (needsUnlock) {
+                sendPassphrasePopup.reviewedTransaction = root.wallet.currentTransaction
+                sendPassphrasePopup.errorText = ""
+                sendPassphrasePopup.open()
+            }
+        }
+        function onBroadcastTransactionFinished(success, txid, error) {
+            if (!root.pendingBroadcast) return
+            root.pendingBroadcast = false
+            if (success) {
+                root.sending = true
+                root.transactionSent(txid.length > 0 ? txid : (root.transaction ? root.transaction.txid : ""))
+            }
+        }
+        function onPsbtSaveFinished(error) {
+            root.saveStatus = error.length ? error : qsTr("Saved.")
+            root.saveError = error.length > 0
+        }
     }
 
     function commitBroadcast() {
         if (sending || !wallet) return
-        if (wallet.broadcastCurrentTransaction()) {
-            sending = true
-            transactionSent(transaction ? transaction.txid : "")
-        }
+        pendingBroadcast = true
+        wallet.broadcastCurrentTransaction()
     }
 
     function defaultSavePsbtFileUrl() {
@@ -120,9 +154,7 @@ Page {
 
     function savePsbt(path) {
         if (!wallet || !String(path).length) return
-        const result = wallet.saveCurrentTransactionAsPsbt(String(path))
-        saveStatus = result.length ? result : qsTr("Saved.")
-        saveError = result.length > 0
+        wallet.saveCurrentTransactionAsPsbt(String(path))
     }
 
     function startSavePsbt() {
@@ -376,12 +408,13 @@ Page {
         id: sweepAlert
         objectName: "sendSweepAlert"
         parent: Overlay.overlay
+        confirmOnReturn: false
         property WalletQmlModelTransaction reviewedTransaction: null
         //: Final confirmation before sending a transaction that uses all available wallet funds.
         title: qsTr("Send all available funds?")
         //: Warns that a full-wallet send cannot be undone after confirmation on the network.
         //: %1 is the prepared transaction's recipient amount with its unit, excluding the fee.
-        message: qsTr("This will send all available funds (%1) from this wallet. Once confirmed, the transaction cannot be undone.").arg(root.transaction ? root.transaction.amountAmount.displayWithUnit : "—")
+        message: qsTr("This will send all available funds (%1) from this wallet. Once confirmed, the transaction cannot be undone.").arg(root.transaction ? root.transaction.amountAmount.localizedDisplayWithUnit : "—")
         AlertAction {
             //: Dismiss the full-wallet send confirmation and keep the prepared transaction open for review.
             text: qsTr("Back to review")
@@ -413,15 +446,9 @@ Page {
                 return
             }
             busy = true
-            if (root.wallet.sendTransactionWithPassphrase(passphrase)) {
-                busy = false
-                close()
-                root.sending = true
-                root.transactionSent(root.transaction ? root.transaction.txid : "")
-            } else {
-                busy = false
-                errorText = root.wallet.transactionError
-            }
+            root.pendingSend = true
+            root.pendingSendPassphrase = true
+            root.wallet.sendTransactionWithPassphrase(passphrase)
         }
     }
 }

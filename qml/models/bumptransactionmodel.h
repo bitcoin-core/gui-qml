@@ -5,30 +5,27 @@
 #ifndef BITCOIN_QML_MODELS_BUMPTRANSACTIONMODEL_H
 #define BITCOIN_QML_MODELS_BUMPTRANSACTIONMODEL_H
 
+#include <qml/asynctask.h>
+#include <qml/walletsession.h>
+
 #include <consensus/amount.h>
 #include <primitives/transaction.h>
 #include <support/allocators/secure.h>
 #include <uint256.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include <QObject>
 #include <QString>
 
-namespace interfaces {
-class Wallet;
-} // namespace interfaces
-
-struct bilingual_str;
-
 class BumpTransactionModel : public QObject
 {
     Q_OBJECT
 
 public:
-    void detachWallet() { m_wallet = nullptr; }
     enum State { Idle, Preparing, NeedsConfirmation, Committing, Succeeded, Failed };
     Q_ENUM(State)
 
@@ -45,7 +42,10 @@ public:
     Q_PROPERTY(QString errorText READ errorText NOTIFY resultChanged)
     Q_PROPERTY(bool needsUnlock READ needsUnlock NOTIFY needsUnlockChanged)
 
-    explicit BumpTransactionModel(interfaces::Wallet* wallet, QObject* parent = nullptr);
+    explicit BumpTransactionModel(std::shared_ptr<WalletSession> session = nullptr, QObject* parent = nullptr);
+    ~BumpTransactionModel() override;
+
+    void detachWallet();
 
     State state() const { return m_state; }
     ActionType actionType() const { return m_action_type; }
@@ -61,6 +61,7 @@ public:
     Q_INVOKABLE bool confirmFeeBump();
     Q_INVOKABLE bool confirmFeeBumpWithPassphrase(const QString& passphrase);
     Q_INVOKABLE void reset();
+    void setDisplayUnit(int unit);
     void setSecurityStateChangedFn(std::function<void()> fn);
 
 Q_SIGNALS:
@@ -76,9 +77,9 @@ private:
     void setNeedsUnlock(bool needs_unlock);
     void setUnlockRequired(const QString& error);
     bool confirmFeeBumpInternal(std::optional<SecureString> passphrase);
-    bool unlockForCommit(std::optional<SecureString>& passphrase, bool& relock);
 
-    interfaces::Wallet* m_wallet{nullptr};
+    std::shared_ptr<WalletSession> m_session;
+    std::unique_ptr<execution::AsyncTask> m_task;
     std::function<void()> m_security_state_changed_fn;
     State m_state{Idle};
     ActionType m_action_type{SpeedUp};
@@ -88,6 +89,7 @@ private:
     Txid m_original_txid;
     QString m_new_txid;
     QString m_error;
+    int m_display_unit{0};
     bool m_needs_unlock{false};
 };
 
