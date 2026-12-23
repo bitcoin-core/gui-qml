@@ -178,6 +178,8 @@ private Q_SLOTS:
     void outputTruncatedWhenResultTooLong();
     void jsonReplyKeyColoringSkipsStringsContainingColons();
     void availableCommandsIncludesHelpVariants();
+    void sensitiveCommandsStayRedactedInOutputAndHistoryAfterClear();
+    void historyRecallRefusedOnceWhenWalletTargetChanged();
 };
 
 void RpcConsoleModelTests::historyNavigationOldestToNewest()
@@ -496,6 +498,67 @@ void RpcConsoleModelTests::availableCommandsIncludesHelpVariants()
     QStringList deduped = cmds;
     deduped.removeDuplicates();
     QCOMPARE(cmds.size(), deduped.size());
+}
+
+void RpcConsoleModelTests::sensitiveCommandsStayRedactedInOutputAndHistoryAfterClear()
+{
+    RpcTestStubNode mock;
+    TestNodeSession ts{mock};
+    RpcConsoleModel model{ts.session};
+
+    auto* out = qobject_cast<QAbstractListModel*>(model.outputModel());
+    QVERIFY(out != nullptr);
+    const int content_role = roleForName(out, "content");
+    QVERIFY(content_role != -1);
+
+    QVERIFY(model.submitCommand(QStringLiteral("createwallet w false false unique-secret-92")));
+    QTRY_VERIFY(!model.executing());
+    QVERIFY(out->rowCount() >= 1);
+    for (int row = 0; row < out->rowCount(); ++row) {
+        const QString text = out->data(out->index(row, 0), content_role).toString();
+        QVERIFY2(!text.contains("unique-secret-92"), qPrintable(text));
+    }
+
+    model.clear();
+    QCOMPARE(out->rowCount(), 0);
+    const QString recalled = model.browseHistory(1, {});
+    QVERIFY(!recalled.contains("unique-secret-92"));
+    QCOMPARE(recalled, QStringLiteral("createwallet") + QString::fromUtf8("(\xe2\x80\xa6)"));
+}
+
+void RpcConsoleModelTests::historyRecallRefusedOnceWhenWalletTargetChanged()
+{
+    UriCapturingNode mock;
+    TestNodeSession ts{mock};
+    RpcConsoleModel model{ts.session};
+
+    QVERIFY(model.submitCommand(QStringLiteral("getbalance"), QStringLiteral("alpha")));
+    QTRY_VERIFY(!model.executing());
+    QCOMPARE(mock.lastUri(), QStringLiteral("/wallet/alpha"));
+
+    QCOMPARE(model.browseHistory(1, {}), QStringLiteral("getbalance"));
+    QVERIFY(!model.submitCommand(QStringLiteral("getbalance"), QStringLiteral("beta")));
+    QVERIFY(!model.executing());
+    QCOMPARE(mock.lastUri(), QStringLiteral("/wallet/alpha"));
+    QVERIFY2(model.recallWarning().contains("\"alpha\"") && model.recallWarning().contains("\"beta\""),
+             qPrintable(model.recallWarning()));
+
+    // Second submit proceeds in the current wallet and clears the warning.
+    QVERIFY(model.submitCommand(QStringLiteral("getbalance"), QStringLiteral("beta")));
+    QTRY_VERIFY(!model.executing());
+    QCOMPARE(mock.lastUri(), QStringLiteral("/wallet/beta"));
+    QVERIFY(model.recallWarning().isEmpty());
+
+    // Recalling the command in beta now runs immediately without warning.
+    QCOMPARE(model.browseHistory(1, {}), QStringLiteral("getbalance"));
+    QVERIFY(model.submitCommand(QStringLiteral("getbalance"), QStringLiteral("beta")));
+    QTRY_VERIFY(!model.executing());
+    QCOMPARE(mock.lastUri(), QStringLiteral("/wallet/beta"));
+
+    // Recalling a wallet command when no wallet is selected is guarded too.
+    QCOMPARE(model.browseHistory(1, {}), QStringLiteral("getbalance"));
+    QVERIFY(!model.submitCommand(QStringLiteral("getbalance"), QString{}));
+    QVERIFY2(model.recallWarning().contains("no wallet"), qPrintable(model.recallWarning()));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

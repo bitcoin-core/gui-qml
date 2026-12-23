@@ -56,6 +56,9 @@ private Q_SLOTS:
     void refreshHandlesGetNodesStatsFailure();
     void startStopAutoRefresh();
     void sortProxySortsByRoles();
+    void displayedPeerIdSearchPreservesOrdinaryText_data();
+    void displayedPeerIdSearchPreservesOrdinaryText();
+    void networkFilterMatchesCjdnsAndLocalPeers();
 };
 
 void PeerListModelTests::mapsRoleData()
@@ -341,6 +344,91 @@ void PeerListModelTests::sortProxySortsByRoles()
     QCOMPARE(details->nodeId(), 20);
     QCOMPARE(proxy.peerDetailsAt(node_20_row), details);
     QCOMPARE(node.calls.getNodesStats.load(), 1);
+}
+
+void PeerListModelTests::displayedPeerIdSearchPreservesOrdinaryText_data()
+{
+    QTest::addColumn<QString>("query");
+    QTest::addColumn<qint64>("expected_id");
+    QTest::addColumn<int>("count");
+    QTest::newRow("displayed-id") << QStringLiteral("#72") << qint64{72} << 1;
+    QTest::newRow("numeric-control") << QStringLiteral("72") << qint64{72} << 1;
+    QTest::newRow("displayed-trim") << QStringLiteral("  #72  ") << qint64{72} << 1;
+    QTest::newRow("displayed-leading-zero") << QStringLiteral("#0072") << qint64{72} << 1;
+    QTest::newRow("other-peer") << QStringLiteral("#71") << qint64{71} << 1;
+    QTest::newRow("ordinary-hash-tag") << QStringLiteral("#peer") << qint64{9} << 1;
+    QTest::newRow("no-partial-id-token") << QStringLiteral("#7") << qint64{-1} << 0;
+    QTest::newRow("not-a-display-id") << QStringLiteral("#72suffix") << qint64{-1} << 0;
+    QTest::newRow("overflow-does-not-wrap") << QStringLiteral("#9223372036854775808") << qint64{-1} << 0;
+    QTest::newRow("negative-is-not-an-id") << QStringLiteral("#-1") << qint64{-1} << 0;
+}
+
+void PeerListModelTests::displayedPeerIdSearchPreservesOrdinaryText()
+{
+    QFETCH(QString, query);
+    QFETCH(qint64, expected_id);
+    QFETCH(int, count);
+
+    CNodeStats peer_71 = MakeNodeStats(71, "10.0.0.1:8333", false, ConnectionType::OUTBOUND_FULL_RELAY, NET_IPV4);
+    CNodeStats peer_72 = MakeNodeStats(72, "10.0.0.2:8333", false, ConnectionType::OUTBOUND_FULL_RELAY, NET_IPV4);
+    CNodeStats peer_9 = MakeNodeStats(9, "10.0.0.3:8333", true, ConnectionType::INBOUND, NET_IPV4);
+    peer_9.cleanSubVer = "/#peer-tag/";
+    const auto stats = MakeStats({peer_71, peer_72, peer_9});
+
+    MockNode node;
+    node.get_nodes_stats_fn = [&](interfaces::Node::NodesStats& result) {
+        result = stats;
+        return true;
+    };
+
+    TestNodeSession ts{node};
+    PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 3);
+
+    PeerListSortProxy proxy{nullptr};
+    proxy.setSourceModel(&model);
+    proxy.setSearchText(query);
+    QCOMPARE(proxy.rowCount(), count);
+    if (count == 1) {
+        QCOMPARE(proxy.data(proxy.index(0, 0), PeerListModel::NetNodeId).toLongLong(), expected_id);
+    }
+    QCOMPARE(node.calls.getNodesStats.load(), 1);
+}
+
+void PeerListModelTests::networkFilterMatchesCjdnsAndLocalPeers()
+{
+    const auto stats = MakeStats({
+        MakeNodeStats(1, "10.0.0.1:8333", false, ConnectionType::OUTBOUND_FULL_RELAY, NET_IPV4),
+        MakeNodeStats(2, "[fc00::1]:8333", false, ConnectionType::OUTBOUND_FULL_RELAY, NET_CJDNS),
+        MakeNodeStats(3, "127.0.0.1:8333", true, ConnectionType::INBOUND, NET_UNROUTABLE),
+    });
+
+    MockNode node;
+    node.get_nodes_stats_fn = [&](interfaces::Node::NodesStats& result) {
+        result = stats;
+        return true;
+    };
+
+    TestNodeSession ts{node};
+    PeerListModel model{ts.session, nullptr};
+    QTRY_COMPARE(model.rowCount(), 3);
+
+    PeerListSortProxy proxy{nullptr};
+    proxy.setSourceModel(&model);
+
+    proxy.setNetworkFilters({QStringLiteral("cjdns")});
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.data(proxy.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 2LL);
+
+    proxy.setNetworkFilters({QStringLiteral("unroutable")});
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.data(proxy.index(0, 0), PeerListModel::NetNodeId).toLongLong(), 3LL);
+
+    proxy.setNetworkFilters({QStringLiteral("cjdns"), QStringLiteral("unroutable")});
+    QCOMPARE(proxy.rowCount(), 2);
+
+    proxy.setNetworkFilters({});
+    QCOMPARE(proxy.rowCount(), 3);
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

@@ -183,6 +183,7 @@ private Q_SLOTS:
     void fatalExceptionExitsWithoutDraining();
     void nodeInformationRowsAvoidChainmanBeforeInitialization();
     void nodeInformationRowsExposeDiagnostics();
+    void nodeInformationRowsReadCachedStateWhileStatusRefreshIsBlocked();
     void initEmitsRequestedInitialize();
     void initGuardBlocksSecondEmission();
     void shutdownPollingOnlyRequestsLifecycleControl();
@@ -2402,6 +2403,44 @@ void NodeModelTests::networkNotificationSupersedesBlockedStatusSnapshot()
     QCoreApplication::processEvents();
     QVERIFY(model.pause());
     QCOMPARE(pause_changes.count(), 0);
+}
+
+void NodeModelTests::nodeInformationRowsReadCachedStateWhileStatusRefreshIsBlocked()
+{
+    MockNode node;
+    MempoolState mempool;
+    ConfigureNodeModelDefaults(node);
+    ConfigureMempoolGetters(node, mempool);
+
+    QSemaphore entered;
+    QSemaphore release;
+    std::atomic_int queries{0};
+    node.get_network_active_fn = [&] {
+        if (++queries == 2) {
+            entered.release();
+            release.acquire();
+        }
+        return true;
+    };
+
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
+    const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
+    const auto unblock = qScopeGuard([&] { release.release(); });
+
+    model.initializeResult(true, {}, false, false);
+    QTRY_COMPARE_WITH_TIMEOUT(queries.load(), 1, ASYNC_TIMEOUT_MS);
+
+    // Trigger a second status refresh that blocks on the worker thread.
+    model.setPause(true);
+    QTRY_VERIFY_WITH_TIMEOUT(entered.available() > 0, ASYNC_TIMEOUT_MS);
+
+    // nodeInformationRows() must return immediately from cached GUI state without waiting on Core.
+    const QVariantList rows = model.nodeInformationRows();
+    QVERIFY(!rows.isEmpty());
+    QCOMPARE(queries.load(), 2);
+
+    release.release();
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

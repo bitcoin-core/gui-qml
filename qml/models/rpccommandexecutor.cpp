@@ -22,12 +22,16 @@
 
 namespace {
 
-// Commands whose arguments must be redacted in history / display output.
-// Covers passphrase and signing-key inputs. Note: importprivkey, dumpprivkey,
-// dumpwallet, and importwallet are intentionally omitted — their sensitive data
-// is a file path or key blob, not a passphrase, and redacting them obscures
-// useful history context without a meaningful security benefit.
+// Redact arguments before storing either request output or recall history.
+// Covers passphrase, signing-key, and descriptor commands that may carry
+// private keys or extended secrets.
 const QStringList HISTORY_FILTER = QStringList()
+    << "addhdkey"
+    << "createwallet"
+    << "createwalletdescriptor"
+    << "getdescriptorinfo"
+    << "importdescriptors"
+    << "migratewallet"
     << "signmessagewithprivkey"
     << "signrawtransactionwithkey"
     << "walletpassphrase"

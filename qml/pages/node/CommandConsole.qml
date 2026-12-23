@@ -127,7 +127,7 @@ Page {
             top: parent.top
             left: parent.left
             right: parent.right
-            bottom: inputArea.top
+            bottom: recallWarningBar.visible ? recallWarningBar.top : inputArea.top
             bottomMargin: 4
         }
 
@@ -216,6 +216,35 @@ Page {
         inputField.cursorPosition = inputField.text.length
         autocompletePopup.close()
         inputField.forceActiveFocus()
+    }
+
+    Rectangle {
+        id: recallWarningBar
+        objectName: "consoleRecallWarning"
+        visible: rpcConsoleModel && rpcConsoleModel.recallWarning.length > 0
+        anchors {
+            left: parent.left
+            right: parent.right
+            bottom: inputArea.top
+        }
+        height: visible ? recallWarningText.implicitHeight + 12 : 0
+        color: Theme.color.surface2
+
+        CoreText {
+            id: recallWarningText
+            anchors {
+                fill: parent
+                leftMargin: 16
+                rightMargin: 16
+                topMargin: 6
+                bottomMargin: 6
+            }
+            text: rpcConsoleModel ? rpcConsoleModel.recallWarning : ""
+            textStyle: Theme.text.caption
+            color: Theme.color.dangerText
+            horizontalAlignment: Text.AlignLeft
+            wrap: true
+        }
     }
 
     // Command input area

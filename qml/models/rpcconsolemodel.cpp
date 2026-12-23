@@ -316,8 +316,27 @@ bool RpcConsoleModel::submitCommand(const QString& command, const QString& walle
 
     if (m_executing) return false;
 
-    if (m_history.isEmpty() || m_history.last() != filtered_cmd) {
-        m_history.append(filtered_cmd);
+    if (m_recalled_wallet_name.has_value() && *m_recalled_wallet_name != wallet_name) {
+        const QString previous_wallet = *m_recalled_wallet_name;
+        m_recalled_wallet_name.reset();
+        if (wallet_name.isEmpty()) {
+            setRecallWarning(tr("Recalled command last ran in \"%1\", but no wallet is selected. Press Enter again to run without a wallet.")
+                                 .arg(previous_wallet));
+        } else if (previous_wallet.isEmpty()) {
+            setRecallWarning(tr("Recalled command last ran without a wallet, but \"%1\" is selected. Press Enter again to run in \"%1\".")
+                                 .arg(wallet_name));
+        } else {
+            setRecallWarning(tr("Recalled command last ran in \"%1\", not \"%2\". Press Enter again to run in \"%2\".")
+                                 .arg(previous_wallet, wallet_name));
+        }
+        return false;
+    }
+
+    setRecallWarning(QString{});
+    m_recalled_wallet_name.reset();
+
+    if (m_history.isEmpty() || m_history.last().command != filtered_cmd || m_history.last().wallet_name != wallet_name) {
+        m_history.append(HistoryEntry{filtered_cmd, wallet_name});
         if (m_history.size() > HISTORY_MAX) {
             m_history.removeFirst();
         }
@@ -370,19 +389,26 @@ QString RpcConsoleModel::browseHistory(int direction, const QString& currentText
     int new_idx = m_history_idx + direction;
     if (new_idx < 0) {
         m_history_idx = -1;
+        m_recalled_wallet_name.reset();
+        setRecallWarning(QString{});
         return m_pending_text;
     }
     if (new_idx >= m_history.size()) {
         new_idx = m_history.size() - 1;
     }
     m_history_idx = new_idx;
-    return m_history.at(m_history.size() - 1 - m_history_idx);
+    const HistoryEntry& entry = m_history.at(m_history.size() - 1 - m_history_idx);
+    m_recalled_wallet_name = entry.wallet_name;
+    setRecallWarning(QString{});
+    return entry.command;
 }
 
 void RpcConsoleModel::resetHistoryNavigation()
 {
     m_history_idx = -1;
     m_pending_text.clear();
+    m_recalled_wallet_name.reset();
+    setRecallWarning(QString{});
 }
 
 void RpcConsoleModel::clear()
@@ -420,6 +446,14 @@ void RpcConsoleModel::setExecuting(bool executing)
     if (m_executing != executing) {
         m_executing = executing;
         Q_EMIT executingChanged();
+    }
+}
+
+void RpcConsoleModel::setRecallWarning(const QString& warning)
+{
+    if (m_recall_warning != warning) {
+        m_recall_warning = warning;
+        Q_EMIT recallWarningChanged();
     }
 }
 

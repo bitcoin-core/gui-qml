@@ -576,7 +576,7 @@ void WalletQmlController::removeWalletModel(WalletQmlModel* wallet_model, bool r
     retireWallet(wallet_model, remove);
 }
 
-WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<WalletSession> session)
+WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<WalletSession> session, bool select)
 {
     if (!session) {
         return nullptr;
@@ -588,31 +588,37 @@ WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<Wall
     }
 
     const QString loaded_wallet_name = session->walletName();
-    bool selected_existing_wallet{false};
+    WalletQmlModel* existing_wallet{nullptr};
+    bool selection_changed{false};
     {
         QMutexLocker locker(&m_wallets_mutex);
         if (!m_wallets.empty()) {
             for (WalletQmlModel* wallet_model : m_wallets) {
                 if (wallet_model->name() == loaded_wallet_name) {
-                    m_selected_wallet = wallet_model;
-                    selected_existing_wallet = true;
+                    existing_wallet = wallet_model;
+                    if (select || m_selected_wallet == m_empty_wallet) {
+                        selection_changed = (m_selected_wallet != wallet_model);
+                        m_selected_wallet = wallet_model;
+                    }
                     publishWalletInfo(wallet_model);
                     break;
                 }
             }
         }
     }
-    if (selected_existing_wallet) {
+    if (existing_wallet) {
         // Drop the duplicate wallet handle off the GUI thread.
         session->close(/*remove_wallet=*/false);
-        applyWalletDisplayName(m_selected_wallet);
-        Q_EMIT walletLoadStateChanged(m_selected_wallet->name(),
+        applyWalletDisplayName(existing_wallet);
+        Q_EMIT walletLoadStateChanged(existing_wallet->name(),
                                       WalletListModel::LoadState::Open,
                                       QString{});
-        Q_EMIT selectedWalletChanged();
+        if (selection_changed || select) {
+            Q_EMIT selectedWalletChanged();
+        }
         setWalletLoaded(true);
         setNoWalletsFound(false);
-        return m_selected_wallet;
+        return existing_wallet;
     }
 
     if (!loaded_wallet_name.isEmpty() && !m_known_wallet_names.contains(loaded_wallet_name)) {
@@ -622,11 +628,14 @@ WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<Wall
     auto wallet_model = new WalletQmlModel(std::move(session));
     wallet_model->moveToThread(this->thread());
     registerWalletModel(wallet_model);
+    const bool should_select = select || m_selected_wallet == m_empty_wallet;
     {
         QMutexLocker locker(&m_wallets_mutex);
         applyWalletDisplayName(wallet_model);
-        m_selected_wallet = wallet_model;
-        m_wallets.push_back(m_selected_wallet);
+        if (should_select) {
+            m_selected_wallet = wallet_model;
+        }
+        m_wallets.push_back(wallet_model);
     }
     Q_EMIT openWalletsChanged();
     subscribeWalletInfo(wallet_model);
@@ -634,7 +643,9 @@ WalletQmlModel* WalletQmlController::addOrSelectWalletModel(std::shared_ptr<Wall
                                   WalletListModel::LoadState::Open,
                                   QString{});
     publishWalletInfo(wallet_model);
-    Q_EMIT selectedWalletChanged();
+    if (should_select) {
+        Q_EMIT selectedWalletChanged();
+    }
     setWalletLoaded(true);
     setNoWalletsFound(false);
     return wallet_model;
@@ -1158,7 +1169,9 @@ void WalletQmlController::handleLoadWallet(std::shared_ptr<WalletSession> sessio
         session->close(/*remove_wallet=*/false);
         return;
     }
-    addOrSelectWalletModel(std::move(session));
+    // External wallet loads (e.g. RPC createwallet/loadwallet) must not steal
+    // the active selection from a wallet already selected in the UI.
+    addOrSelectWalletModel(std::move(session), /*select=*/false);
 }
 
 void WalletQmlController::initialize()
@@ -1442,7 +1455,7 @@ void WalletQmlController::startWalletMigration(const QString& path, SecureString
             Q_EMIT walletMigrationFailed();
             return;
         }
-        handleLoadWallet(std::move(out.session));
+        addOrSelectWalletModel(std::move(out.session), /*select=*/true);
         clearWalletMigrationStatus();
         Q_EMIT walletMigrationSucceeded();
     }, [this](std::exception_ptr) {
