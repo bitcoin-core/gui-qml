@@ -11,11 +11,12 @@
 #include <wallet/coincontrol.h>
 
 namespace {
-QString FormatFee(CAmount amount)
+QString FormatFee(CAmount amount, int display_unit)
 {
     BitcoinAmount bitcoin_amount;
+    bitcoin_amount.setUnit(static_cast<BitcoinAmount::Unit>(display_unit));
     bitcoin_amount.setSatoshi(amount);
-    return bitcoin_amount.displayWithUnit();
+    return bitcoin_amount.localizedDisplayWithUnit();
 }
 } // namespace
 
@@ -42,17 +43,24 @@ void BumpTransactionModel::detachWallet()
 
 QString BumpTransactionModel::oldFee() const
 {
-    return FormatFee(m_old_fee);
+    return FormatFee(m_old_fee, m_display_unit);
 }
 
 QString BumpTransactionModel::newFee() const
 {
-    return FormatFee(m_new_fee);
+    return FormatFee(m_new_fee, m_display_unit);
 }
 
 QString BumpTransactionModel::feeIncrease() const
 {
-    return FormatFee(m_new_fee - m_old_fee);
+    return FormatFee(m_new_fee - m_old_fee, m_display_unit);
+}
+
+void BumpTransactionModel::setDisplayUnit(int unit)
+{
+    if (m_display_unit == unit) return;
+    m_display_unit = unit;
+    Q_EMIT resultChanged();
 }
 
 QString BumpTransactionModel::oldTxid() const

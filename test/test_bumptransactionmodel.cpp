@@ -227,6 +227,27 @@ private Q_SLOTS:
         QVERIFY(h.model.newTxid().isEmpty());
         QVERIFY(h.model.errorText().isEmpty());
     }
+
+    void feesFollowDisplayUnit()
+    {
+        auto wallet = MakeBumpableWallet();
+        wallet->create_bump_transaction_fn = [](const Txid&, const wallet::CCoinControl&, std::vector<bilingual_str>&,
+                                                CAmount& old_fee, CAmount& new_fee, CMutableTransaction&) {
+            old_fee = 500;
+            new_fee = 1'500;
+            return true;
+        };
+
+        BumpHarness h(std::move(wallet));
+        h.model.prepareFeeBump(TEST_TXID, 1);
+        QTRY_COMPARE(h.model.state(), BumpTransactionModel::NeedsConfirmation);
+        QVERIFY(h.model.oldFee().contains(QStringLiteral("BTC")));
+
+        h.model.setDisplayUnit(3); // SAT
+        QVERIFY(h.model.oldFee().contains(QStringLiteral("500")));
+        QVERIFY(h.model.oldFee().contains(QStringLiteral("sats")));
+        QVERIFY(h.model.feeIncrease().contains(QStringLiteral("sats")));
+    }
 };
 
 #ifdef BITCOINQML_NO_TEST_MAIN

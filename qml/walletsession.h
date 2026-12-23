@@ -112,6 +112,7 @@ public:
     bool privateKeysDisabled() const noexcept { return m_private_keys_disabled; }
     bool isMultiKey() const noexcept { return m_is_multi_key; }
     bool isExternalSignerKeyScheme() const noexcept { return m_is_external_signer_key_scheme; }
+    bool avoidReuse() const noexcept { return m_avoid_reuse; }
     bool initialIsCrypted() const noexcept { return m_initial_is_crypted; }
     bool initialIsLocked() const noexcept { return m_initial_is_locked; }
     OutputType defaultAddressType() const noexcept { return m_default_address_type; }
@@ -148,6 +149,7 @@ private:
     bool m_private_keys_disabled{false};
     bool m_is_multi_key{false};
     bool m_is_external_signer_key_scheme{false};
+    bool m_avoid_reuse{false};
     bool m_initial_is_crypted{false};
     bool m_initial_is_locked{false};
     OutputType m_default_address_type{OutputType::BECH32};

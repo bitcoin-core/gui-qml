@@ -582,12 +582,21 @@ PageStack {
                 && note.length > 0
                 && root.recipient.label.length > 0
                 && root.recipient.label !== note
-            return addressConflict || amountConflict || noteConflict
+            const messageConflict = result.hasMessage
+                && root.recipient.message.length > 0
+                && root.recipient.message !== result.uriMessage
+            const labelConflict = result.hasLabel
+                && root.recipient.paymentRequestLabel.length > 0
+                && root.recipient.paymentRequestLabel !== result.label
+            return addressConflict || amountConflict || noteConflict || messageConflict || labelConflict
         }
+
+        property var m_pendingPastedRecipient: null
 
         function clearPendingPaymentUriPaste() {
             m_pendingPastedPaymentRequest = null
             m_pendingPastedPaymentRequestText = ""
+            m_pendingPastedRecipient = null
         }
 
         function applyPastedPaymentRequest(result, text) {
@@ -607,6 +616,7 @@ PageStack {
             if (paymentUriConflicts(result, sourceField)) {
                 m_pendingPastedPaymentRequest = result
                 m_pendingPastedPaymentRequestText = text
+                m_pendingPastedRecipient = root.recipient
                 paymentUriOverwritePopup.open()
                 return
             }
@@ -740,9 +750,10 @@ PageStack {
                 onTriggered: {
                     const result = sendPage.m_pendingPastedPaymentRequest
                     const text = sendPage.m_pendingPastedPaymentRequestText
+                    const target = sendPage.m_pendingPastedRecipient
                     sendPage.clearPendingPaymentUriPaste()
                     paymentUriOverwritePopup.close()
-                    if (result) sendPage.applyPastedPaymentRequest(result, text)
+                    if (result && target === root.recipient) sendPage.applyPastedPaymentRequest(result, text)
                 }
             }
         }

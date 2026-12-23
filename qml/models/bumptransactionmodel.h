@@ -61,6 +61,7 @@ public:
     Q_INVOKABLE bool confirmFeeBump();
     Q_INVOKABLE bool confirmFeeBumpWithPassphrase(const QString& passphrase);
     Q_INVOKABLE void reset();
+    void setDisplayUnit(int unit);
     void setSecurityStateChangedFn(std::function<void()> fn);
 
 Q_SIGNALS:
@@ -88,6 +89,7 @@ private:
     Txid m_original_txid;
     QString m_new_txid;
     QString m_error;
+    int m_display_unit{0};
     bool m_needs_unlock{false};
 };
 

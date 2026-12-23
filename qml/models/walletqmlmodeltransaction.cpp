@@ -102,8 +102,11 @@ QVariantList WalletQmlModelTransaction::reviewedRecipients() const
 
 bool WalletQmlModelTransaction::isReviewedRecipient(const QString& address) const
 {
-    return std::any_of(m_reviewed_recipients.begin(), m_reviewed_recipients.end(), [&address](const auto& recipient) {
-        return recipient.address == address;
+    const CTxDestination target = DecodeDestination(address.toStdString());
+    return std::any_of(m_reviewed_recipients.begin(), m_reviewed_recipients.end(), [&](const auto& recipient) {
+        if (recipient.address == address) return true;
+        if (!IsValidDestination(target)) return false;
+        return DecodeDestination(recipient.address.toStdString()) == target;
     });
 }
 

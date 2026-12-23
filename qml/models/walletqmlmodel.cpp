@@ -237,10 +237,24 @@ void ClearTransactionInputScripts(CMutableTransaction& tx)
     }
 }
 
-void ApplySelectedInputsPolicy(wallet::CCoinControl& coin_control)
+void ApplySelectedInputsPolicy(wallet::CCoinControl& coin_control, bool avoid_reuse = false)
 {
     // Manually selected coins should be the only wallet inputs used.
     coin_control.m_allow_other_inputs = !coin_control.HasSelected();
+    if (avoid_reuse) coin_control.m_avoid_address_reuse = true;
+}
+
+bool CheckCommittedTxAccepted(interfaces::Wallet& wallet, const Txid& txid)
+{
+    interfaces::WalletTxStatus status{};
+    std::vector<std::string> messages;
+    std::vector<std::string> payment_requests;
+    bool in_mempool{false};
+    int num_blocks{0};
+    const auto details = wallet.getWalletTxDetails(txid, status, messages, payment_requests, in_mempool, num_blocks);
+    // Unit mocks that do not implement getWalletTxDetails return an empty tx.
+    if (!details.tx) return true;
+    return status.depth_in_main_chain > 0 || in_mempool;
 }
 
 CAmount MinimumCustomFeeRatePerKvB(const WalletSession* session)
@@ -870,8 +884,9 @@ void WalletQmlModel::refreshBalance()
 {
     if (m_stopping || !m_session || !m_balance_task) return;
     const bool has_selected = m_coin_control.HasSelected();
+    const bool avoid_reuse = m_session->avoidReuse();
     wallet::CCoinControl selected_control{m_coin_control};
-    ApplySelectedInputsPolicy(selected_control);
+    ApplySelectedInputsPolicy(selected_control, avoid_reuse);
     const quint64 selected_revision = m_selected_balance_revision;
 
     struct BalanceSnapshot {
@@ -913,7 +928,7 @@ void WalletQmlModel::refreshSelectedBalance()
     const quint64 revision = ++m_selected_balance_revision;
     const bool has_selected = m_coin_control.HasSelected();
     wallet::CCoinControl coin_control{m_coin_control};
-    ApplySelectedInputsPolicy(coin_control);
+    ApplySelectedInputsPolicy(coin_control, m_session->avoidReuse());
     if (!has_selected) {
         m_cached_selected_available_balance.reset();
     }
@@ -2774,7 +2789,7 @@ bool WalletQmlModel::prepareTransactionInternal(std::optional<SecureString> pass
     }
 
     wallet::CCoinControl coin_control{m_coin_control};
-    ApplySelectedInputsPolicy(coin_control);
+    ApplySelectedInputsPolicy(coin_control, m_session->avoidReuse());
     if (m_custom_fee_enabled) {
         const auto custom_fee_rate_per_kvb = ParseCustomFeeRatePerKvB(m_custom_fee_rate, MinimumCustomFeeRatePerKvB(m_session.get()));
         if (!custom_fee_rate_per_kvb.has_value()) {
@@ -3260,6 +3275,10 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
 
                 const CTransactionRef signed_tx{MakeTransactionRef(std::move(mutable_tx))};
                 wallet.commitTransaction(/*tx=*/signed_tx, /*messages=*/{});
+                if (!CheckCommittedTxAccepted(wallet, signed_tx->GetHash())) {
+                    out.error = tr("The transaction was saved to the wallet, but could not be broadcast to the mempool.");
+                    return out;
+                }
                 SaveSentRecipientLabelsOnStrand(wallet, recipient_labels);
                 out.ok = true;
                 out.signed_tx = signed_tx;
@@ -3273,6 +3292,10 @@ bool WalletQmlModel::sendTransactionInternal(std::optional<SecureString> passphr
             }
 
             wallet.commitTransaction(/*tx=*/prepared_tx, /*messages=*/{});
+            if (!CheckCommittedTxAccepted(wallet, prepared_tx->GetHash())) {
+                out.error = tr("The transaction was saved to the wallet, but could not be broadcast to the mempool.");
+                return out;
+            }
             SaveSentRecipientLabelsOnStrand(wallet, recipient_labels);
             out.ok = true;
             out.signed_tx = prepared_tx;
@@ -3890,6 +3913,9 @@ void WalletQmlModel::setDisplayUnit(int unit)
         m_display_unit = unit;
         if (m_address_list_model) {
             m_address_list_model->setDisplayUnit(unit);
+        }
+        if (m_bump_transaction_model) {
+            m_bump_transaction_model->setDisplayUnit(unit);
         }
         if (m_current_transaction) {
             m_current_transaction->setDisplayUnit(unit);

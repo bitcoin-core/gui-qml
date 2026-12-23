@@ -79,6 +79,7 @@ WalletSession::WalletSession(execution::Executor& pool,
         if (const wallet::CWallet* raw_wallet = m_wallet->wallet()) {
             LOCK(raw_wallet->cs_wallet);
             m_is_external_signer_key_scheme = raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_EXTERNAL_SIGNER);
+            m_avoid_reuse = raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_AVOID_REUSE);
             if (!m_is_external_signer_key_scheme && !raw_wallet->IsWalletFlagSet(wallet::WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
                 m_is_multi_key = WalletUsesMultiKeyDescriptor(*raw_wallet);
             }

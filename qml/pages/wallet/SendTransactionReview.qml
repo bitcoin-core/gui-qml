@@ -19,7 +19,7 @@ Page {
     property WalletQmlModel wallet: null
     readonly property WalletQmlModelTransaction transaction: wallet ? wallet.currentTransaction : null
     readonly property bool importedPsbt: wallet && wallet.currentTransactionIsImportedPsbt === true
-    readonly property bool canSend: wallet && wallet.currentTransactionCanSend
+    readonly property bool canSend: wallet && wallet.currentTransactionCanSend && wallet.keySchemeKind !== WalletQmlModel.WatchOnly
     readonly property bool canBroadcast: wallet && wallet.currentTransactionCanBroadcast
     readonly property bool showBroadcast: importedPsbt && canBroadcast
     readonly property bool showSend: !showBroadcast && canSend
@@ -408,12 +408,13 @@ Page {
         id: sweepAlert
         objectName: "sendSweepAlert"
         parent: Overlay.overlay
+        confirmOnReturn: false
         property WalletQmlModelTransaction reviewedTransaction: null
         //: Final confirmation before sending a transaction that uses all available wallet funds.
         title: qsTr("Send all available funds?")
         //: Warns that a full-wallet send cannot be undone after confirmation on the network.
         //: %1 is the prepared transaction's recipient amount with its unit, excluding the fee.
-        message: qsTr("This will send all available funds (%1) from this wallet. Once confirmed, the transaction cannot be undone.").arg(root.transaction ? root.transaction.amountAmount.displayWithUnit : "—")
+        message: qsTr("This will send all available funds (%1) from this wallet. Once confirmed, the transaction cannot be undone.").arg(root.transaction ? root.transaction.amountAmount.localizedDisplayWithUnit : "—")
         AlertAction {
             //: Dismiss the full-wallet send confirmation and keep the prepared transaction open for review.
             text: qsTr("Back to review")

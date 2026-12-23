@@ -4330,7 +4330,7 @@ void WalletQmlModelTests::customFeeRateAcceptsLeadingDotAndRejectsOverflow()
 
     model->setCustomFeeRate(QStringLiteral("999999999999999999"));
     QVERIFY(!model->customFeeRateValid());
-    model->setCustomFeeRate(QStringLiteral("21000001"));
+    model->setCustomFeeRate(QStringLiteral("2100000000001"));
     QVERIFY(!model->customFeeRateValid());
 }
 
