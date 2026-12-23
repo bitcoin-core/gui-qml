@@ -88,6 +88,7 @@ Page {
     function resetSection(sectionId) {
         const sectionStack = internal.sectionStacks[sectionId]
         if (!sectionStack || sectionStack.depth <= 1) return
+        if (sectionStack.currentItem && sectionStack.currentItem.hasUnsavedDraft === true) return
         sectionStack.pop(null, StackView.Immediate)
     }
 

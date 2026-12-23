@@ -30,6 +30,8 @@ SettingsPage {
         || draftProxyAddress !== displayAddress(proxySetting)
         || draftTorEnabled !== onionSetting.enabled
         || draftTorAddress !== displayAddress(onionSetting)
+    readonly property bool hasUnsavedDraft: proxyDraftDirty
+    property bool awaitingAtomicSave: false
     readonly property bool proxyDraftValid: !draftProxyEnabled || draftProxyValidationError.length === 0
     readonly property bool torDraftValid: !draftTorEnabled || draftTorValidationError.length === 0
     readonly property bool canSaveProxyDraft: proxyDraftDirty && proxyDraftValid && torDraftValid
@@ -93,8 +95,32 @@ SettingsPage {
     }
 
     function save() {
+        if (!root.canSaveProxyDraft) return
+        if (!root.onboardingModal && typeof root.settingsModel.commitProxyDraft === "function") {
+            if (!root.settingsModel.commitProxyDraft(
+                    root.draftProxyEnabled,
+                    root.draftProxyAddress,
+                    root.draftTorEnabled,
+                    root.draftTorAddress)) {
+                return
+            }
+            root.awaitingAtomicSave = true
+            return
+        }
         if (!root.commitProxyDraft()) return
         root.closeRequested()
+    }
+
+    Connections {
+        target: root.onboardingModal ? null : root.settingsModel
+        function onSettingsPendingChanged() {
+            if (!root.awaitingAtomicSave || root.settingsModel.settingsPending) return
+            root.awaitingAtomicSave = false
+            if (!root.settingsModel.settingsError || root.settingsModel.settingsError.length === 0) {
+                root.resetProxyDraft()
+                root.closeRequested()
+            }
+        }
     }
 
     function requestBack() {

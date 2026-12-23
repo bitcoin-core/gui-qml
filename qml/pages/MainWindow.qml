@@ -316,10 +316,19 @@ ApplicationWindow {
             appWindow.raise()
             appWindow.requestActivate()
         }
+        function onRuntimeDialogVisibleChanged() {
+            if (!nodeModel.runtimeDialogVisible) return
+            appWindow.showNormal()
+            appWindow.raise()
+            appWindow.requestActivate()
+        }
         function onRequestedShutdown() {
             appWindow.shutdownInProgress = true
             main.clear()
             main.push(shutdown)
+            appWindow.showNormal()
+            appWindow.raise()
+            appWindow.requestActivate()
         }
     }
 

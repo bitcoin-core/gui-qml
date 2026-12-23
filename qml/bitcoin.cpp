@@ -743,8 +743,10 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
     }};
     QmlShutdownCoordinator shutdown_coordinator{init_executor};
     QPointer<QQuickWindow> main_window;
+    QPointer<OptionsQmlModel> options_model_ptr;
     bool shutdown_requested{false};
     bool shutdown_finished{false};
+    bool initialization_failed{false};
     QObject::connect(&shutdown_coordinator, &QmlShutdownCoordinator::finished, &app, [&] { shutdown_finished = true; });
     // Read the file the node actually writes, so -debuglogfile=<file> and
     // -nodebuglogfile are honoured rather than assuming <datadir>/debug.log.
@@ -767,6 +769,9 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
                      &shutdown_coordinator, &QmlShutdownCoordinator::requestShutdown);
     QObject::connect(&shutdown_coordinator, &QmlShutdownCoordinator::shutdownStarted, &node_model, [&] {
         shutdown_requested = true;
+        // Stop settings persistence before disabling windows so focus loss on
+        // an edited field during quit does not commit an unconfirmed draft.
+        if (options_model_ptr) options_model_ptr->beginShutdown();
         for (auto* window : QGuiApplication::allWindows()) {
             if (auto* quick_window = qobject_cast<QQuickWindow*>(window)) quick_window->contentItem()->setEnabled(false);
         }
@@ -781,7 +786,14 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
     }
 #endif
     QObject::connect(&init_executor, &QmlInitExecutor::initializeResult, &node_model, &NodeModel::initializeResult);
+    QObject::connect(&init_executor, &QmlInitExecutor::initializeResult, &app,
+                     [&](bool success, interfaces::BlockAndHeaderTipInfo, bool, bool backend_shutdown_requested) {
+                         if (!success && !shutdown_requested && !backend_shutdown_requested) {
+                             initialization_failed = true;
+                         }
+                     });
     QObject::connect(&init_executor, &QmlInitExecutor::runawayException, &node_model, [&](const QString& message) {
+        initialization_failed = true;
         if (main_window) main_window->contentItem()->setEnabled(true);
         node_model.handleRunawayException(message);
         if (!main_window) {
@@ -885,6 +897,7 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
 #endif
 
     OptionsQmlModel options_model(node_session, preferences_store);
+    options_model_ptr = &options_model;
     shutdown_coordinator.addBeforeInterruptParticipant(&options_model, &OptionsQmlModel::shutdownFinished,
                                         [&] { options_model.beginShutdown(); });
 #ifdef ENABLE_WALLET
@@ -961,8 +974,8 @@ int BitcoinQmlApplication::run(int argc, char* argv[])
     }
     QObject::connect(&quit_handler, &QmlQuitHandler::quitRequested,
                      &node_model, &NodeModel::requestShutdown);
-    const auto exit_main_event_loop = [] {
-        QCoreApplication::exit(0);
+    const auto exit_main_event_loop = [&initialization_failed] {
+        QCoreApplication::exit(initialization_failed ? EXIT_FAILURE : EXIT_SUCCESS);
     };
     QObject::connect(&shutdown_coordinator, &QmlShutdownCoordinator::finished,
                      qGuiApp, exit_main_event_loop, Qt::QueuedConnection);

@@ -209,7 +209,7 @@ int64_t PruneGBToMiB(int gb)
 
 bool PruneEnabled(const common::SettingsValue& setting)
 {
-    return SettingTo<int64_t>(setting).value_or(0) > 1;
+    return SettingTo<int64_t>(setting).value_or(0) >= 1;
 }
 
 int PruneSizeGBFromSetting(const common::SettingsValue& setting)
@@ -218,10 +218,23 @@ int PruneSizeGBFromSetting(const common::SettingsValue& setting)
     return value > 1 ? PruneMiBToGB(value) : DEFAULT_PRUNE_TARGET_GB;
 }
 
+int64_t PruneTargetMiBFromSetting(const common::SettingsValue& setting)
+{
+    const int64_t value = SettingTo<int64_t>(setting).value_or(0);
+    return value >= 1 ? value : 0;
+}
+
 common::SettingsValue PruneSetting(bool enabled, int prune_size_gb)
 {
     return enabled ? common::SettingsValue{PruneGBToMiB(prune_size_gb < 1 ? 1 : prune_size_gb)}
                    : common::SettingsValue{0};
+}
+
+common::SettingsValue PruneSettingMiB(bool enabled, int prune_size_gb, int64_t prune_target_mib)
+{
+    if (!enabled) return common::SettingsValue{0};
+    if (prune_target_mib >= 1) return common::SettingsValue{prune_target_mib};
+    return PruneSetting(true, prune_size_gb);
 }
 
 QString DefaultProxyAddress()
@@ -279,10 +292,14 @@ Values LoadPersistentValues(interfaces::Node& node)
     values.server = SettingToBool(node.getPersistentSetting("server")).value_or(false);
 
     const common::SettingsValue prune_setting = node.getPersistentSetting("prune");
+    const common::SettingsValue prune_prev = node.getPersistentSetting("prune-prev");
     values.prune = PruneEnabled(prune_setting);
     values.prune_size_gb = values.prune
         ? PruneSizeGBFromSetting(prune_setting)
-        : PruneSizeGBFromSetting(node.getPersistentSetting("prune-prev"));
+        : PruneSizeGBFromSetting(prune_prev);
+    values.prune_target_mib = values.prune
+        ? PruneTargetMiBFromSetting(prune_setting)
+        : PruneTargetMiBFromSetting(prune_prev);
 
     const QString proxy_setting = ProxyAddressFromSetting(node.getPersistentSetting("proxy"));
     values.proxy_enabled = !proxy_setting.isEmpty();
@@ -307,10 +324,14 @@ Values LoadEffectiveValues(ArgsManager& args)
     values.server = SettingToBool(args.GetSetting("-server")).value_or(false);
 
     const common::SettingsValue prune_setting = args.GetSetting("-prune");
+    const common::SettingsValue prune_prev = args.GetPersistentSetting("prune-prev");
     values.prune = PruneEnabled(prune_setting);
     values.prune_size_gb = values.prune
         ? PruneSizeGBFromSetting(prune_setting)
-        : PruneSizeGBFromSetting(args.GetPersistentSetting("prune-prev"));
+        : PruneSizeGBFromSetting(prune_prev);
+    values.prune_target_mib = values.prune
+        ? PruneTargetMiBFromSetting(prune_setting)
+        : PruneTargetMiBFromSetting(prune_prev);
 
     const QString proxy_setting = ProxyAddressFromSetting(args.GetSetting("-proxy"));
     values.proxy_enabled = !proxy_setting.isEmpty();
@@ -358,6 +379,7 @@ Values LoadDisplayValues(interfaces::Node& node, ArgsManager& args)
     if (HasEffectiveSetting(args, QStringLiteral("prune"))) {
         values.prune = effective_values.prune;
         values.prune_size_gb = effective_values.prune_size_gb;
+        values.prune_target_mib = effective_values.prune_target_mib;
     }
     if (HasEffectiveSetting(args, QStringLiteral("proxy"))) {
         values.proxy_enabled = effective_values.proxy_enabled;
@@ -375,6 +397,7 @@ bool ValuesEqual(const Values& left, const Values& right)
 {
     return left.prune == right.prune &&
            left.prune_size_gb == right.prune_size_gb &&
+           left.prune_target_mib == right.prune_target_mib &&
            left.listen == right.listen &&
            left.natpmp == right.natpmp &&
            left.server == right.server &&
@@ -573,22 +596,10 @@ bool CanEditCoreSetting(ArgsManager& args, const QString& name)
 
 common::SettingsValue GuiOverrideValue(ArgsManager& args, const QString& name, const common::SettingsValue& value)
 {
-    const common::SettingsValue forced_value = ForcedParameterInteractionValue(args, name);
-    if (!forced_value.isNull()) {
-        return CoreSettingValuesEqual(name, value, forced_value) ? common::SettingsValue{} : value;
-    }
-
-    const common::SettingsValue config_value = ConfigCoreSettingValue(args, name);
-    const common::SettingsValue default_value = DefaultCoreSettingValue(name);
-
-    if (!config_value.isNull()) {
-        if (CoreSettingValuesEqual(name, value, config_value)) {
-            return {};
-        }
-    } else if (CoreSettingValuesEqual(name, value, default_value)) {
-        return {};
-    }
-
+    // A user command is an explicit override even when it equals a default,
+    // config value, or startup parameter interaction.
+    Q_UNUSED(args);
+    Q_UNUSED(name);
     return value;
 }
 
@@ -627,16 +638,16 @@ bool WriteCoreSettingOverride(ArgsManager& args, const QString& name, const comm
     return true;
 }
 
-bool WritePruneSetting(ArgsManager& args, bool enabled, int prune_size_gb)
+bool WritePruneSetting(ArgsManager& args, bool enabled, int prune_size_gb, int64_t prune_target_mib)
 {
     const QString key{QStringLiteral("prune")};
     if (!CanEditCoreSetting(args, key)) return false;
 
     if (enabled) {
-        if (!WriteCoreSettingOverride(args, key, PruneSetting(true, prune_size_gb))) return false;
+        if (!WriteCoreSettingOverride(args, key, PruneSettingMiB(true, prune_size_gb, prune_target_mib))) return false;
         SetRwSetting(args, QStringLiteral("prune-prev"), {});
     } else {
-        SetRwSetting(args, QStringLiteral("prune-prev"), PruneSetting(true, prune_size_gb));
+        SetRwSetting(args, QStringLiteral("prune-prev"), PruneSettingMiB(true, prune_size_gb, prune_target_mib));
         if (!WriteCoreSettingOverride(args, key, PruneSetting(false, prune_size_gb))) return false;
     }
     return true;
@@ -684,7 +695,7 @@ common::SettingsValue Session::settingValue(const QString& name) const
     if (name == QStringLiteral("listen")) return m_values.listen;
     if (name == QStringLiteral("natpmp")) return m_values.natpmp;
     if (name == QStringLiteral("server")) return m_values.server;
-    if (name == QStringLiteral("prune")) return PruneSetting(m_values.prune, m_values.prune_size_gb);
+    if (name == QStringLiteral("prune")) return PruneSettingMiB(m_values.prune, m_values.prune_size_gb, m_values.prune_target_mib);
     if (name == QStringLiteral("proxy")) return ProxySetting(m_values.proxy_enabled, m_values.proxy_address);
     if (name == QStringLiteral("onion")) return ProxySetting(m_values.tor_enabled, m_values.tor_address);
     return {};
@@ -761,6 +772,7 @@ Change Session::changePruneSizeGB(int prune_size_gb)
     if (!canEdit(QStringLiteral("prune")) || prune_size_gb < 1 || prune_size_gb == m_values.prune_size_gb) return finishChange(std::move(change), false);
     markTouched(QStringLiteral("prune"));
     m_values.prune_size_gb = prune_size_gb;
+    m_values.prune_target_mib = PruneGBToMiB(prune_size_gb);
     return finishChange(std::move(change), true);
 }
 
@@ -820,6 +832,7 @@ Change Session::changePruneRecommendation(bool prune, int prune_size_gb, bool ma
     m_values.prune = prune;
     if (prune) {
         m_values.prune_size_gb = prune_size_gb;
+        m_values.prune_target_mib = PruneGBToMiB(prune_size_gb);
     }
     if (mark_touched) {
         m_touched_settings.insert(QStringLiteral("prune"));
@@ -845,6 +858,7 @@ Change Session::applyPreviewValuesPreservingTouched(const Values& values, const 
     if (!m_touched_settings.contains(QStringLiteral("prune"))) {
         m_values.prune = values.prune;
         m_values.prune_size_gb = values.prune_size_gb;
+        m_values.prune_target_mib = values.prune_target_mib;
     }
     if (!m_touched_settings.contains(QStringLiteral("proxy"))) {
         m_values.proxy_enabled = values.proxy_enabled;
@@ -980,7 +994,7 @@ bool Session::writeToArgs(ArgsManager& args, const QString& name) const
         return WriteProxySetting(args, QStringLiteral("onion"), m_values.tor_enabled, m_values.tor_address);
     }
     if (name == QStringLiteral("prune")) {
-        return WritePruneSetting(args, m_values.prune, m_values.prune_size_gb);
+        return WritePruneSetting(args, m_values.prune, m_values.prune_size_gb, m_values.prune_target_mib);
     }
     return WriteCoreSettingOverride(args, name, settingValue(name));
 }
@@ -1021,10 +1035,10 @@ bool Session::writeToNode(interfaces::Node& node, ArgsManager& args, const QStri
 
     if (name == QStringLiteral("prune")) {
         if (m_values.prune) {
-            UpdateRwSetting(node, name, GuiOverrideValue(args, name, PruneSetting(true, m_values.prune_size_gb)));
+            UpdateRwSetting(node, name, GuiOverrideValue(args, name, PruneSettingMiB(true, m_values.prune_size_gb, m_values.prune_target_mib)));
             UpdateRwSetting(node, QStringLiteral("prune-prev"), common::SettingsValue{});
         } else {
-            UpdateRwSetting(node, QStringLiteral("prune-prev"), PruneSetting(true, m_values.prune_size_gb));
+            UpdateRwSetting(node, QStringLiteral("prune-prev"), PruneSettingMiB(true, m_values.prune_size_gb, m_values.prune_target_mib));
             UpdateRwSetting(node, name, GuiOverrideValue(args, name, PruneSetting(false, m_values.prune_size_gb)));
         }
         return true;

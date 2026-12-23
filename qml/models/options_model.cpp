@@ -348,7 +348,8 @@ bool OptionsQmlModel::storageSettingsDirty() const
 {
     const QmlCoreSettings::Values& values = m_core_settings.values();
     if (values.prune != m_initial_core_values.prune) return true;
-    return values.prune && values.prune_size_gb != m_initial_core_values.prune_size_gb;
+    return values.prune && (values.prune_size_gb != m_initial_core_values.prune_size_gb ||
+                            values.prune_target_mib != m_initial_core_values.prune_target_mib);
 }
 
 bool OptionsQmlModel::developerSettingsDirty() const
@@ -565,6 +566,40 @@ bool OptionsQmlModel::commitTorLocation(const QString& location)
 {
     const QmlCoreSettings::Change change = m_core_settings.changeTorLocation(location);
     return change.accepted;
+}
+
+bool OptionsQmlModel::commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                       bool tor_enabled, const QString& tor_address)
+{
+    if (!m_ready || m_stopping || m_validation_pending) return false;
+    const QString trimmed_proxy = proxy_address.trimmed();
+    const QString trimmed_tor = tor_address.trimmed();
+    if (proxy_enabled && !QmlCoreSettings::ProxyValidationError(trimmed_proxy).isEmpty()) return false;
+    if (tor_enabled && !QmlCoreSettings::ProxyValidationError(trimmed_tor).isEmpty()) return false;
+
+    const bool can_edit_proxy = canEditCoreSetting(QStringLiteral("proxy"));
+    const bool can_edit_tor = canEditCoreSetting(QStringLiteral("onion"));
+    if (!can_edit_proxy && !can_edit_tor) return false;
+
+    QStringList keys;
+    if (can_edit_proxy) keys << QStringLiteral("proxy") << QStringLiteral("proxy-prev");
+    if (can_edit_tor) keys << QStringLiteral("onion") << QStringLiteral("onion-prev");
+
+    runCommand([can_edit_proxy, can_edit_tor, proxy_enabled, trimmed_proxy, tor_enabled, trimmed_tor, keys](
+                   interfaces::Node&, ArgsManager& args, QSettings&) {
+        QString error;
+        QmlCoreSettings::PersistSettings(args, keys, [&] {
+            if (can_edit_proxy && !QmlCoreSettings::WriteProxySetting(args, QStringLiteral("proxy"), proxy_enabled, trimmed_proxy)) {
+                return false;
+            }
+            if (can_edit_tor && !QmlCoreSettings::WriteProxySetting(args, QStringLiteral("onion"), tor_enabled, trimmed_tor)) {
+                return false;
+            }
+            return true;
+        }, &error);
+        return error;
+    });
+    return true;
 }
 
 QString OptionsQmlModel::defaultProxyAddress() const
