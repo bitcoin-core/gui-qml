@@ -134,6 +134,8 @@ public:
     Q_INVOKABLE QString validateProxyLocation(const QString& location) const;
     Q_INVOKABLE bool commitProxyLocation(const QString& location);
     Q_INVOKABLE bool commitTorLocation(const QString& location);
+    Q_INVOKABLE bool commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                      bool tor_enabled, const QString& tor_address);
     Q_INVOKABLE QString defaultProxyAddress() const;
 
     bool applyToArgs(ArgsManager& args, QString* error = nullptr) const;
@@ -152,6 +154,7 @@ Q_SIGNALS:
     void proxyAddressChanged(QString address);
     void torEnabledChanged(bool enabled);
     void torAddressChanged(QString address);
+    void proxyDraftSaved(bool ok);
     void coreSettingStatusesChanged();
     void previewErrorChanged();
     void validationPendingChanged();

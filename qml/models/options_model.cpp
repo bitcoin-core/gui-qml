@@ -302,7 +302,8 @@ void OptionsQmlModel::applySnapshot(Snapshot snapshot)
     if (initial) Q_EMIT settingsReadyChanged();
 }
 
-void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command)
+void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command,
+                                 std::function<void(bool)> on_finished)
 {
     if (m_stopping) return;
     if (m_pending_commands++ == 0) setError({});
@@ -310,7 +311,7 @@ void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsMa
     setPending(true);
     const bool posted = m_session.postWithPreferences(m_preferences,
         [alive = m_alive, args = &m_args,
-         command = std::move(command), revision](interfaces::Node& node, QSettings& settings) {
+         command = std::move(command), on_finished = std::move(on_finished), revision](interfaces::Node& node, QSettings& settings) mutable {
             std::optional<std::pair<Snapshot, QString>> result;
             std::exception_ptr failure;
             try {
@@ -319,9 +320,10 @@ void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsMa
             } catch (...) {
                 failure = std::current_exception();
             }
-            guithread::PostToGui([alive, revision, result = std::move(result), failure]() mutable {
+            guithread::PostToGui([alive, revision, result = std::move(result), failure, on_finished = std::move(on_finished)]() mutable {
                 auto* self = alive->load(std::memory_order_acquire);
                 if (!self) return;
+                bool ok{false};
                 if (failure) {
                     try { std::rethrow_exception(failure); }
                     catch (const std::exception& error) { self->setError(QString::fromUtf8(error.what())); }
@@ -329,8 +331,10 @@ void OptionsQmlModel::runCommand(std::function<QString(interfaces::Node&, ArgsMa
                 } else if (result) {
                     if (revision == self->m_command_revision) self->applySnapshot(std::move(result->first));
                     if (!result->second.isEmpty()) self->setError(result->second);
+                    else ok = true;
                 }
                 if (--self->m_pending_commands == 0) self->setPending(false);
+                if (on_finished) on_finished(ok);
             });
         });
     if (!posted) {
@@ -598,6 +602,8 @@ bool OptionsQmlModel::commitProxyDraft(bool proxy_enabled, const QString& proxy_
             return true;
         }, &error);
         return error;
+    }, [this](bool ok) {
+        Q_EMIT proxyDraftSaved(ok);
     });
     return true;
 }

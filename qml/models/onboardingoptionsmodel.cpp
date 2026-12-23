@@ -292,6 +292,34 @@ bool OnboardingOptionsModel::commitTorLocation(const QString& location)
     return change.accepted;
 }
 
+bool OnboardingOptionsModel::commitProxyDraft(bool proxy_enabled, const QString& proxy_address,
+                                              bool tor_enabled, const QString& tor_address)
+{
+    const QString trimmed_proxy = proxy_address.trimmed();
+    const QString trimmed_tor = tor_address.trimmed();
+    if (proxy_enabled && !m_core_settings.validateProxyLocation(trimmed_proxy).isEmpty()) return false;
+    if (tor_enabled && !m_core_settings.validateProxyLocation(trimmed_tor).isEmpty()) return false;
+
+    const bool can_edit_proxy = m_core_settings.canEdit(QStringLiteral("proxy"));
+    const bool can_edit_tor = m_core_settings.canEdit(QStringLiteral("onion"));
+    if (!can_edit_proxy && !can_edit_tor) return false;
+
+    if (can_edit_proxy) {
+        if (m_core_settings.validateProxyLocation(trimmed_proxy).isEmpty() && trimmed_proxy != proxyAddress()) {
+            if (!commitProxyLocation(trimmed_proxy)) return false;
+        }
+        setProxyEnabled(proxy_enabled);
+    }
+    if (can_edit_tor) {
+        if (m_core_settings.validateProxyLocation(trimmed_tor).isEmpty() && trimmed_tor != torAddress()) {
+            if (!commitTorLocation(trimmed_tor)) return false;
+        }
+        setTorEnabled(tor_enabled);
+    }
+    Q_EMIT proxyDraftSaved(true);
+    return true;
+}
+
 QString OnboardingOptionsModel::defaultProxyAddress() const
 {
     return m_core_settings.defaultProxyAddress();

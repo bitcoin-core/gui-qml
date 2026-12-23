@@ -31,7 +31,6 @@ SettingsPage {
         || draftTorEnabled !== onionSetting.enabled
         || draftTorAddress !== displayAddress(onionSetting)
     readonly property bool hasUnsavedDraft: proxyDraftDirty
-    property bool awaitingAtomicSave: false
     readonly property bool proxyDraftValid: !draftProxyEnabled || draftProxyValidationError.length === 0
     readonly property bool torDraftValid: !draftTorEnabled || draftTorValidationError.length === 0
     readonly property bool canSaveProxyDraft: proxyDraftDirty && proxyDraftValid && torDraftValid
@@ -65,61 +64,21 @@ SettingsPage {
         root.draftTorValidationError = root.validateAddress(root.onionSetting, address)
     }
 
-    function commitProxyDraftEntry(setting, enabled, address, validationError) {
-        const trimmedAddress = address.trim()
-        if (!setting.canEdit) return true
-        if (validationError.length === 0 && trimmedAddress !== setting.address) {
-            if (!setting.commitAddress(trimmedAddress)) return false
-        }
-        if (setting.enabled !== enabled) {
-            setting.enabled = enabled
-            if (setting.enabled !== enabled) return false
-        }
-        return true
-    }
-
-    function commitProxyDraft() {
-        if (!root.canSaveProxyDraft) return false
-        if (!root.commitProxyDraftEntry(
-                root.proxySetting,
-                root.draftProxyEnabled,
-                root.draftProxyAddress,
-                root.draftProxyValidationError)) return false
-        if (!root.commitProxyDraftEntry(
-                root.onionSetting,
-                root.draftTorEnabled,
-                root.draftTorAddress,
-                root.draftTorValidationError)) return false
-        root.resetProxyDraft()
-        return true
-    }
-
     function save() {
         if (!root.canSaveProxyDraft) return
-        if (!root.onboardingModal && typeof root.settingsModel.commitProxyDraft === "function") {
-            if (!root.settingsModel.commitProxyDraft(
-                    root.draftProxyEnabled,
-                    root.draftProxyAddress,
-                    root.draftTorEnabled,
-                    root.draftTorAddress)) {
-                return
-            }
-            root.awaitingAtomicSave = true
-            return
-        }
-        if (!root.commitProxyDraft()) return
-        root.closeRequested()
+        root.settingsModel.commitProxyDraft(
+            root.draftProxyEnabled,
+            root.draftProxyAddress,
+            root.draftTorEnabled,
+            root.draftTorAddress)
     }
 
     Connections {
-        target: root.onboardingModal ? null : root.settingsModel
-        function onSettingsPendingChanged() {
-            if (!root.awaitingAtomicSave || root.settingsModel.settingsPending) return
-            root.awaitingAtomicSave = false
-            if (!root.settingsModel.settingsError || root.settingsModel.settingsError.length === 0) {
-                root.resetProxyDraft()
-                root.closeRequested()
-            }
+        target: root.settingsModel
+        function onProxyDraftSaved(ok) {
+            if (!ok) return
+            root.resetProxyDraft()
+            root.closeRequested()
         }
     }
 

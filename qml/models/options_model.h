@@ -218,6 +218,7 @@ Q_SIGNALS:
     void proxyAddressChanged(QString address);
     void torEnabledChanged(bool enabled);
     void torAddressChanged(QString address);
+    void proxyDraftSaved(bool ok);
     void externalSignerPathChanged(QString path);
     void proxySettingsDirtyChanged();
     void walletSettingsDirtyChanged();
@@ -255,7 +256,8 @@ private:
     struct Snapshot;
     static Snapshot readSnapshot(interfaces::Node& node, ArgsManager& args, QSettings& settings);
     void applySnapshot(Snapshot snapshot);
-    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command);
+    void runCommand(std::function<QString(interfaces::Node&, ArgsManager&, QSettings&)> command,
+                    std::function<void(bool)> on_finished = {});
     void setPending(bool pending);
     void setError(const QString& error);
     void persistGuiSetting(const QString& key, const QVariant& value);
