@@ -1431,7 +1431,7 @@ QString WalletQmlModel::defaultReceiveAddressType() const
         return m_saved_receive_address_type;
     }
     if (m_session && m_session->configuredAddressType().has_value()) {
-        const QString configured_id = OutputTypeId(*m_session->configuredAddressType());
+        QString configured_id = OutputTypeId(*m_session->configuredAddressType());
         if (supports(configured_id)) {
             return configured_id;
         }
