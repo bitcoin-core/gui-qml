@@ -13,6 +13,7 @@
 #include <qml/quithandler.h>
 #include <qml/shutdowncoordinator.h>
 
+#include <common/args.h>
 #include <interfaces/handler.h>
 #include <interfaces/node.h>
 #include <chainparams.h>
@@ -34,8 +35,10 @@
 
 #include <QVariantMap>
 #include <QEventLoop>
+#include <QFile>
 #include <QScopeGuard>
 #include <QSemaphore>
+#include <QTemporaryDir>
 #include <QTimer>
 
 namespace {
@@ -184,6 +187,7 @@ private Q_SLOTS:
     void nodeInformationRowsAvoidChainmanBeforeInitialization();
     void nodeInformationRowsExposeDiagnostics();
     void nodeInformationRowsReadCachedStateWhileStatusRefreshIsBlocked();
+    void nodeInformationRowsSurviveInvalidDataDir();
     void initEmitsRequestedInitialize();
     void initGuardBlocksSecondEmission();
     void shutdownPollingOnlyRequestsLifecycleControl();
@@ -2441,6 +2445,48 @@ void NodeModelTests::nodeInformationRowsReadCachedStateWhileStatusRefreshIsBlock
     QCOMPARE(queries.load(), 2);
 
     release.release();
+}
+
+void NodeModelTests::nodeInformationRowsSurviveInvalidDataDir()
+{
+    QTemporaryDir temp_dir;
+    QVERIFY(temp_dir.isValid());
+    const QString regtest_blocker = temp_dir.filePath(QStringLiteral("regtest"));
+    {
+        QFile file{regtest_blocker};
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+
+    const std::string previous_datadir = gArgs.GetArg("-datadir", "");
+    const auto restore_datadir = qScopeGuard([&] {
+        if (previous_datadir.empty()) {
+            gArgs.ClearArgs();
+        } else {
+            gArgs.ForceSetArg("-datadir", previous_datadir);
+        }
+        gArgs.ClearPathCache();
+    });
+
+    MockNode node;
+    MempoolState mempool;
+    ConfigureNodeModelDefaults(node);
+    ConfigureMempoolGetters(node, mempool);
+
+    TestNodeSession ts{node};
+    NodeModel model{ts.session, false};
+    const auto drain = qScopeGuard([&] { DrainNodeModel(model); });
+    model.initializeResult(true, {}, false, false);
+
+    // Valid datadir with a regular file at <datadir>/regtest makes
+    // GetBlocksDirPath() throw fs::filesystem_error in fs::create_directories().
+    gArgs.ForceSetArg("-datadir", temp_dir.path().toStdString());
+    gArgs.ClearPathCache();
+    QCOMPARE(InformationValue(model, QStringLiteral("Blocks dir")), QStringLiteral("Unknown"));
+
+    // A regular file as -datadir makes GetDataDirNet() return an empty path.
+    gArgs.ForceSetArg("-datadir", regtest_blocker.toStdString());
+    gArgs.ClearPathCache();
+    QCOMPARE(InformationValue(model, QStringLiteral("Datadir")), QStringLiteral("Unknown"));
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

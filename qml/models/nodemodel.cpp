@@ -910,11 +910,20 @@ QVariantList NodeModel::nodeInformationRows()
     const int64_t last_block_time{m_node_ready ? std::max<int64_t>(m_block_tip_time, m_cached_last_block_time) : 0};
     const QString warning_text{m_warning_list.empty() ? tr("None") : m_warning_list.join(QStringLiteral("\n"))};
 
+    const auto format_dir = [](const auto& getter) {
+        try {
+            const fs::path dir{getter()};
+            return dir.empty() ? tr("Unknown") : QString::fromStdString(fs::PathToString(dir));
+        } catch (const fs::filesystem_error&) {
+            return tr("Unknown");
+        }
+    };
+
     QVariantList rows;
     rows.push_back(InformationRow(tr("Client version"), fullClientVersion(), /*mono=*/true));
     rows.push_back(InformationRow(tr("User agent"), QString::fromStdString(strSubVersion), /*mono=*/true));
-    rows.push_back(InformationRow(tr("Datadir"), QString::fromStdString(fs::PathToString(gArgs.GetDataDirNet())), /*mono=*/true));
-    rows.push_back(InformationRow(tr("Blocks dir"), QString::fromStdString(fs::PathToString(gArgs.GetBlocksDirPath())), /*mono=*/true));
+    rows.push_back(InformationRow(tr("Datadir"), format_dir([] { return gArgs.GetDataDirNet(); }), /*mono=*/true));
+    rows.push_back(InformationRow(tr("Blocks dir"), format_dir([] { return gArgs.GetBlocksDirPath(); }), /*mono=*/true));
     rows.push_back(InformationRow(tr("Startup time"), QDateTime::currentDateTime().addSecs(-TicksSeconds(GetUptime())).toString()));
     rows.push_back(InformationRow(tr("Network"), QString::fromStdString(Params().GetChainTypeString())));
     rows.push_back(InformationRow(tr("Block height"), QString::number(block_height)));

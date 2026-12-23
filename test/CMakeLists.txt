@@ -112,6 +112,7 @@ target_link_libraries(bitcoinqml_unit_tests
 )
 
 add_test(NAME bitcoinqml_unit_tests COMMAND bitcoinqml_unit_tests -platform minimal)
+set_tests_properties(bitcoinqml_unit_tests PROPERTIES TIMEOUT 300)
 
 add_test(NAME bitcoinqml_fatal_exception_tests
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/functional/qml_test_fatal_exceptions.py
@@ -177,6 +178,7 @@ target_include_directories(bitcoinqml_qmltests
 )
 
 add_test(NAME bitcoinqml_qmltests COMMAND bitcoinqml_qmltests -platform minimal)
+set_tests_properties(bitcoinqml_qmltests PROPERTIES TIMEOUT 300)
 
 set(gui_test_environment "QT_QPA_PLATFORM=minimal;QT_QUICK_BACKEND=software;QML_DISABLE_DISK_CACHE=1")
 set_tests_properties(bitcoinqml_unit_tests bitcoinqml_bootstrap_tests bitcoinqml_fatal_exception_tests
