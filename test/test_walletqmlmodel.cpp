@@ -947,6 +947,10 @@ private Q_SLOTS:
     void persistedReceiveReservationsKeepExactWalletIdentity();
     void receiveStartsFromConfiguredAddressType_data();
     void receiveStartsFromConfiguredAddressType();
+    void importPsbtFromFile_rejectsStructurallyInvalidOutputAmounts();
+    void importPsbtFromFile_blocksUnauthenticatedLegacyWitnessUtxoFee();
+    void importPsbtFromFile_acceptsAllWalletOwnedOutputs();
+    void customFeeRateAcceptsLeadingDotAndRejectsOverflow();
     void bumpTransactionOnLockedWalletRequiresPassword();
     void bumpTransactionWithPassphraseUnlocksCommitsAndRelocks();
     void bumpTransactionWithWrongPassphraseDoesNotSign();
@@ -3171,6 +3175,7 @@ void WalletQmlModelTests::saveCurrentTransactionAsPsbt_savesUnsignedPreparedTran
 
     const auto decoded{DecodeRawPSBT(std::span<const std::byte>{raw.data(), raw.size()})};
     QVERIFY(decoded.has_value());
+    QCOMPARE(decoded->GetVersion(), 0U);
     const auto decoded_tx{decoded->GetUnsignedTx()};
     QVERIFY(decoded_tx.has_value());
     QCOMPARE(decoded_tx->vin.size(), size_t{1});
@@ -3206,7 +3211,7 @@ void WalletQmlModelTests::importPsbtFromFile_opensOwnedUnsignedPsbtWithoutSignin
     mtx.vin.emplace_back(owned_outpoint);
     mtx.vout.emplace_back(1'500, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString())));
     PartiallySignedTransaction psbt{mtx, /*version=*/2};
-    psbt.inputs[0].witness_utxo = CTxOut{2'000, CScript{}};
+    psbt.inputs[0].witness_utxo = CTxOut{2'000, CScript{} << OP_0 << std::vector<unsigned char>(20, 1)};
 
     QTemporaryDir temp_dir;
     QVERIFY(temp_dir.isValid());
@@ -3259,7 +3264,7 @@ void WalletQmlModelTests::importPsbtFromFile_opensForeignUnsignedPsbtForReviewOn
     mtx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
     mtx.vout.emplace_back(1'500, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString())));
     PartiallySignedTransaction psbt{mtx, /*version=*/2};
-    psbt.inputs[0].witness_utxo = CTxOut{2'000, CScript{}};
+    psbt.inputs[0].witness_utxo = CTxOut{2'000, CScript{} << OP_0 << std::vector<unsigned char>(20, 1)};
 
     QTemporaryDir temp_dir;
     QVERIFY(temp_dir.isValid());
@@ -4230,6 +4235,103 @@ void WalletQmlModelTests::receiveStartsFromConfiguredAddressType()
     QCOMPARE(model->defaultReceiveAddressType(), expected);
     QVERIFY(EnsureReceivingAddressAndWait(*model));
     QCOMPARE(write_calls, 0);
+}
+
+void WalletQmlModelTests::importPsbtFromFile_rejectsStructurallyInvalidOutputAmounts()
+{
+    auto [wallet, model] = MakePasswordWalletModel();
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(MAX_MONEY + 1, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString())));
+    PartiallySignedTransaction psbt{tx, /*version=*/0};
+    psbt.inputs[0].witness_utxo = CTxOut{MAX_MONEY, CScript{} << OP_0 << std::vector<unsigned char>(20, 1)};
+
+    QTemporaryDir temp_dir;
+    QVERIFY(temp_dir.isValid());
+    const QString path{temp_dir.filePath(QStringLiteral("invalid_amount.psbt"))};
+    QCOMPARE(PsbtQmlModel::SavePsbtToFile(psbt, path), QString{});
+
+    QCOMPARE(ImportPsbtFromFileAndWait(*model, path), WalletQmlModel::PsbtImportResult::PsbtUnsupported);
+    QVERIFY(!model->importedPsbt()->error().isEmpty());
+}
+
+void WalletQmlModelTests::importPsbtFromFile_blocksUnauthenticatedLegacyWitnessUtxoFee()
+{
+    auto [wallet, model] = MakePasswordWalletModel();
+
+    // Legacy P2PKH witness_utxo without non_witness_utxo cannot authenticate fee (#1063).
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(1'500, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString())));
+    PartiallySignedTransaction psbt{tx, /*version=*/0};
+    psbt.inputs[0].witness_utxo = CTxOut{2'000, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString()))};
+    psbt.inputs[0].final_script_sig = CScript{} << std::vector<unsigned char>{};
+
+    QTemporaryDir temp_dir;
+    QVERIFY(temp_dir.isValid());
+    const QString path{temp_dir.filePath(QStringLiteral("legacy_unauth.psbt"))};
+    QCOMPARE(PsbtQmlModel::SavePsbtToFile(psbt, path), QString{});
+
+    QCOMPARE(ImportPsbtFromFileAndWait(*model, path), WalletQmlModel::PsbtImportResult::WalletCannotSign);
+    QVERIFY(!model->currentTransactionCanBroadcast());
+    QVERIFY(!model->currentTransactionCanSend());
+    QVERIFY(model->currentTransactionReviewMessage().contains(QStringLiteral("fee is missing or invalid")));
+}
+
+void WalletQmlModelTests::importPsbtFromFile_acceptsAllWalletOwnedOutputs()
+{
+    auto [wallet, model] = MakePasswordWalletModel(nullptr, [](FakePasswordWallet& w) {
+        w.txin_is_mine_fn = [](const CTxIn&) { return true; };
+        w.txout_is_mine_fn = [](const CTxOut&) { return true; };
+        w.fill_psbt_fn = [](const common::PSBTFillOptions&, size_t* n_signed, PartiallySignedTransaction&, bool& complete) {
+            if (n_signed) *n_signed = 1;
+            complete = false;
+            return std::nullopt;
+        };
+    });
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(1'500, GetScriptForDestination(DecodeDestination(VALID_MAINNET_ADDRESS.toStdString())));
+    PartiallySignedTransaction psbt{tx, /*version=*/0};
+    psbt.inputs[0].witness_utxo = CTxOut{2'000, CScript{} << OP_0 << std::vector<unsigned char>(20, 1)};
+
+    QTemporaryDir temp_dir;
+    QVERIFY(temp_dir.isValid());
+    const QString path{temp_dir.filePath(QStringLiteral("self_send.psbt"))};
+    QCOMPARE(PsbtQmlModel::SavePsbtToFile(psbt, path), QString{});
+
+    QCOMPARE(ImportPsbtFromFileAndWait(*model, path), WalletQmlModel::PsbtImportResult::WalletCanSign);
+    QVERIFY(model->currentTransactionCanSend());
+    QCOMPARE(model->sendRecipientList()->rowCount(), 1);
+    QCOMPARE(model->sendRecipientList()->currentRecipient()->cAmount(), CAmount{1'500});
+}
+
+void WalletQmlModelTests::customFeeRateAcceptsLeadingDotAndRejectsOverflow()
+{
+    auto [wallet, model] = MakePasswordWalletModel();
+    model->setCustomFeeEnabled(true);
+
+    // #1130: leading dot keeps ".5" valid (0.5 sat/vB = 500 sat/kvB >= min relay fee when relay fee <= 500,
+    // and ".5" vs "1.5" must both parse without dropping the decimal point).
+    model->setCustomFeeRate(QStringLiteral("1.5"));
+    QVERIFY(model->customFeeRateValid());
+    QCOMPARE(model->customFeeRate(), QStringLiteral("1.5"));
+
+    model->setCustomFeeRate(QStringLiteral(".5"));
+    QCOMPARE(model->customFeeRate(), QStringLiteral(".5"));
+    // Minimum relay fee is 0.1 sat/vB (100 sat/kvB), so ".5" (0.5 sat/vB) is valid,
+    // ".05" (0.05 sat/vB) is below minimum, and overflowing values are rejected without UB (#997, #1130).
+    QVERIFY(model->customFeeRateValid());
+
+    model->setCustomFeeRate(QStringLiteral(".05"));
+    QVERIFY(!model->customFeeRateValid());
+
+    model->setCustomFeeRate(QStringLiteral("999999999999999999"));
+    QVERIFY(!model->customFeeRateValid());
+    model->setCustomFeeRate(QStringLiteral("21000001"));
+    QVERIFY(!model->customFeeRateValid());
 }
 
 #ifdef BITCOINQML_NO_TEST_MAIN

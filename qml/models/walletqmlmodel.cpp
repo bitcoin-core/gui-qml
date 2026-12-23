@@ -27,6 +27,8 @@
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
+#include <consensus/tx_check.h>
+#include <consensus/validation.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
 #include <node/psbt.h>
@@ -79,7 +81,7 @@ constexpr int FEE_ESTIMATE_DEBOUNCE_MS{250};
 constexpr unsigned int FEE_RATE_BASIS_VBYTES{1000};
 constexpr std::array<unsigned int, 3> STANDARD_FEE_TARGETS{2, DEFAULT_STANDARD_FEE_TARGET, 10};
 constexpr std::array<unsigned int, 7> CUSTOM_FEE_TARGETS{2, 3, 4, 6, 10, 25, 50};
-const QRegularExpression CUSTOM_FEE_RATE_PATTERN{QStringLiteral(R"(^[0-9]+(?:\.[0-9]{0,3})?$)")};
+const QRegularExpression CUSTOM_FEE_RATE_PATTERN{QStringLiteral(R"(^(?:[0-9]+(?:\.[0-9]{0,3})?|\.[0-9]{1,3})$)")};
 
 struct ReceiveRequestPaymentScan {
     std::map<Txid, std::map<QString, CAmount>> payments;
@@ -255,8 +257,8 @@ std::optional<CAmount> ParseCustomFeeRatePerKvB(const QString& custom_fee_rate, 
 
     const QStringList parts = trimmed.split('.');
     bool whole_ok{false};
-    const CAmount whole_part{parts.at(0).toLongLong(&whole_ok)};
-    if (!whole_ok) {
+    const CAmount whole_part{parts.at(0).isEmpty() ? (whole_ok = true, CAmount{0}) : parts.at(0).toLongLong(&whole_ok)};
+    if (!whole_ok || whole_part < 0) {
         return std::nullopt;
     }
 
@@ -268,12 +270,15 @@ std::optional<CAmount> ParseCustomFeeRatePerKvB(const QString& custom_fee_rate, 
     bool fractional_ok{false};
     const CAmount fractional_value{
         fractional_part.isEmpty() ? 0 : fractional_part.toLongLong(&fractional_ok)};
-    if (!fractional_part.isEmpty() && !fractional_ok) {
+    if (!fractional_part.isEmpty() && (!fractional_ok || fractional_value < 0)) {
         return std::nullopt;
     }
 
+    if (whole_part > (MAX_MONEY - fractional_value) / FEE_RATE_BASIS_VBYTES) {
+        return std::nullopt;
+    }
     const CAmount fee_rate_per_kvb = (whole_part * FEE_RATE_BASIS_VBYTES) + fractional_value;
-    if (fee_rate_per_kvb < minimum_fee_rate_per_kvb) {
+    if (fee_rate_per_kvb < minimum_fee_rate_per_kvb || !MoneyRange(fee_rate_per_kvb)) {
         return std::nullopt;
     }
 
@@ -2946,13 +2951,13 @@ void WalletQmlModel::approveExternalSignerTransaction()
     }
 
     CMutableTransaction empty_tx;
-    PartiallySignedTransaction initial_psbt{empty_tx, /*version=*/2};
+    PartiallySignedTransaction initial_psbt{empty_tx, /*version=*/0};
     if (m_current_psbt) {
         initial_psbt = *m_current_psbt;
     } else {
         CMutableTransaction unsigned_tx{*current_tx};
         ClearTransactionInputScripts(unsigned_tx);
-        initial_psbt = PartiallySignedTransaction{unsigned_tx, /*version=*/2};
+        initial_psbt = PartiallySignedTransaction{unsigned_tx, /*version=*/0};
     }
 
     struct ApprovalResult {
@@ -3364,7 +3369,7 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
             ImportResult out;
 
             CMutableTransaction empty_tx;
-            PartiallySignedTransaction psbt{empty_tx, /*version=*/2};
+            PartiallySignedTransaction psbt{empty_tx, /*version=*/0};
             const QString load_err{PsbtQmlModel::LoadPsbtFromFile(path, psbt)};
             if (!load_err.isEmpty()) {
                 out.error = load_err;
@@ -3394,6 +3399,11 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                 out.error = tr("The PSBT is malformed.");
                 return out;
             }
+            TxValidationState tx_state;
+            if (!CheckTransaction(CTransaction(*unsigned_tx), tx_state)) {
+                out.error = tr("The PSBT transaction is invalid.");
+                return out;
+            }
 
             const bool spends_only_wallet_inputs{std::all_of(unsigned_tx->vin.begin(), unsigned_tx->vin.end(), [&wallet](const CTxIn& input) {
                 return wallet.txinIsMine(input);
@@ -3409,6 +3419,19 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                 return out;
             }
             complete = FinalizePSBT(analysis_psbt);
+            if (complete) {
+                CMutableTransaction finalized_tx;
+                PartiallySignedTransaction extract_copy{analysis_psbt};
+                if (FinalizeAndExtractPSBT(extract_copy, finalized_tx)) {
+                    const Txid finalized_txid{finalized_tx.GetHash()};
+                    if (finalized_txid != psbt_txid &&
+                        wallet.tryGetTxStatus(finalized_txid, tx_status, num_blocks, block_time)) {
+                        out.status = PsbtImportResult::TransactionAlreadyKnown;
+                        out.matched_txid = QString::fromStdString(finalized_txid.GetHex());
+                        return out;
+                    }
+                }
+            }
             const auto analysis_tx{analysis_psbt.GetUnsignedTx()};
             if (!analysis_tx) {
                 out.error = tr("The PSBT does not contain an unsigned transaction.");
@@ -3425,8 +3448,58 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                 }
             }
 
+            // Authenticate input UTXO amounts before trusting the PSBT fee (#1063).
+            // Legacy (non-witness) inputs must provide a matching non_witness_utxo
+            // or match a transaction known to this wallet.
+            std::optional<CAmount> authenticated_fee;
+            {
+                CAmount input_total{0};
+                CAmount output_total{0};
+                bool all_inputs_authenticated{true};
+                for (const CTxOut& output : analysis_tx->vout) {
+                    if (!MoneyRange(output.nValue) || !MoneyRange(output_total + output.nValue)) {
+                        all_inputs_authenticated = false;
+                        break;
+                    }
+                    output_total += output.nValue;
+                }
+                for (size_t i{0}; all_inputs_authenticated && i < analysis_tx->vin.size(); ++i) {
+                    const COutPoint& prevout = analysis_tx->vin[i].prevout;
+                    const PSBTInput& psbt_in = analysis_psbt.inputs[i];
+                    std::optional<CTxOut> utxo;
+                    if (psbt_in.non_witness_utxo) {
+                        if (psbt_in.non_witness_utxo->GetHash() == prevout.hash &&
+                            prevout.n < psbt_in.non_witness_utxo->vout.size()) {
+                            utxo = psbt_in.non_witness_utxo->vout[prevout.n];
+                        }
+                    } else if (!psbt_in.witness_utxo.IsNull()) {
+                        const CScript& spk = psbt_in.witness_utxo.scriptPubKey;
+                        int wit_version{0};
+                        std::vector<unsigned char> wit_program;
+                        const bool is_witness_script = spk.IsPayToWitnessScriptHash() || spk.IsPayToScriptHash() || spk.IsWitnessProgram(wit_version, wit_program);
+                        if (is_witness_script) {
+                            utxo = psbt_in.witness_utxo;
+                        } else if (const auto prev_tx = wallet.getTx(prevout.hash);
+                                   prev_tx && prevout.n < prev_tx->vout.size() &&
+                                   prev_tx->vout[prevout.n] == psbt_in.witness_utxo) {
+                            utxo = prev_tx->vout[prevout.n];
+                        }
+                    }
+                    if (!utxo || !MoneyRange(utxo->nValue) || !MoneyRange(input_total + utxo->nValue)) {
+                        all_inputs_authenticated = false;
+                        break;
+                    }
+                    input_total += utxo->nValue;
+                }
+                if (all_inputs_authenticated && input_total >= output_total && MoneyRange(input_total - output_total)) {
+                    authenticated_fee = input_total - output_total;
+                }
+            }
+
             const node::PSBTAnalysis analysis{node::AnalyzePSBT(analysis_psbt)};
-            const bool fee_is_known{analysis.fee && *analysis.fee >= 0};
+            const std::optional<CAmount> effective_fee = authenticated_fee && analysis.fee && *analysis.fee >= 0
+                ? authenticated_fee : std::nullopt;
+            const bool fee_is_known{effective_fee.has_value()};
             const size_t unsigned_inputs{CountPSBTUnsignedInputs(analysis_psbt)};
             const bool wallet_has_signer{!wallet.privateKeysDisabled() || wallet.hasExternalSigner()};
             const bool can_send{fee_is_known && !multisig_sig_info && spends_only_wallet_inputs && (complete || (wallet_has_signer && unsigned_inputs > 0 && could_sign >= unsigned_inputs))};
@@ -3440,8 +3513,8 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                             ? QString{}
                             : tr("This wallet does not have the keys to sign this transaction.")};
 
-            CAmount recipient_total{0};
-            QSet<QString> reviewed_addresses;
+            std::vector<DraftRecipient> external_recipients;
+            std::vector<DraftRecipient> own_recipients;
             for (const CTxOut& output : analysis_tx->vout) {
                 CTxDestination destination;
                 if (!ExtractDestination(output.scriptPubKey, destination)) {
@@ -3451,13 +3524,23 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
                     out.error = tr("Only PSBTs with standard address outputs are supported right now.");
                     return out;
                 }
-                if (can_send && wallet.txoutIsMine(output)) {
-                    continue;
-                }
                 const QString address{QString::fromStdString(EncodeDestination(destination))};
-                reviewed_addresses.insert(address);
-                out.recipients.push_back({address, GetAddressLabelOnStrand(wallet, address), output.nValue});
-                recipient_total += output.nValue;
+                DraftRecipient rec{address, GetAddressLabelOnStrand(wallet, address), output.nValue};
+                if (can_send && wallet.txoutIsMine(output)) {
+                    own_recipients.push_back(std::move(rec));
+                } else {
+                    external_recipients.push_back(std::move(rec));
+                }
+            }
+
+            // Support self-transfer / consolidation PSBTs whose displayable outputs
+            // are all wallet-owned (#759).
+            out.recipients = !external_recipients.empty() ? std::move(external_recipients) : std::move(own_recipients);
+            CAmount recipient_total{0};
+            QSet<QString> reviewed_addresses;
+            for (const auto& rec : out.recipients) {
+                reviewed_addresses.insert(rec.address);
+                recipient_total += rec.amount;
             }
 
             if (out.recipients.empty()) {
@@ -3474,7 +3557,7 @@ bool WalletQmlModel::importPsbtFromFile(const QString& path)
             }
 
             out.analysis_tx = MakeTransactionRef(*analysis_tx);
-            out.fee = analysis.fee;
+            out.fee = effective_fee;
             out.psbt = std::make_unique<PartiallySignedTransaction>(psbt);
             out.can_send = can_send;
             out.can_broadcast = can_broadcast;
@@ -3573,7 +3656,7 @@ bool WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
     const bool accepted = m_session->run(*m_psbt_save_task,
         [path, current_tx, psbt_copy, skip_fill](interfaces::Wallet& wallet) -> QString {
             CMutableTransaction empty_tx;
-            PartiallySignedTransaction psbtx{empty_tx, /*version=*/2};
+            PartiallySignedTransaction psbtx{empty_tx, /*version=*/0};
             try {
                 if (psbt_copy) {
                     psbtx = *psbt_copy;
@@ -3583,7 +3666,7 @@ bool WalletQmlModel::saveCurrentTransactionAsPsbt(const QString& path)
                 } else {
                     CMutableTransaction mtx{*current_tx};
                     ClearTransactionInputScripts(mtx);
-                    psbtx = PartiallySignedTransaction{mtx, /*version=*/2};
+                    psbtx = PartiallySignedTransaction{mtx, /*version=*/0};
                 }
 
                 bool complete{false};
